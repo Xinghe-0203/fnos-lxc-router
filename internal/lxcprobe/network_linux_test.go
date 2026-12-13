@@ -108,6 +108,56 @@ func TestPreviewFindsLocalConflictsEvenOnAnotherInterface(t *testing.T) {
 	}
 }
 
+// Replay the isolated Linux internal port from docs/offline-ovsdb.zh-CN.md.
+// A down device can still own a /32 and a MAC. Neither a missing carrier
+// signal nor an empty ARP cache should hide either kind of local conflict.
+func TestPreviewDownBridgeKeepsConflictEvidence(t *testing.T) {
+	s, f := networkFixture(t)
+	delete(f, "usr/bin/incus")
+	delete(f, "usr/bin/lxc-start")
+	delete(f, "sys/class/net/lan0/carrier")
+	f["sys/class/net/lan0/operstate"].Data = []byte("down\n")
+	f["proc/net/arp"].Data = []byte(arpHeader)
+	s.listOVS = func(context.Context, string) (string, error) { return "lan0\n", nil }
+	localMAC := net.HardwareAddr{2, 1, 2, 3, 4, 6}
+	s.interfaces = func() ([]net.Interface, error) {
+		return []net.Interface{{Name: "lan0", Index: 11, HardwareAddr: localMAC}}, nil
+	}
+	s.addresses = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.40.9"), Mask: net.CIDRMask(32, 32)}}, nil
+	}
+	r := s.probe(context.Background())
+	check(t, r, "ovs", available)
+	if r.Ready || len(r.Bridges) != 1 || r.Bridges[0] != "lan0" {
+		t.Fatal("OVS visibility is not backend readiness", r)
+	}
+	for _, tc := range []struct{ name, address, mac, hostIP, hostMAC string }{
+		{"neither", candidate().Address, candidate().MAC, notSeen, notSeen},
+		{"IPv4 only", "192.168.40.9/24", candidate().MAC, conflict, notSeen},
+		{"MAC only", candidate().Address, localMAC.String(), notSeen, conflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := candidate()
+			n.Address, n.MAC = tc.address, tc.mac
+			e := networkPlan(t, s, n).Network
+			if e.Link.Status != "down" || e.Link.Carrier != unknown || e.Verdict != "blocked" ||
+				e.HostIP != tc.hostIP || e.HostMAC != tc.hostMAC || e.ARPIP != notSeen || e.ARPMAC != notSeen {
+				t.Fatal(e)
+			}
+		})
+	}
+	t.Run("database denied despite visible interface", func(t *testing.T) {
+		s.listOVS = func(context.Context, string) (string, error) { return "lan0\n", fs.ErrPermission }
+		s.interfaces = func() ([]net.Interface, error) { t.Fatal("unexpected interface inventory"); return nil, nil }
+		s.addresses = func() ([]net.Addr, error) { t.Fatal("unexpected address inventory"); return nil, nil }
+		check(t, s.probe(context.Background()), "ovs", unknown)
+		n := candidate()
+		if p, err := s.preview(context.Background(), "lan0", &n); err == nil || p.Network != nil {
+			t.Fatalf("unverified bridge produced a preview: %+v, %v", p, err)
+		}
+	})
+}
+
 func TestPreviewOnlyConsidersSelectedBridgeARP(t *testing.T) {
 	for _, tc := range []struct{ name, row, ip, mac, verdict string }{
 		{"empty", "", notSeen, notSeen, "review"},
