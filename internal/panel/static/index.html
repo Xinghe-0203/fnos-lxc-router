@@ -106,14 +106,21 @@
         <div class="notice" id="notice" role="status" hidden></div>
         <section class="pane login" id="login">
           <h1>打开管理面板</h1>
-          <p>请输入安装向导中设置的管理密钥。离开或刷新页面后需要重新解锁。</p>
+          <p id="key-note">请用应用密钥，不是飞牛密码。锁定或刷新页面后需再次输入。</p>
           <form id="loginform">
             <label>
               管理密钥
-              <input id="key" type="password" minlength="32" autocomplete="current-password" required />
+              <input id="key" type="password" minlength="32" autocomplete="off" autocapitalize="none"
+                spellcheck="false" aria-describedby="key-note" required />
             </label>
             <button class="primary" type="submit">解锁面板</button>
           </form>
+          <details id="key-help">
+            <summary>管理密钥在哪里？</summary>
+            <p><strong>飞牛应用：</strong>使用安装向导中填写的密钥。若当时留空，首次启动会自动生成。请管理员在应用数据目录中核对 <code>management.key</code>。</p>
+            <p><strong>本地管理器：</strong>请按启动日志中的路径查找密钥文件，默认在数据目录下。</p>
+            <p>请勿分享密钥或包含密钥的截图。</p>
+          </details>
         </section>
         <div id="workspace" hidden>
           <div class="toolbar">

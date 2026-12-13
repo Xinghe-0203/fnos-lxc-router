@@ -675,8 +675,24 @@ dd {
   max-width: 440px;
   padding: 30px;
 }
-.login p {
+.login > p {
   margin-bottom: 23px;
+}
+#key-help {
+  margin-top: 14px;
+}
+#key-help summary {
+  width: fit-content;
+  border-radius: 7px;
+  font-size: 0.98rem;
+  color: var(--accent);
+  padding: 10px 0 2px;
+}
+#key-help p {
+  font-size: 0.96rem;
+}
+#key-help code {
+  color: var(--ink);
 }
 .canvas:has(#workspace[hidden]) {
   display: block;

@@ -140,7 +140,7 @@ async function fetchAuth(path, options = {}, expected = 'application/json') {
   if (response.status === 403)
     expireSession(response, '需要飞牛管理员权限。请用管理员账户重新登录飞牛后打开应用。', writing)
   if (response.status === 401 && type === 'application/json')
-    expireSession(response, '管理密钥无效。请核对安装向导中的密钥并重新解锁。', writing)
+    expireSession(response, '管理密钥无效。请核对应用的独立密钥后重新解锁。', writing)
   if (response.type === 'opaqueredirect' || response.status === 401 ||
       (response.ok && ['text/plain', 'text/html', 'application/xhtml+xml'].includes(type)))
     expireSession(response, '飞牛网关没有返回应用数据。请重新登录飞牛，从应用中心打开旁路由。', writing)
@@ -1040,7 +1040,17 @@ function renderExports() {
   )
 }
 onForm('#loginform', async () => {
-  key = $('#key').value.trim()
+  const field = $('#key')
+  const candidate = field.value.trim()
+  field.value = ''
+  // Mirror the manager's key-file envelope, not just the narrower FPK
+  // wizard. Invalid text must not become a request header or an error echo.
+  if (!/^[!-~]{32,256}$/.test(candidate)) {
+    field.focus()
+    throw new Error('管理密钥格式不正确。请核对应用密钥，勿填写飞牛登录密码。')
+  }
+  key = candidate
+  field.disabled = true
   try {
     await load()
     if (!key) return
@@ -1049,11 +1059,14 @@ onForm('#loginform', async () => {
     $('#workspace').hidden = false
     $('#display').hidden = false
     $('#signout').hidden = false
-    $('#key').value = ''
+    $('#key-help').open = false
     go('overview')
   } catch (e) {
     key = ''
     throw e
+  } finally {
+    field.disabled = false
+    if (!key) field.focus({ preventScroll: true })
   }
 })
 onForm('#create', async (d) => {

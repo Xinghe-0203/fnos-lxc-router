@@ -1,6 +1,6 @@
 # OpenClash 离线依赖核验
 
-**两份 iStoreOS 样本都缺 `ruby` 和 `ruby-yaml`。** 这是对已装包记录的比对结果，不是全部传递依赖的清单。把 OpenClash 插件放进缓存不会补齐这些包，也不能证明客体能运行代理。
+**两份 iStoreOS 样本都缺 `ruby` 和 `ruby-yaml`。** 这是直接依赖的比对结果。按本次[独立核对的 OpenWrt 索引快照](ruby.zh-CN.md)，每份样本另缺 9 个间接依赖。把 OpenClash 插件放进缓存不会补齐这些包，也不能证明客体能运行代理。
 
 `openclash-check` 是独立的 Linux 开发工具，不随 FPK 分发。它仅从一份现有缓存副本读取数据，不访问软件源，不写入或修复缓存，不执行安装脚本、固件或核心。
 

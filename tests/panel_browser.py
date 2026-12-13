@@ -112,6 +112,46 @@ def unlock(page, secret):
     expect(page.locator("#workspace")).to_be_visible(timeout=30000)
 
 
+def check_login(page, output):
+    page.set_viewport_size({"width": 320, "height": 568})
+    field = page.locator("#key")
+    page.keyboard.press("Tab")
+    expect(field).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(page.locator("#loginform button")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(page.locator("#key-help summary")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#key-help code")).to_have_text("management.key")
+    expect(page.locator("#key-help p").first).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth") == 320
+    capture(page, output, "login-help-320")
+    page.keyboard.press("Enter")
+    requests = []
+
+    def record(request):
+        requests.append(request.method)
+
+    page.on("request", record)
+    for invalid in ["格式错误" * 10, "x" * 257]:
+        field.fill(invalid)
+        field.press("Enter")
+        expect(page.locator("#notice.error")).to_contain_text("格式不正确")
+        expect(page.locator("body")).not_to_contain_text(invalid)
+        expect(field).to_have_value("")
+        expect(field).to_be_focused()
+    assert not requests
+    page.route("**/api/v1/status", fail_read, times=1)
+    field.fill("test-only-transient-disconnection" * 2)
+    field.press("Enter")
+    expect(page.locator("#notice.error")).to_contain_text("模拟暂时离线")
+    expect(field).to_have_value("")
+    expect(field).to_be_focused()
+    assert requests == ["GET"]
+    page.remove_listener("request", record)
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+
 def check_gateway(page, secret):
     # fnOS may respond with HTTP 200 even after the desktop session has ended.
     for status, mime, message in [
@@ -877,10 +917,14 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     page.on("console", lambda msg: errors.append(msg.text)
                             if "Content Security Policy" in msg.text else None)
                     page.goto(origin)
+                    if mode == "lxc":
+                        check_login(page, output)
                     page.fill("#key", "incorrect-test-value-" * 2)
                     page.click("#loginform button")
                     expect(page.locator("#notice.error")).to_contain_text("管理密钥无效")
                     expect(page.locator("#workspace")).to_be_hidden()
+                    expect(page.locator("#key")).to_have_value("")
+                    expect(page.locator("#key")).to_be_focused()
                     page.fill("#key", secret)
                     with page.expect_response("**/api/v1/status") as response:
                         page.click("#loginform button")
