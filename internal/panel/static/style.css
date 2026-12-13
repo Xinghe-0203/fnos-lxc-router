@@ -587,6 +587,46 @@ dd {
 .actions button {
   font-size: 0.94rem;
 }
+#artifacts .item {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  row-gap: 0;
+}
+#artifacts .caption span {
+  display: inline-block;
+}
+#artifacts .caption span:not(:last-child)::after {
+  margin-inline: 5px;
+  content: '·';
+}
+#artifacts details {
+  grid-column: 1 / -1;
+}
+#artifacts .actions:empty {
+  display: none;
+}
+#artifacts summary {
+  width: fit-content;
+  margin-top: 4px;
+  padding: 6px 0;
+  color: var(--accent);
+  font-size: 0.95rem;
+}
+#artifacts dl {
+  padding: 12px 14px;
+  border-radius: 15px;
+  background: var(--inset);
+}
+#artifacts dt:not(:first-child) {
+  margin-top: 10px;
+}
+#artifacts dd {
+  text-align: left;
+  margin-top: 4px;
+  font: 0.92rem/1.55 ui-monospace, monospace;
+  user-select: all;
+  -webkit-user-select: all;
+}
 .login {
   margin: clamp(25px, 14vh, 135px) auto 0;
   max-width: 440px;

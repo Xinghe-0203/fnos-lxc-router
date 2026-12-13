@@ -287,6 +287,75 @@ def check_network(page, output):
     expect(page.locator("#links")).to_be_hidden()
 
 
+def check_catalog(page, output):
+    navigate(page, "dependencies")
+    with page.expect_response("**/api/v1/dependencies") as response:
+        refresh(page)
+    catalog = response.value.json()
+    root = next(a for a in catalog if a["id"] == "openwrt-rootfs-x86-64")
+    details = page.locator("#artifacts details[data-artifact=openwrt-rootfs-x86-64]")
+    requests = []
+
+    def listener(request):
+        requests.append(request.url)
+
+    page.on("request", listener)
+    try:
+        details.locator("summary").click()
+        expect(details).to_contain_text("不含 iStoreOS")
+        expect(details.locator("dd").first).to_have_text(root["url"])
+        expect(details.locator("dd").last).to_have_text(root["sha256"])
+        assert not requests, requests
+    finally:
+        page.remove_listener("request", listener)
+    expect(page.locator("#artifacts")).to_contain_text(root["arch"])
+    expect(page.locator("#artifacts")).to_contain_text(f'{root["size"] / 1048576:.1f} MiB')
+    refresh(page)
+    expect(details.locator("dl")).to_be_visible()
+    capture(page, output, "lxc-dependencies")
+    package = page.locator("#artifacts details[data-artifact=openclash-apk]")
+    package.locator("summary").click()
+    expect(package).to_contain_text("按来宾系统的包管理器选择")
+    for width in (320, 390, 768, 1440):
+        page.set_viewport_size({"width": width, "height": 760})
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+        if width == 390:
+            capture(page, output, "lxc-dependencies-390")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    for control in [details, package]:
+        control.locator("summary").click()
+
+    # No download is sent to the actual manager. Keep the initiating button
+    # disabled while a simulated job is unresolved, even across a refresh.
+    calls = []
+    job = {"kind": "download", "id": "browser-test", "status": "running"}
+
+    def queue(route):
+        if route.request.method != "GET":
+            calls.append(route.request.url)
+            route.fulfill(status=202, json=job)
+        elif route.request.url.endswith("/jobs/browser-test"):
+            route.fulfill(json=job)
+        else:
+            route.continue_()
+
+    page.route("**/*", queue)
+    try:
+        control = page.locator("#artifacts [data-download=openwrt-rootfs-x86-64]")
+        control.click()
+        expect(control).to_be_disabled()
+        expect(page.locator("#artifacts [data-download=openclash-apk]")).to_be_enabled()
+        refresh(page)
+        expect(control).to_be_disabled()
+        job.update(status="failed", error="模拟网络中断")
+        expect(page.locator("#jobs")).to_contain_text("模拟网络中断", timeout=10000)
+        expect(control).to_be_enabled()
+        assert len(calls) == 1 and calls[0].endswith("/dependencies/openwrt-rootfs-x86-64/download")
+    finally:
+        page.unroute("**/*", queue)
+    navigate(page, "overview")
+
+
 def check_cache(page):
     # Same inert shape as the Go importer tests. No executable payload.
     archive = io.BytesIO()
@@ -322,6 +391,10 @@ def check_cache(page):
     items = response.value.json()
     original = next(item for item in items if item["id"] == "local-rootfs-x86-64")
     assert original["cached"] and original["sha256"] == hashlib.sha256(archive.getvalue()).hexdigest()
+    local = page.locator("#artifacts details[data-artifact=local-rootfs-x86-64]")
+    local.locator("summary").click()
+    expect(local.locator("dt")).to_have_text("入库时的 SHA-256")
+    expect(local.locator("dd")).to_have_text(original["sha256"])
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
 
 
@@ -460,6 +533,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     check_layout(page, mode, output)
                     if mode == "lxc":
                         check_display(page, output)
+                        check_catalog(page, output)
                         check_gateway(page, secret)
                         if cache_fixture:
                             check_cache(page)

@@ -32,6 +32,19 @@ bash packaging/fpk/build.sh dist/router-manager
 
 输出在 `packaging/fpk/dist/`，带 `preview-unsigned` 后缀。不要将密钥、真实缓存、磁盘、导出包或开发签名材料提交到仓库。
 
+### 文档与截图的离线检查
+
+在完整源码目录运行，只需要 Python 3.9+ 标准库：
+
+```sh
+python3 tools/check-docs.py
+python3 tests/test_docs.py
+```
+
+[检查器](../tools/check-docs.py)扫描根目录及 `docs`、`cmd`、`internal`、`packaging` 下的 Markdown，核对行内相对链接、仓库根路径、图片和本仓库常用的 [GitHub 标题锚点](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#section-links)。对于 WebP，还核对文件头与声明长度。缺文件、错误锚点、目录越界和未闭合的代码围栏会报告位置并返回非零状态。外链不会被访问。
+
+这不是完整的 Markdown 渲染器。自定义 HTML 锚点、引用式链接和跨行语法不在支持范围；截图内容、脱敏与布局仍需人工检查。修改下载表后另跑[演示回归](#一条命令回归演示流程)核对固定版本。
+
 ## 2. 选择运行方式
 
 [命令行入口](../cmd/router-manager/main.go)使用同一二进制。每次实验选一个新的私有数据目录，尤其不要用模拟进程打开真实数据。
@@ -79,7 +92,9 @@ python3 tests/panel_browser.py dist/router-manager
 
 检查覆盖四个页面、320 至 1440 像素的多个视口、明暗主题与无障碍显示、计划地址和实际地址分离、模拟任务中断与重新查询、锁定及密钥不落浏览器存储。测试还通过替代响应复现网关会话失效、网桥信号与地址冲突，核对提示和不自动重发的行为；**这些响应不是实际飞牛或 OVS 的探测结果**。
 
-需要检查离线导入界面时，运行 `python3 tests/panel_browser.py dist/router-manager --cache-fixture`。它使用非演示模式管理器，向临时缓存上传含发行标记和模拟文件头的合成归档，再上传一份只用 gzip 压缩的普通文本。预期第一次导入通过，第二次显示错误，刷新后仍显示已缓存。不解包、不启动来宾、不需要真实固件。
+需要检查离线导入界面时，运行 `python3 tests/panel_browser.py dist/router-manager --cache-fixture`。它使用非演示模式管理器，向临时缓存上传含发行标记和模拟文件头的合成归档，再上传一份只用 gzip 压缩的普通文本。预期第一次导入通过，第二次显示错误，刷新后 API 和页面仍显示第一份归档的入库摘要。不解包、不启动来宾、不需要真实固件。
+
+可选参数 `--trial-expiry` 用于 KVM 演示试接。它让浏览器时钟比服务端快一小时，保持管理器时间不变，实际等待 75 秒试接到期，检查服务端自行撤回**模拟网卡**，浏览器没有代发确认或断开请求。可和 `--cache-fixture` 同时使用；这不代表真实 OVS 端口或 LXC 网络已验证。
 
 请勿以 `python -O` 禁用该脚本的断言。可选的 `--screenshots` 会写入包括宿主探测结果在内的截图，分享前必须检查并脱敏。
 

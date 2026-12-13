@@ -540,6 +540,68 @@ function chooseBridges() {
     '选择已有 OVS 网桥'
   )
 }
+// A download POST just queues the job. Keep the corresponding control locked
+// across refreshes until a poll confirms success or failure.
+const queued = new Set()
+function updateDownloadButtons() {
+  const pending = new Set(queued)
+  for (const job of jobs.values())
+    if (job.kind === 'download' && job.status === 'running') pending.add(job.artifact)
+  for (const control of $$('#artifacts [data-download]')) {
+    const busy = pending.has(control.dataset.download)
+    control.disabled = busy || snapshot.stale === true
+    control.textContent = busy ? '处理中' : '下载'
+  }
+}
+async function downloadArtifact(a) {
+  const current = session
+  queued.add(a.id)
+  updateDownloadButtons()
+  try {
+    const job = await post('dependencies/' + a.id + '/download')
+    track(job, a.name, a.id)
+  } finally {
+    if (current === session) {
+      queued.delete(a.id)
+      updateDownloadButtons()
+    }
+  }
+}
+function artifactRow(a, expanded) {
+  const actions = []
+  if (a.url && !a.cached && !info.demo) {
+    const ctl = button('下载', () => downloadArtifact(a))
+    ctl.dataset.download = a.id
+    ctl.setAttribute('aria-label', '下载 ' + a.name + ' ' + a.version)
+    actions.push(ctl)
+  }
+  // These are catalog pins or previously recorded metadata, not a new
+  // verification. Never follow a URL or fetch a digest from the browser.
+  let size = ''
+  if (Number.isSafeInteger(a.size) && a.size > 0)
+    size = a.size < 1048576 ? a.size.toLocaleString('zh-CN') + ' B' : (a.size / 1048576).toFixed(1) + ' MiB'
+  const state = a.cached ? '已缓存' : a.url ? (info.demo ? '不下载' : '') : '本地导入'
+  const row = item(a.name, null, actions)
+  const caption = row.querySelector('.caption')
+  for (const value of [a.version, a.format, a.arch, size, state].filter(Boolean))
+    caption.append(node('span', value, a.cached && value === state ? 'good' : ''))
+  if (!a.url && !a.sha256) return row
+  const detail = node('details')
+  detail.dataset.artifact = a.id
+  detail.open = expanded.has(a.id)
+  const summary = node('summary', a.url ? '来源与摘要' : '文件摘要')
+  summary.setAttribute('aria-label', summary.textContent + ' · ' + a.name + ' ' + a.version)
+  const meta = node('dl')
+  if (a.url) meta.append(node('dt', '下载地址'), node('dd', a.url))
+  if (a.sha256) meta.append(node('dt', a.url ? '预期 SHA-256' : '入库时的 SHA-256'), node('dd', a.sha256))
+  detail.append(summary, meta)
+  if (a.kind === 'package')
+    detail.append(node('p', '按来宾系统的包管理器选择 ipk（opkg）或 apk，不在飞牛宿主机安装。', 'caption'))
+  if (a.id === 'openwrt-rootfs-x86-64')
+    detail.append(node('p', '这是 OpenWrt 根文件系统，不含 iStoreOS。', 'caption'))
+  row.append(detail)
+  return row
+}
 function renderArtifacts(all) {
   const pick = all.filter((a) => a.cached && (isLxc() ? a.kind === 'rootfs' : a.kind === 'image'))
   if (info.demo)
@@ -553,21 +615,11 @@ function renderArtifacts(all) {
     $('#artifacts').replaceChildren(node('p', snapshot.dependencyError))
     return
   }
+  const expanded = new Set($$('#artifacts details[open]').map((el) => el.dataset.artifact))
   $('#artifacts').replaceChildren(
-    ...all
-      .filter((a) => !isLxc() || a.kind !== 'image')
-      .map((a) =>
-        item(
-          a.name,
-          [a.version, a.format, a.cached ? '已缓存' : a.url ? '尚未下载' : '本地导入']
-            .filter(Boolean)
-            .join(' · '),
-          a.url && !a.cached && !info.demo
-            ? [button('下载', async () => track(await post('dependencies/' + a.id + '/download'), a.name))]
-            : []
-        )
-      )
+    ...all.filter((a) => !isLxc() || a.kind !== 'image').map((a) => artifactRow(a, expanded))
   )
+  updateDownloadButtons()
 }
 async function load() {
   const ticket = ++generation
@@ -812,8 +864,8 @@ function connect(c) {
 const jobNames = { create: '创建实例', download: '下载依赖', export: '导出整机' }
 let pollTimer, polling = false
 const canPoll = (j) => j.status === 'running' && j.misses < 3
-function track(j, subject) {
-  jobs.set(j.id, { ...j, subject, misses: 0 })
+function track(j, subject, artifact) {
+  jobs.set(j.id, { ...j, subject, artifact, misses: 0 })
   renderJobs()
   schedulePoll()
 }
@@ -833,7 +885,7 @@ async function pollJobs() {
         if (current !== session) return
         if (next.id !== job.id || !['running', 'done', 'failed'].includes(next.status))
           throw new Error('任务状态不完整')
-        jobs.set(job.id, { ...next, subject: job.subject, misses: 0 })
+        jobs.set(job.id, { ...next, subject: job.subject, artifact: job.artifact, misses: 0 })
         ended ||= next.status !== 'running'
       } catch (err) {
         // A failed status lookup does not mean the server stopped its work.
@@ -854,6 +906,7 @@ async function pollJobs() {
 }
 function renderJobs() {
   fileState()
+  updateDownloadButtons()
   $('#jobsWrap').hidden = !jobs.size
   $('#jobs').replaceChildren(
     ...[...jobs.values()].reverse().map((j) => {
@@ -1031,6 +1084,7 @@ function lock() {
   $('#trial-banner').hidden = true
   pollTimer = null
   jobs.clear()
+  queued.clear()
   info = {}
   entries = []
   bridges = []
