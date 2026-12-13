@@ -47,6 +47,19 @@ def verify_mode(name, mode, executable):
         require(mode & 0o100 and not mode & 0o022, f"unsafe executable: {name}")
 
 
+def verify_confirmations(wizard, fields):
+    controls = [item for step in wizard for item in step["items"] if "field" in item]
+    require(len(controls) == len(fields) and {item["field"] for item in controls} == set(fields),
+            "unexpected backup-confirmation fields")
+    for item in controls:
+        expected = fields[item["field"]]
+        rules = item["rules"]
+        require(item.get("type") == "text" and not item.get("initValue")
+                and any(rule.get("required") is True for rule in rules)
+                and [rule["pattern"] for rule in rules if "pattern" in rule] == [expected],
+                "backup confirmation must be explicit")
+
+
 def unpack(archive, expected):
     """Validate names and modes before reading, never extract to the filesystem."""
     allowed_dirs = parent_dirs(expected)
@@ -122,15 +135,21 @@ def verify(path, binary):
     require(json.loads(outer["config/privilege"]) == {"defaults": {"run-as": "package"}},
             "privileged process")
     require(json.loads(outer["config/resource"]) == {}, "unexpected resources")
+    version = meta["version"]
+    suffix = version.replace(".", "_")
+    exact_version = re.escape(version)
     for name in WIZARDS:
         wizard = json.loads(outer[name])
         require(isinstance(wizard, list) and wizard, "invalid wizard")
-        if name in ("wizard/upgrade", "wizard/uninstall"):
-            confirmation = [item for step in wizard for item in step["items"]
-                            if item.get("field") == "wizard_confirm_backup"]
-            require(len(confirmation) == 1 and not confirmation[0].get("initValue")
-                    and any(rule.get("pattern") == "^BACKUP$" for rule in confirmation[0]["rules"]),
-                    "backup confirmation must be explicit")
+        if name == "wizard/upgrade":
+            verify_confirmations(wizard, {
+                "wizard_confirm_backup": "^BACKUP$",
+                "wizard_confirm_upgrade_" + suffix: "^UPDATE-" + exact_version + "$",
+            })
+        if name == "wizard/uninstall":
+            verify_confirmations(wizard, {
+                "wizard_confirm_remove_" + suffix: "^REMOVE-" + exact_version + "$",
+            })
     entries = json.loads(inner["ui/config"])[".url"]
     conf = entries["fnos-router.Application"]
     require(len(entries) == 1 and conf["gatewayPrefix"] == conf["url"] == "/app/fnos-router"

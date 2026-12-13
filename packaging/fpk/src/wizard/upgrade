@@ -4,15 +4,24 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "先停止来宾并在应用目录之外保存、验证已有数据。更新不应替换你的管理密钥或缓存，遇到失败请保持备份，先尝试重新启用旧版，不要直接卸载。"
+        "helpText": "先停止来宾并在应用目录之外保存、验证已有数据。第一个字段用于兼容旧版；飞牛可能预填它，不能替代本次确认。请主动输入本版确认词。若确认词已预填，请清空后重新输入。"
       },
       {
         "type": "text",
         "field": "wizard_confirm_backup",
-        "label": "已独立备份或确认没有需要保留的资料，请输入 BACKUP",
+        "label": "旧版兼容确认：BACKUP",
         "rules": [
           { "required": true, "message": "未确认备份，请取消更新。" },
           { "pattern": "^BACKUP$", "message": "请先确认备份。" }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_confirm_upgrade_0_1_6",
+        "label": "已核对本次备份，请输入 UPDATE-0.1.6",
+        "rules": [
+          { "required": true, "message": "未确认本次备份，请取消更新。" },
+          { "pattern": "^UPDATE-0\\.1\\.6$", "message": "请输入本版本的准确确认词。" }
         ]
       }
     ]

@@ -12,7 +12,7 @@ curl -q -fSL --proto '=https' --proto-redir '=https' https://static2.fnnas.com/f
   -o packaging/fpk/.work/fnpack
 echo "f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269  packaging/fpk/.work/fnpack" | sha256sum -c -
 chmod 755 packaging/fpk/.work/fnpack
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" \
   -o packaging/fpk/.work/router-manager ./cmd/router-manager
 packaging/fpk/build.sh packaging/fpk/.work/router-manager
 (cd packaging/fpk/dist && sha256sum -c *.sha256)
@@ -21,6 +21,8 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 这个 SHA-256 是本次从官方 HTTPS 下载后记录的文件指纹，不是官方签名。构建器在执行工具前强制复核其字节，包括通过环境变量或 PATH 指定的工具。已有 fnpack 可用 `FNPACK=/绝对路径/fnpack` 指定。验证器可选：将 `FNOS_VALIDATOR` 指向 [FNOSP 官方校验脚本 `scripts/validate_fnos_project.py`](https://github.com/FNOSP/fnos-developer-skill/blob/ef941f19266db51ea8f8f3654e1c4ffc5d2a7286/scripts/validate_fnos_project.py) 的本地绝对路径，再运行构建。构建只复制白名单文件，并复查成品内外两层归档、进程身份、网关参数和二进制摘要。生成 `dist/*-preview-unsigned.fpk` 与 SHA-256 文件。
 
 `fnpack build --nosign` 只供开发者本地调试，不能当正式发行包分发或上架。正式提交前需完成真机验收，再按[官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)使用开发者证书重建；私钥留在仓库外。
+
+开发构建不写入本机源码路径或 Git 提交戳。复核时仍应分别记录源码树、Go 和 fnpack 版本、管理器与整包的 SHA-256。相同管理器字节不意味着整个 FPK 可逐字节复现。
 
 ## 不依赖 fnpack 的检查
 

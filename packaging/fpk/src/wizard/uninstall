@@ -4,15 +4,15 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "卸载可能移除应用数据，包括本机镜像、设置、磁盘与本地导出包。请先关闭来宾系统并在其他位置保存、验证备份。应用不会替你删除虚拟机、网桥或外部数据。"
+        "helpText": "卸载可能移除应用数据。请先关闭来宾系统并在应用目录之外保存、验证备份。更新确认词不能用于卸载。若控件已预填，请清空后重新输入。"
       },
       {
         "type": "text",
-        "field": "wizard_confirm_backup",
-        "label": "确认无需保留数据或已独立备份，请输入 BACKUP",
+        "field": "wizard_confirm_remove_0_1_6",
+        "label": "确认无需保留数据或已独立备份，请输入 REMOVE-0.1.6",
         "rules": [
           { "required": true, "message": "未确认备份，请取消卸载。" },
-          { "pattern": "^BACKUP$", "message": "请先确认备份。" }
+          { "pattern": "^REMOVE-0\\.1\\.6$", "message": "请输入本版本的卸载确认词。" }
         ]
       }
     ]

@@ -1,5 +1,5 @@
 appname = fnos-router
-version = 0.1.5
+version = 0.1.6
 display_name = 旁路由管理器（预览版）
 desc = 通过飞牛统一网关检查 LXC / Incus 与 OVS 环境、管理镜像并预览网络方案。只允许管理员进入，需独立管理密钥。安装不会下载运行依赖或修改宿主网络。预览版不会启动真实容器或虚拟机。
 source = thirdparty

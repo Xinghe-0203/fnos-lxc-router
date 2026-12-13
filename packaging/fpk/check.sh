@@ -13,7 +13,7 @@ go vet ./...
 go test -count=1 -race -timeout 4m ./...
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' \
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '-s -w' \
     -o "$temp/router-manager" ./cmd/router-manager
 mode=${1:---socket}
 if [[ $mode == --socket ]]; then

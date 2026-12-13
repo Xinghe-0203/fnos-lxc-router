@@ -16,9 +16,14 @@ import (
 )
 
 const (
-	socketPath = "/var/lib/incus/unix.socket"
-	maxBody    = 1 << 20
+	socketPath    = "/var/lib/incus/unix.socket"
+	maxBody       = 1 << 20
+	requestBudget = 12 * time.Second
 )
+
+// A reason to attempt one more GET, never a successful operation result.
+// Provider text and raw transport errors are not surfaced to the caller.
+var errReadInterrupted = errors.New("只读查询未完成")
 
 func trustedNode(mode fs.FileMode, uid uint32, socket bool) bool {
 	if socket {
@@ -73,6 +78,7 @@ func dialLocal(ctx context.Context, _, _ string) (net.Conn, error) {
 
 type envelope struct {
 	Type      string          `json:"type"`
+	Status    string          `json:"status"`
 	Code      int             `json:"status_code"`
 	ErrorCode int             `json:"error_code"`
 	Error     string          `json:"error"`
@@ -81,11 +87,34 @@ type envelope struct {
 	location  string
 }
 
+func operationWait(path string) bool {
+	id, ok := strings.CutPrefix(path, "/operations/")
+	if !ok {
+		return false
+	}
+	id, ok = strings.CutSuffix(id, "/wait")
+	return ok && uuidV4.MatchString(id)
+}
+
+func transferError(ctx context.Context, canRead bool, err error) error {
+	if ctx.Err() != nil {
+		return errors.Join(ErrUnavailable, ctx.Err())
+	}
+	if canRead && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, context.DeadlineExceeded)) {
+		return errors.Join(ErrUnavailable, errReadInterrupted)
+	}
+	return ErrUnavailable
+}
+
 // RoundTrip directly, with no redirect following, proxy, compression, reused
 // connection or replayable body. Paths are constructed from validated fields;
 // a provider-supplied operation URL is never dialed or used as a request path.
 func (c *Client) exchange(ctx context.Context, method, path string, input any) (envelope, error) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	if err := ctx.Err(); err != nil {
+		return envelope{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestBudget)
 	defer cancel()
 	var data []byte
 	if input != nil {
@@ -97,7 +126,8 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 	}
 
 	target := "http://unix.socket/1.0" + path + "?project=" + Project
-	if method == http.MethodGet && strings.HasPrefix(path, "/operations/") && strings.HasSuffix(path, "/wait") {
+	wait := method == http.MethodGet && operationWait(path)
+	if wait {
 		target += "&timeout=6"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(data))
@@ -112,7 +142,13 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 
 	resp, err := c.transport.RoundTrip(req)
 	if err != nil {
-		return envelope{}, errors.Join(ErrUnavailable, ctx.Err())
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		return envelope{}, transferError(ctx, method == http.MethodGet && resp == nil, err)
+	}
+	if resp == nil || resp.Body == nil {
+		return envelope{}, ErrUnavailable
 	}
 	defer resp.Body.Close()
 	if resp.ContentLength > maxBody || resp.Header.Get("Content-Encoding") != "" || resp.Uncompressed {
@@ -120,8 +156,24 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	var env envelope
-	if err != nil || len(data) > maxBody || json.Unmarshal(data, &env) != nil {
+	if len(data) > maxBody {
+		return envelope{}, ErrUnavailable
+	}
+	if err != nil {
+		return envelope{}, transferError(ctx, method == http.MethodGet && resp.StatusCode == http.StatusOK &&
+			len(resp.Header.Values("Location")) == 0, err)
+	}
+	if json.Unmarshal(data, &env) != nil {
 		return envelope{}, errors.Join(ErrUnavailable, ctx.Err())
+	}
+	// Incus 6.0.4 flushes HTTP 200 before op.Wait and renders SmartError
+	// on deadline. Only this exact wait envelope warrants a fresh status
+	// lookup; neither the error text nor an elapsed timeout means success.
+	if wait && resp.StatusCode == http.StatusOK && len(resp.Header.Values("Location")) == 0 &&
+		env.Type == "error" && env.Code == 0 && env.Status == "" && env.Operation == "" &&
+		env.ErrorCode == http.StatusInternalServerError && env.Error == context.DeadlineExceeded.Error() &&
+		string(env.Metadata) == "null" {
+		return envelope{}, errors.Join(ErrUnavailable, errReadInterrupted)
 	}
 	if env.Type == "error" && env.ErrorCode == resp.StatusCode {
 		switch resp.StatusCode {
@@ -151,7 +203,21 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 }
 
 func (c *Client) read(ctx context.Context, path string, dst any) error {
+	// Both attempts share the original deadline. Only a fixed local GET can
+	// recover. An interrupted wait reads the same verified operation directly
+	// rather than opening another wait window or repeating its mutation.
+	ctx, cancel := context.WithTimeout(ctx, requestBudget)
+	defer cancel()
 	env, err := c.exchange(ctx, http.MethodGet, path, nil)
+	if errors.Is(err, errReadInterrupted) && ctx.Err() == nil {
+		if operationWait(path) {
+			path = strings.TrimSuffix(path, "/wait")
+		}
+		env, err = c.exchange(ctx, http.MethodGet, path, nil)
+	}
+	if ctx.Err() != nil {
+		return errors.Join(ErrUnavailable, ctx.Err())
+	}
 	if err != nil {
 		return err
 	}
@@ -175,8 +241,8 @@ func (op operation) matches(r Record) bool {
 		targets[0] == "/1.0/instances/"+r.Name()+"?project="+Project
 }
 
-// mutate submits a single action. Only the fixed read-only operation wait
-// endpoint is polled. Incus can still finish after the caller loses contact.
+// mutate submits a single action. Only fixed read-only operation endpoints
+// are polled. Incus can still finish after the caller loses contact.
 func (c *Client) mutate(ctx context.Context, method, path string, input any, r Record) error {
 	if err := ctx.Err(); err != nil {
 		return err

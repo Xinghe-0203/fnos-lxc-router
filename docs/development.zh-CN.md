@@ -11,7 +11,7 @@ go version
 go vet ./...
 go test -race -count=1 ./...
 mkdir -p dist
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' \
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '-s -w' \
   -o dist/router-manager ./cmd/router-manager
 dist/router-manager --help
 ```
