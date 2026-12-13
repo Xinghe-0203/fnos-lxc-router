@@ -5,6 +5,38 @@
 function transferView({ node, item, button, fetchAuth, notice, stale }) {
   const uploads = new Map(), downloads = new Map()
 
+  function sizeLabel(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 1) return ''
+    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + ' GiB'
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB'
+    return bytes.toLocaleString('zh-CN') + ' B'
+  }
+
+  // Keep a real file input for keyboard, drag-and-drop and mobile pickers.
+  // The visual summary never reads the file or supplies a trusted digest.
+  for (const input of document.querySelectorAll('input[type=file]')) {
+    const frame = node('span', null, 'file-picker')
+    const face = node('span', null, 'file-face')
+    const meta = node('span', null, 'file-meta')
+    const name = node('bdi', null, 'file-name')
+    const size = node('span', null, 'file-size')
+    face.setAttribute('aria-hidden', 'true')
+    meta.append(name, size)
+    face.append(node('span', '选择文件', 'file-action'), meta)
+    input.before(frame)
+    frame.append(input, face)
+    function show(file) {
+      const chars = Array.from(file?.name || '')
+      name.textContent = chars.length > 52
+        ? chars.slice(0, 27).join('') + '…' + chars.slice(-20).join('') : file?.name || '未选择'
+      size.hidden = !file
+      size.textContent = file ? sizeLabel(file.size) || '空文件' : ''
+    }
+    input.addEventListener('change', () => show(input.files[0]))
+    input.form.addEventListener('reset', () => show())
+    show(input.files[0])
+  }
+
   function indicator(label) {
     const box = node('div', null, 'transfer')
     const detail = node('div', label, 'caption')
@@ -185,7 +217,7 @@ function transferView({ node, item, button, fetchAuth, notice, stale }) {
     downloads.clear()
   }
   return {
-    upload, exportRow, lock,
+    upload, exportRow, lock, sizeLabel,
     get uploading() { return uploads.size > 0 },
     get busy() { return uploads.size + downloads.size > 0 }
   }

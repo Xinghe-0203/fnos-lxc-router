@@ -750,9 +750,57 @@ input::placeholder {
 option {
   background: var(--solid);
 }
-input[type='file'] {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.file-picker {
+  position: relative;
+  min-width: 0;
+}
+.file-picker input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.file-face {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 8px;
+  min-height: 44px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--control);
+  pointer-events: none;
+}
+.file-action {
+  flex: none;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--tint);
+  color: var(--accent);
+}
+.file-meta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  font-weight: 500;
+  line-height: 1.38;
+}
+.file-size {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.file-picker input:focus-visible + .file-face {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.file-picker input:disabled {
+  cursor: not-allowed;
+}
+.file-picker input:disabled + .file-face {
+  opacity: 0.6;
+  border-style: dashed;
 }
 input[type='checkbox'] {
   width: 20px;
@@ -1307,7 +1355,7 @@ progress {
   .tab[aria-current] {
     text-decoration: underline;
   }
-  button:disabled {
+  button:disabled, .file-picker input:disabled + .file-face {
     opacity: 1;
     border-style: dashed;
   }

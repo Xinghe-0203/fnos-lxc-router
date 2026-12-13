@@ -507,11 +507,13 @@ function renderStatus() {
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs' : '导入已下载的镜像'
   $('#digest-help').textContent = isLxc()
     ? '请从可信来源核对所选 .tar.gz 的摘要。由固件转换时，填写转换结果的摘要，不是原始磁盘镜像的摘要。'
-    : '请从可信来源核对所选文件的摘要。压缩镜像与解压后的镜像摘要不同。'
+    : '格式按文件后缀预填，请先复核。请从可信来源核对文件摘要，压缩与解压后的摘要不同。'
   $('#network-link span').textContent = isLxc() ? '网络规划' : '查看实例'
   $('#artifact-note').hidden = !info.demo
   $('#cache-note').hidden = !isLxc() || info.demo
   $('#artifactImport [name=file]').accept = isLxc() ? '.tar.gz,.tgz' : '.img,.img.gz'
+  const importing = $('#artifactImport').hasAttribute('data-uploading')
+  for (const field of $$('#artifactImport input, #artifactImport select')) field.disabled = info.demo || importing
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
   $('#export-note').textContent = isLxc()
     ? '不支持导出 LXC 迁移包。'
@@ -601,9 +603,7 @@ function artifactRow(a, expanded) {
   }
   // These are catalog pins or previously recorded metadata, not a new
   // verification. Never follow a URL or fetch a digest from the browser.
-  let size = ''
-  if (Number.isSafeInteger(a.size) && a.size > 0)
-    size = a.size < 1048576 ? a.size.toLocaleString('zh-CN') + ' B' : (a.size / 1048576).toFixed(1) + ' MiB'
+  const size = transfers.sizeLabel(a.size)
   const state = a.cached ? '已缓存' : a.url ? (info.demo ? '不下载' : '') : '本地导入'
   const row = item(a.name, null, actions)
   const caption = row.querySelector('.caption')
@@ -641,7 +641,7 @@ function renderArtifacts(all) {
   }
   const expanded = new Set($$('#artifacts details[open]').map((el) => el.dataset.artifact))
   $('#artifacts').replaceChildren(
-    ...all.filter((a) => !isLxc() || a.kind !== 'image').map((a) => artifactRow(a, expanded))
+    ...all.filter((a) => a.kind !== (isLxc() ? 'image' : 'rootfs')).map((a) => artifactRow(a, expanded))
   )
   updateDownloadButtons()
 }
@@ -1105,6 +1105,12 @@ onForm('#create', async (d) => {
     return
   }
   track(await post('instances', data), data.name)
+})
+$('#artifactImport [name=file]').addEventListener('change', ({ target }) => {
+  if (isLxc()) return
+  const name = target.files[0]?.name.toLowerCase() || ''
+  $('#artifactImport [name=kind]').value =
+    name.endsWith('.img.gz') ? 'local-x86-64' : name.endsWith('.img') ? 'local-raw-x86-64' : ''
 })
 onForm('#artifactImport', async (d) => {
   const kind = d.get('kind'),

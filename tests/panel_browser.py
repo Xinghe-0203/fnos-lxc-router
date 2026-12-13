@@ -171,6 +171,55 @@ def check_gateway(page, secret):
         unlock(page, secret)
 
 
+def check_file_control(page, output, secret):
+    navigate(page, "dependencies")
+    page.locator("#artifact-title").click()
+    source = page.locator("#artifactImport [name=file]")
+    selected = page.locator("#artifactImport .file-name")
+    kind = page.locator("#artifactImport [name=kind]")
+    expect(page.locator("#artifacts")).not_to_contain_text("容器根文件系统")
+    expect(kind).to_have_value("")
+    page.set_viewport_size({"width": 320, "height": 660})
+    source.focus()
+    requests = []
+
+    def record(req):
+        requests.append(req.method)
+
+    page.on("request", record)
+    with page.expect_file_chooser() as picker:
+        source.press("Enter")
+    picker.value.set_files({
+        "name": "测试样本-" + "a" * 82 + ".img.gz",
+        "mimeType": "application/gzip", "buffer": bytes(1500)
+    })
+    expect(selected).to_contain_text("测试样本")
+    expect(selected).to_contain_text(".img.gz")
+    expect(kind).to_have_value("local-x86-64")
+    expect(page.locator("#artifactImport .file-size")).to_have_text("1,500 B")
+    expect(page.locator("#artifactImport [name=digest]")).to_have_value("")
+    assert not requests, requests
+    assert page.evaluate("document.documentElement.scrollWidth") == 320
+    capture(page, output, "kvm-picker-320")
+    source.set_input_files({"name": "测试样本.IMG", "mimeType": "application/octet-stream", "buffer": bytes(512)})
+    expect(kind).to_have_value("local-raw-x86-64")
+    refresh(page)
+    expect(kind).to_have_value("local-raw-x86-64")
+    expect(selected).to_contain_text("测试样本")
+    page.route("**/api/v1/status", lambda route: route.fulfill(
+        status=200, content_type="text/plain", body="invalid token"
+    ), times=1)
+    page.locator("#refresh").click()
+    expect(page.locator("#workspace")).to_be_hidden()
+    expect(selected).to_have_text("未选择")
+    expect(source).to_have_value("")
+    assert "测试样本" not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
+    assert all(method == "GET" for method in requests)
+    page.remove_listener("request", record)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    unlock(page, secret)
+
+
 def delayed_upload(page, selector, url):
     # Hold only a request to the local test manager, never the user's server.
     pending = []
@@ -245,6 +294,7 @@ def check_restore(page, archive, output):
     copy = response.json()
     assert copy["imported"] and copy["hold"] == "network" and copy["id"] != original["config"]["id"]
     expect(page.locator("#import [name=file]")).to_have_value("")
+    expect(page.locator("#import .file-name")).to_have_text("未选择")
     expect(page.locator("#notice")).to_contain_text(copy["id"])
     row = page.locator("#instances .item").filter(has_text=copy["id"])
     expect(row).to_contain_text("等待复核")
@@ -424,6 +474,7 @@ def check_download(page, secret, output=None):
 def check_plan(page, output, secret):
     expect(page.locator("#import button")).to_be_disabled()
     expect(page.locator("#artifactImport button")).to_be_disabled()
+    expect(page.locator("#artifactImport [name=file]")).to_be_disabled()
     expect(page.locator("#artifacts button")).to_have_count(0)
     navigate(page, "network")
     page.select_option("#create [name=bridge]", "ovs-demo-lan")
@@ -705,6 +756,7 @@ def check_catalog(page, output):
     with page.expect_response("**/api/v1/dependencies") as response:
         refresh(page)
     catalog = response.value.json()
+    expect(page.locator("#artifacts")).not_to_contain_text("Legacy BIOS")
     root = next(a for a in catalog if a["id"] == "openwrt-rootfs-x86-64")
     details = page.locator("#artifacts details[data-artifact=openwrt-rootfs-x86-64]")
     requests = []
@@ -800,6 +852,7 @@ def check_cache(page):
     expect(page.locator("#digest-help")).to_contain_text("填写转换结果的摘要")
     submit(archive.getvalue(), delayed=True)
     expect(page.locator("#notice")).to_contain_text("摘要与结构检查通过，尚未验证启动")
+    expect(page.locator("#artifactImport .file-name")).to_have_text("未选择")
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
     submit(gzip.compress(b"not a root filesystem"))
     expect(page.locator("#notice.error")).to_be_visible()
@@ -959,6 +1012,8 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         check_gateway(page, secret)
                         if cache_fixture:
                             check_cache(page)
+                    if mode == "kvm":
+                        check_file_control(page, output, secret)
                     if mode == "lxc-demo":
                         check_without_rootfs(page, output)
                         check_network(page, output)

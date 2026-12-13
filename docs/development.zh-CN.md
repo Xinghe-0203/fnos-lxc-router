@@ -79,6 +79,17 @@ python3 tools/check-preview.py dist/router-manager
 
 默认 `bash packaging/fpk/check.sh` 会运行以上两项，`--offline` 跳过管理器的回环及 Unix 套接字检查。Go 单元测试仍可能使用本地模拟服务。脚本没有启动真实 LXC 或 KVM，不能证明 LXC 迁移、飞牛网关、实际流量或 OpenClash 可用。实测范围见[分层验收记录](validation.zh-CN.md)。
 
+需要复核 KVM 实验的保留上限与重启行为，可运行 [80 份合成归档回归](../tools/check-export-retention.py)：
+
+```sh
+mkdir -p dist
+mkdir -m 700 dist/export-retained
+python3 -OB tools/check-export-retention.py dist/router-manager \
+  --work-dir "$(realpath dist/export-retained)"
+```
+
+它只启动临时本机回环演示，不读取真实备份。逐份比对管理器列出的 ID、长度、修改时间，以及重启前后下载的字节；另外核对超限拒绝与其他任务照常执行。每次运行保留独立私有子目录，包含临时管理密钥和合成文件，不要提交或对外分享。
+
 ### 可选：只测演示管理器进程
 
 在可读取本人子进程 `/proc` 的 Linux 开发机运行 `python3 tools/check-preview.py --measure dist/router-manager`。它不进入默认构建，不接受目标地址或并发参数，也不运行日常回归。程序只启动一个回环 LXC **演示**管理器：

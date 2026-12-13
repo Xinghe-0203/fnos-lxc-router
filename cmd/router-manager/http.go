@@ -52,13 +52,13 @@ type Instance struct {
 }
 
 type Job struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
-	Done   int64  `json:"done"`
-	Total  int64  `json:"total"`
-	Error  string `json:"error,omitempty"`
-	File   string `json:"-"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	Done       int64  `json:"done"`
+	Total      int64  `json:"total"`
+	Error      string `json:"error,omitempty"`
+	finishedAt time.Time
 }
 
 type Server struct {
@@ -109,6 +109,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/import", s.importArtifact)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.job)
+	s.mux.HandleFunc("GET /api/v1/exports", s.listExports)
 	s.mux.HandleFunc("GET /api/v1/exports/{id}", s.exportFile)
 	s.mux.HandleFunc("GET /api/v1/instances", s.instances)
 	s.mux.HandleFunc("POST /api/v1/instances", s.createInstance)
@@ -305,16 +306,24 @@ func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) launch(kind string, run func(context.Context, *Job) (string, error)) (Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	const maxRememberedJobs = 80
 	running := 0
-	for key, j := range s.jobs {
+	var oldest *Job
+	for _, j := range s.jobs {
 		if j.Status == "running" {
 			running++
-		} else if len(s.jobs) >= 80 && j.File == "" {
-			delete(s.jobs, key)
+		} else if oldest == nil || j.finishedAt.Before(oldest.finishedAt) {
+			oldest = j
 		}
 	}
-	if running >= 2 || len(s.jobs) >= 80 {
+	if running >= 2 {
 		return Job{}, errors.New("当前队列已满")
+	}
+	if len(s.jobs) >= maxRememberedJobs {
+		if oldest == nil {
+			return Job{}, errors.New("当前队列已满")
+		}
+		delete(s.jobs, oldest.ID)
 	}
 	j := &Job{ID: randID(12), Kind: kind, Status: "running"}
 	s.jobs[j.ID] = j
@@ -322,10 +331,10 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 	go func() {
 		ctx, done := context.WithTimeout(context.Background(), 3*time.Hour)
 		defer done()
-		p, e := run(ctx, j)
+		_, e := run(ctx, j)
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		j.File = p
+		j.finishedAt = time.Now()
 		if e != nil {
 			j.Status = "failed"
 			j.Error = e.Error()
@@ -352,28 +361,6 @@ func (s *Server) job(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, j)
 }
-func (s *Server) exportFile(w http.ResponseWriter, r *http.Request) {
-	j, ok := s.jobInfo(r.PathValue("id"))
-	if !ok || j.Status != "done" || j.File == "" {
-		failure(w, 404, "导出包尚未生成")
-		return
-	}
-	f, err := os.Open(j.File)
-	if err != nil {
-		failure(w, 404, "找不到导出包")
-		return
-	}
-	defer f.Close()
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=router-%s.fnrb", j.ID))
-	w.Header().Set("Content-Type", "application/octet-stream")
-	info, err := f.Stat()
-	if err != nil {
-		failure(w, 500, "无法读取导出包")
-		return
-	}
-	http.ServeContent(w, r, "router.fnrb", info.ModTime(), f)
-}
-
 func (s *Server) instanceDir(id string) string { return filepath.Join(s.cfg.Root, "instances", id) }
 func (s *Server) read(id string) (Instance, error) {
 	var x Instance
@@ -805,6 +792,15 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 		failure(w, 409, "先关机并结束试接，再导出整机")
 		return
 	}
+	room, err := s.hasExportSlot()
+	if err != nil {
+		failure(w, 500, "无法核对导出目录，请保留现有归档")
+		return
+	}
+	if !room {
+		failure(w, 409, fmt.Sprintf("导出保留已达上限（%d 份），不会覆盖旧包", exportRetention))
+		return
+	}
 	// The caller holds write while reserving this instance. Do not keep the global
 	// lock while streams are compressed; other guests must still be able to disconnect.
 	s.exporting[x.ID] = true
@@ -836,6 +832,11 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 		for i := 0; i < x.Disks; i++ {
 			src.Disks = append(src.Disks, backup.Disk{Path: filepath.Join(d, fmt.Sprintf("disk%d.raw", i)), Format: "raw"})
 		}
+		dir, e := s.openExportDir()
+		if e != nil {
+			return "", errors.New("无法核对导出目录")
+		}
+		defer dir.Close()
 		p := filepath.Join(s.cfg.Root, "exports", j.ID+".fnrb")
 		f, e := os.OpenFile(p+".partial", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
@@ -851,7 +852,10 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 		if e != nil {
 			return "", e
 		}
-		return p, os.Rename(p+".partial", p)
+		if e = publishExport(dir, p); e != nil {
+			return "", errors.New("无法确认归档已提交，已有归档不会被覆盖；请核对备份列表")
+		}
+		return p, nil
 	})
 	if err != nil {
 		delete(s.exporting, x.ID)
