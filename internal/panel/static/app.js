@@ -199,6 +199,7 @@ function onForm(selector, handler) {
     const form = e.currentTarget,
       submit = form.querySelector('button[type=submit]')
     if (submit.disabled) return
+    const previewFocus = form.id === 'create' && isLxc() && submit.matches(':focus-visible')
     submit.disabled = true
     notice('')
     submit.setAttribute('aria-busy', 'true')
@@ -210,6 +211,14 @@ function onForm(selector, handler) {
       submit.removeAttribute('aria-busy')
       if (form.id === 'loginform' || (snapshot && !snapshot.stale)) submit.disabled = false
       if (form.id === 'create' && !$('#create-note').hidden) submit.disabled = true
+      // The disabled submit button was not available to the dialog's native
+      // focus restoration. Leave other controls and the lock screen alone.
+      if (previewFocus && current === session && $('#modal').open) {
+        $('#modal').addEventListener('close', ({ currentTarget }) => {
+          const focused = document.activeElement
+          if (current === session && (focused === document.body || currentTarget.contains(focused))) submit.focus()
+        }, { once: true })
+      }
     }
   })
 }

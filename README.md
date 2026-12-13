@@ -8,7 +8,7 @@
 
 *真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
 
-**在飞牛里实际跑过吗？** 已在隔离的 fnOS 1.2.1202 虚拟机安装 0.1.2，并经应用中心[原位更新到 0.1.4](docs/upgrade.zh-CN.md)，原管理密钥和缓存记录保留。该机 13 项必查中 5 项通过，未找到原生 LXC 工具，网桥也未能读取。[查看飞牛实测截图与复测步骤](docs/validation.zh-CN.md)
+**在飞牛里实际跑过吗？** 在隔离的 fnOS 1.2.1202 虚拟机上，通过应用中心完成了 [0.1.5 → 0.1.6 更新确认](docs/upgrade.zh-CN.md#版本记录)。原管理密钥可用，两份缓存样本完整保留。但容器预检只通过 5/13 项，网桥仍无法读取。[0.1.6 验收记录](docs/validation.zh-CN.md#016-更新后复测)针对未签名调试包，不是正式安装版。
 
 **容器启动过吗？** 在另一台断网的 Debian 虚拟机上，[独立验收工具](docs/offline-incus.zh-CN.md#首次实测debian-上离线启动-openwrt)已启动 OpenWrt 非特权容器。工具未能确认关机，随后只读复查才确认已停。这不代表飞牛上已能运行 iStoreOS。
 
@@ -21,11 +21,11 @@
 | 检查运行环境 | 只读检查原生 LXC 或已有的本机 Incus、命名空间、cgroup、OVS、TUN 和透明代理相关内核能力。权限不足时可能只得到“待确认”。 |
 | 准备依赖 | 非演示模式可下载固定版本的 OpenWrt x86-64 rootfs、OpenClash 插件包，或导入自备的 rootfs。会写入应用私有缓存，不会安装。 |
 | 预览网络 | 选择已存在的网桥，填写独立 MAC、静态 IPv4 或上游 DHCP 客户端参数，查看隔离步骤与缺项。不会修改宿主路由、DNS、DHCP 或网桥。 |
-| 评估换机 | [Incus 迁移库](docs/migration.md)以合成数据验证了签名、完整性和离线恢复条件。面板**不能**跨设备恢复 iStoreOS 或 OpenClash。KVM 实验归档不适用于 LXC。 |
+| 评估换机 | 当前源码的「LXC 换机核对单」只读展示宿主预检、可见网桥和应用缓存，不在上述 0.1.6 测试包内。面板[不能跨设备恢复 iStoreOS 或 OpenClash](docs/migration.md)，KVM 归档也不适用于 LXC。 |
 
 FPK 只带管理器、内嵌网页及飞牛集成文件，不带系统镜像、插件、代理核心、LXC 或 Incus。选用 **OpenWrt 并不会得到 iStoreOS**。当前没有内置可信的 iStoreOS 容器下载源。iStoreOS 的 `.img.gz` 是整盘固件，不能直接用作容器根文件系统。开发者可在 Linux 上[从两份固定版本固件离线准备测试归档](docs/istoreos-offline.zh-CN.md)，但尚未据此验证容器启动。
 
-**OpenClash 还缺什么？** 分别用 iStoreOS 24.10.8（opkg）和 25.12.6（apk）[离线核对了对应的插件依赖](cmd/openclash-check/README.md)。两份固件的已装包清单都缺 `ruby` 和 `ruby-yaml`。这是对固定样本的检查，不代表装上两个包就能运行。
+**OpenClash 还缺什么？** iStoreOS 24.10.8 和 25.12.6 的[已装包清单](cmd/openclash-check/README.md)都缺直接依赖 `ruby`、`ruby-yaml`。按[已验签的 OpenWrt 索引快照](cmd/openclash-check/ruby.zh-CN.md)追踪，两份样本各另缺 9 个间接依赖。这里只核对包名，未验证二进制兼容性、安装或运行。
 
 ## 不用 NAS，先看演示
 
