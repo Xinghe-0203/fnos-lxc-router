@@ -23,6 +23,25 @@ from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
 
+MIGRATION_DOCS = "https://github.com/Xinghe-0203/fnos-lxc-router/blob/main/docs/migration.md"
+
+
+def guard_docs(page, origin):
+    # Never visit the external site during tests, including in new windows.
+    visited = []
+
+    def intercept(route):
+        req = route.request
+        if req.url.startswith(origin + "/"):
+            return route.continue_()
+        headers = req.all_headers()
+        visited.append(req.url == MIGRATION_DOCS and req.method == "GET" and
+                       "authorization" not in headers and "referer" not in headers)
+        route.fulfill(content_type="text/plain", body="Offline documentation fixture")
+
+    page.context.route("**/*", intercept)
+    return visited
+
 
 @contextmanager
 def manager(binary, runtime, demo):
@@ -51,6 +70,9 @@ def navigate(page, tab):
 def capture(page, directory, name, full=True):
     if directory:
         directory.mkdir(parents=True, exist_ok=True)
+        # Settle composited glass after viewport changes before capturing below the fold.
+        if full:
+            page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
         page.screenshot(path=directory / f"{name}.png", full_page=full)
 
 
@@ -168,7 +190,81 @@ def check_gateway(page, secret):
         expect(page.locator("#notice.error")).to_contain_text(message)
         expect(page.locator("#notice.error")).not_to_contain_text("private-marker")
         expect(page.locator("#key")).to_have_value("")
+        expect(page.locator("#move-host")).to_be_empty()
+        expect(page.locator("#move-cache")).to_be_empty()
         unlock(page, secret)
+
+
+def check_move(page, output, secret, demo, visited):
+    panel = page.locator("#lxc-migration")
+    host = panel.locator("#move-host")
+    cache = panel.locator("#move-cache")
+    link = panel.get_by_role("link")
+    requests = []
+
+    def record(req):
+        requests.append(req.method)
+
+    page.on("request", record)
+    for width in (320, 1440):
+        page.set_viewport_size({"width": width, "height": 900})
+        navigate(page, "migration")
+        expect(panel).to_be_visible()
+        expect(page.locator("#kvm-migration")).to_be_hidden()
+        expect(panel.locator("input, form, select")).to_have_count(0)
+        expect(panel).to_contain_text("不能执行离线迁移")
+        expect(panel).to_contain_text("两端是否兼容尚未确认")
+        assert secret not in panel.inner_html() and "192.168." not in panel.inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+        capture(page, output, ("lxc-demo" if demo else "lxc") + f"-move-{width}")
+        for count, name, tab in [(2, "查看概览", "overview"), (3, "查看依赖", "dependencies")]:
+            expect(page.locator("#title")).to_be_focused()
+            for _ in range(count):
+                page.keyboard.press("Tab")
+            expect(panel.get_by_role("button", name=name)).to_be_focused()
+            page.keyboard.press("Enter")
+            expect(page.locator(f"[data-section={tab}]")).to_be_visible()
+            navigate(page, "migration")
+    assert not requests and not visited  # no data requests or automatic external navigation
+    expect(link).to_have_attribute("href", MIGRATION_DOCS)
+    assert "noreferrer" in link.get_attribute("rel").split()
+    for _ in range(4):
+        page.keyboard.press("Tab")
+    expect(link).to_be_focused()
+    with page.context.expect_page() as opened:
+        page.keyboard.press("Enter")
+    docs = opened.value
+    expect(docs.locator("body")).to_contain_text("Offline documentation fixture")
+    assert docs.evaluate("window.opener === null") and visited == [True]
+    docs.close()
+
+    if demo:
+        expect(host).to_contain_text("模拟环境")
+        expect(cache).not_to_contain_text("已缓存")
+    else:
+        with page.expect_response("**/api/v1/status") as response:
+            refresh(page)
+        status = response.value.json()
+        checks = [c for c in status["report"]["checks"] if not c.get("optional")]
+        passed = sum(bool(c["ok"]) for c in checks)
+        expect(host).to_contain_text(f"{passed} / {len(checks)} 项通过")
+        restricted = {"arch": "amd64", "backend": "incus", "checks": [
+            {"id": "incus-api", "ok": True}, {"id": "tun", "ok": False, "status": "unknown"},
+            {"id": "lxc-info", "ok": False, "optional": True, "detail": "private-marker"}]}
+        page.route("**/api/v1/status", lambda r: r.fulfill(json={**status, "report": restricted}), times=1)
+        page.route("**/api/v1/bridges", fail_read, times=1)
+        page.route("**/api/v1/dependencies", fail_read, times=1)
+        refresh(page)
+        expect(host).to_contain_text("1 / 2 项通过")
+        expect(host).to_contain_text("读取失败")
+        expect(cache.locator("dd")).to_have_text(["读取失败"] * 4)
+        expect(panel).to_contain_text("1 项待核实")
+        expect(panel).not_to_contain_text("private-marker")
+        refresh(page)
+        expect(cache).not_to_contain_text("读取失败")
+    assert all(method == "GET" for method in requests)
+    page.remove_listener("request", record)
+    navigate(page, "overview")
 
 
 def check_file_control(page, output, secret):
@@ -923,6 +1019,9 @@ def check_cache(page):
     expect(local.locator("dt")).to_have_text("入库时的 SHA-256")
     expect(local.locator("dd")).to_have_text(original["sha256"])
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
+    navigate(page, "migration")
+    expect(page.locator("#move-cache dd").nth(1)).to_have_text(f"已缓存 · {len(archive.getvalue()):,} B")
+    expect(page.locator("#move-cache")).not_to_contain_text(original["sha256"])
 
 
 def check_jobs(page, output):
@@ -1026,6 +1125,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                 mode = runtime + ("-demo" if demo else "")
                 with manager(binary, runtime, demo) as (origin, secret):
                     page = browser.new_page(locale="zh-CN", reduced_motion="reduce", color_scheme="light")
+                    visited = guard_docs(page, origin)
                     archive_requests = []
                     page.on("request", lambda req: archive_requests.append(req.url)
                             if "/api/v1/exports" in req.url else None)
@@ -1069,6 +1169,10 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         else:
                             expect(page.locator("#import button")).to_be_disabled()
                             expect(page.locator("#create button")).to_be_disabled()
+                    if runtime == "lxc":
+                        check_move(page, output, secret, demo, visited)
+                    else:
+                        expect(page.locator("#lxc-migration")).to_be_hidden()
                     check_layout(page, mode, output)
                     if mode == "lxc":
                         check_display(page, output)
@@ -1090,6 +1194,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         assert not archive_requests, archive_requests
                         expect(page.locator("#export-index")).to_be_hidden()
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
+                    assert visited == ([True] if runtime == "lxc" else [])
                     page.locator("#signout").click()
                     expect(page.locator("#login")).to_be_visible()
                     expect(page.locator("#workspace")).to_be_hidden()

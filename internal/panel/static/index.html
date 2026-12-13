@@ -323,7 +323,57 @@
             </article>
           </section>
           <section data-section="migration" hidden>
-            <div class="layout">
+            <div id="lxc-migration" hidden>
+              <article class="pane">
+                <div class="row">
+                  <h2><svg aria-hidden="true"><use href="#checklist" /></svg>LXC 换机核对单</h2>
+                  <span class="badge wait">只读 · 暂不支持迁移</span>
+                </div>
+                <p id="move-scope"></p>
+                <div class="move-grid">
+                  <section>
+                    <div class="row">
+                      <h3>宿主预检</h3>
+                      <button class="link" data-target="overview">查看概览<svg aria-hidden="true"><use href="#arrow" /></svg></button>
+                    </div>
+                    <dl class="facts" id="move-host"></dl>
+                    <p id="move-result" class="caption"></p>
+                  </section>
+                  <section>
+                    <div class="row">
+                      <h3>应用缓存</h3>
+                      <button class="link" data-target="dependencies">查看依赖<svg aria-hidden="true"><use href="#arrow" /></svg></button>
+                    </div>
+                    <dl class="facts" id="move-cache"></dl>
+                    <p class="caption">缓存不代表已安装或可启动。初装 rootfs 不包含后来添加的插件、订阅和规则。</p>
+                  </section>
+                </div>
+              </article>
+              <article class="pane below">
+                <div class="row">
+                  <h2>仍需人工核实</h2>
+                  <a href="https://github.com/Xinghe-0203/fnos-lxc-router/blob/main/docs/migration.md"
+                     target="_blank" rel="noopener noreferrer external" referrerpolicy="no-referrer">
+                    迁移说明（GitHub，新窗口）
+                  </a>
+                </div>
+                <dl class="move-review">
+                  <div>
+                    <dt>源机数据</dt>
+                    <dd>保留原实例和完整备份。单独核对数据卷、iStoreOS 配置和 OpenClash 数据，订阅和密钥请加密保管。</dd>
+                  </div>
+                  <div>
+                    <dt>目标兼容性</dt>
+                    <dd>两端是否兼容尚未确认。需核实处理器架构、容器运行时、用户与组映射及剩余空间。</dd>
+                  </div>
+                  <div>
+                    <dt>网络隔离</dt>
+                    <dd>网桥可见不代表能接入。需另行核对 OVS 和 DHCP，避免相同 IP 或 MAC 的设备同时上线。</dd>
+                  </div>
+                </dl>
+              </article>
+            </div>
+            <div class="layout" id="kvm-migration" hidden>
               <article class="pane">
                 <h2>导入整机</h2>
                 <p id="migration-note">LXC 迁移执行尚未开放。后续会导入到新实例，不启动、不覆盖。</p>

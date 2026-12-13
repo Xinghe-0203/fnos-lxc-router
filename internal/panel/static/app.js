@@ -255,11 +255,15 @@ function metric(selector, text, tone = '') {
 function facts(selector, rows) {
   $(selector).replaceChildren(...rows.flatMap(([k, v]) => [node('dt', k), node('dd', v)]))
 }
-function readiness(checks, ready) {
+function requiredChecks(checks) {
   const required = checks.filter((c) => !c.optional)
   const passed = required.filter((c) => c.ok)
   const missing = required.filter((c) => !c.ok && c.status !== 'unknown')
   const pending = required.length - missing.length - passed.length
+  return { required, passed, missing, pending }
+}
+function readiness(checks, ready) {
+  const { required, passed, missing, pending } = requiredChecks(checks)
   $('.gauge').toggleAttribute('hidden', info.demo || !required.length)
   $('#passed-arc').setAttribute('stroke-dasharray', (required.length ? 100 * passed.length / required.length : 0) + ' 100')
   $('#passed-arc').setAttribute('stroke-linecap', !passed.length ? 'butt' : 'round')
@@ -403,6 +407,9 @@ function fileState() {
   } else rows.push(['整机迁移', isLxc() ? 'LXC 暂不支持' : '只读预览未开放'])
   facts('#file-state', rows)
 }
+function lxcBackend(report) {
+  return report?.backend === 'incus' ? 'Incus' : report?.backend === 'lxc' ? '原生 LXC' : '未核实'
+}
 function overview() {
   const { report, demo, runtime, observedAt, managerUptimeSeconds } = info
   const { bridgeError, instanceError, dependencyError, cached } = snapshot
@@ -438,7 +445,7 @@ function overview() {
   readiness(checks, report?.ready)
   const kvmVisible = checks.some((c) => c.id === 'kvm' && c.ok)
   const backend = isLxc()
-    ? { lxc: '原生 LXC', incus: 'Incus' }[report?.backend] || '未核实'
+    ? lxcBackend(report)
     : kvmVisible
       ? 'KVM 可见'
       : '未核实'
@@ -500,6 +507,49 @@ function overview() {
   $('#issues').replaceChildren(...issues)
 }
 
+// Only the existing local snapshot is available. Do not infer portability
+// from a cached installer or include host details, addresses or file paths.
+function renderMoveChecklist(artifacts) {
+  $('#kvm-migration').hidden = isLxc()
+  $('#lxc-migration').hidden = !isLxc()
+  if (!isLxc()) return
+  const { report, demo } = info
+  const { required, passed, missing, pending } = requiredChecks(report?.checks || [])
+  const arch = typeof report?.arch === 'string' && /^[a-z0-9_-]{1,16}$/.test(report.arch)
+    ? report.arch : '未上报'
+  const summary = required.length ? passed.length + ' / ' + required.length + ' 项通过' : '未上报'
+  const ovs = snapshot.bridgeError ? '读取失败' : bridges.length + ' 个可见'
+  $('#move-scope').textContent = (demo ? '演示模式，不核实真实设备。' : '这里只核对本机。') +
+    '飞牛面板暂不支持上传、导出或恢复 LXC 迁移包，也不能执行离线迁移。'
+  facts('#move-host', [
+    ['处理器架构', demo ? '模拟环境' : arch],
+    ['容器后端', demo ? '未探测' : lxcBackend(report)],
+    ['必查项', demo ? '未探测' : summary],
+    ['OVS 网桥', demo ? '未探测' : ovs]
+  ])
+  const gaps = [missing.length && missing.length + ' 项未通过', pending && pending + ' 项待核实']
+    .filter(Boolean).join('，')
+  const limited = !required.length || pending || snapshot.bridgeError || !report?.arch
+  const hint = limited ? '报告不完整，权限限制也可能影响探测结果。' : '宿主检查不能证明来宾可运行或可迁移。'
+  metric('#move-result',
+    demo ? '模拟结果不能代表本机或目标机的实际条件。' : (gaps ? gaps + '。' : '') + hint,
+    !demo && (gaps || limited) ? 'caption wait' : 'caption')
+
+  function cached(id) {
+    if (demo) return '未核实'
+    if (snapshot.dependencyError) return '读取失败'
+    const file = artifacts.find((item) => item.id === id)
+    if (file?.cached === false) return '未见缓存'
+    if (file?.cached !== true) return '未上报'
+    return ['已缓存', transfers.sizeLabel(file.size)].filter(Boolean).join(' · ')
+  }
+  facts('#move-cache', [
+    ['OpenWrt rootfs', cached('openwrt-rootfs-x86-64')],
+    ['自备 rootfs', cached('local-rootfs-x86-64')],
+    ['OpenClash .ipk', cached('openclash-ipk')],
+    ['OpenClash .apk', cached('openclash-apk')]
+  ])
+}
 function renderStatus() {
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '只读预览'
   $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
@@ -735,6 +785,7 @@ async function load(background = false) {
     chooseBridges()
     renderStatus()
     renderArtifacts(artifacts)
+    renderMoveChecklist(artifacts)
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
     renderTrials()
     overview()
@@ -1184,10 +1235,12 @@ function lock() {
   bridges = []
   snapshot = lastPlan = undefined
   $('#jobsWrap').hidden = true
+  $('#lxc-migration').hidden = $('#kvm-migration').hidden = true
   $('#login').hidden = false
   $$('#workspace form').forEach((form) => form.reset())
   updateAddressFields()
-  $$('#modalBody, #jobs, #exports, #export-index, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
+  $$('#modalBody, #jobs, #exports, #export-index, #move-host, #move-cache, #move-result, #move-scope, ' +
+     '#addresses, #instances, #checks, #issues, #artifacts, #host, ' +
      '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
   )

@@ -38,7 +38,14 @@ func TestManagementKeyRefusesUnsafeLeafObjects(t *testing.T) {
 		{"hardlink", func(p string) error { return os.Link(valid, p) }},
 		{"fifo", func(p string) error { return syscall.Mkfifo(p, 0600) }},
 		{"directory", func(p string) error { return os.Mkdir(p, 0700) }},
-		{"world-readable", func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("a", 32)), 0644) }},
+		{"world-readable", func(p string) error {
+			// A restrictive umask can remove group/other bits during creation.
+			// Set this synthetic fixture's exact mode without changing the test process umask.
+			if err := os.WriteFile(p, []byte(strings.Repeat("a", 32)), 0600); err != nil {
+				return err
+			}
+			return os.Chmod(p, 0644)
+		}},
 		{"oversize", func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("a", 257)), 0600) }},
 		{"delimiter", func(p string) error { return os.WriteFile(p, []byte(strings.Repeat("a", 32)+"\x00extra"), 0600) }},
 	} {
