@@ -1,0 +1,15 @@
+{
+  ".url": {
+    "fnos-router.Application": {
+      "title": "旁路由管理器",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fnos-router",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fnos-router",
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" }
+    }
+  }
+}

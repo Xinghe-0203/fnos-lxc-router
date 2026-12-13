@@ -1,0 +1,45 @@
+# 依赖缓存：来源、校验与离线导入
+
+管理器只缓存文件。安装 FPK、启动管理器或打开清单时不访问发布站点；下载由管理员触发。**已缓存不等于已安装，也不等于 NAS 能运行该文件。** 软件包不随 FPK 分发，不执行下载的脚本，不挂载镜像，不改宿主网络。
+
+## 先选对文件
+
+| 用途 | 条目 ID | 接受的文件 | 边界 |
+| --- | --- | --- | --- |
+| LXC 预览 | `openwrt-rootfs-x86-64` | OpenWrt x86-64 `rootfs.tar.gz` | 共享宿主内核的用户空间，不是 iStoreOS。 |
+| LXC 自备 | `local-rootfs-x86-64` | 自行准备的 x86-64 `.tar.gz` | 可用于保存自建 iStoreOS rootfs，必须提供可信摘要。尚未验证容器启动。 |
+| KVM 原型 | `istoreos-x86-64`、`istoreos-24-x86-64` | iStoreOS Legacy BIOS `.img.gz` | 包含 MBR 的整盘固件，不能当作容器 rootfs。 |
+| KVM 自备 | `local-x86-64`、`local-raw-x86-64` | 分别是 `.img.gz`、`.img` | 不接受 GPT 保护分区或 EFI 专用镜像。 |
+| 来宾插件 | `openclash-ipk`、`openclash-apk` | LuCI 插件包 | 在来宾中按实际包管理器选择 opkg 或 apk。不是完整代理内核、订阅或宿主依赖。 |
+
+目前核对的 [iStoreOS 固件目录](https://fw.koolcenter.com/iStoreOS/x86_64/)提供磁盘镜像；[ImageBuilder 摘要清单](https://fw.koolcenter.com/iStoreOS/ib/x86_64/sha256sums)中的构建工具不是可直接导入的运行时 rootfs。没有将第三方容器包标记为官方 iStoreOS。LXC 共享 NAS 内核；即使文件校验通过，也仍需独立验证容器权限、OVS、TUN、nftables 和透明代理能力。
+
+## 固定版本及校验依据
+
+下表为文件本身的字节数与 SHA-256（压缩文件不先解压）。[catalog.go](catalog.go) 中的 `releases()` 是运行时唯一来源。上游的滚动版本说明可能已经指向别的版本，应用不会在安装或下载时读取它来替换摘要。
+
+| 条目与发布依据 | 版本 | 字节数 | SHA-256 |
+| --- | --- | ---: | --- |
+| [OpenWrt x86-64 rootfs](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums) | 25.12.6 | 4828527 | `55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d1930456da4` |
+| [iStoreOS 25 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest.v2) | 25.12.6-2026112721 | 234296378 | `da562d907bd3fbbece1a9dc54eccec74031f81a3ce7ee73ac588f8223bfda32f` |
+| [iStoreOS 24 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | 24.10.8-2026073111 | 241428616 | `2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c` |
+| [OpenClash IPK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | 0.48.002 | 10710754 | `f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e` |
+| [OpenClash APK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | 0.48.002 | 10702048 | `f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b` |
+
+[OpenWrt](https://github.com/openwrt/openwrt/blob/v25.12.6/COPYING) 与 [iStoreOS](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING) 的主仓库 COPYING 标注 GPL-2.0-only，其他组件可能使用不同许可证；[OpenClash v0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE) 主仓库为 MIT。不要据此推断第三方包、代理内核或数据文件的许可范围。
+
+## 如何离线导入
+
+1. 先从可信发布记录或自己的受控构建环境取得预期的 64 位十六进制 SHA-256。对下载后才拿到的未知文件自行计算摘要，只能检查后续传输是否改变文件，不能证明来源安全。
+2. 在 Linux 用 `sha256sum 文件名`，或在 PowerShell 用 `Get-FileHash -Algorithm SHA256 文件名`，将本地结果与预期值核对。对 `.tar.gz` 或 `.img.gz` 计算压缩包本身的摘要。
+3. 在非演示模式选择对应的离线条目，提交原始文件和摘要。接口是已授权的 `POST /api/v1/dependencies/{id}/import`，请求体为文件原始字节，摘要放在 `X-Artifact-SHA256`，不是 multipart。若导入官方条目，仍必须匹配内置大小和摘要，不能用请求头覆盖。
+
+`.tar.gz` 和 `.img.gz` 上限各 512 MiB；磁盘解压或原始镜像上限 8 GiB。HTTP 层和网关还可能限制单次上传大小。插件包上限 32 MiB，且必须与固定版本大小完全相同。离线 rootfs 在缓存时只检查摘要和 gzip 文件头，不解包；导入器仍须验证 tar 条目、链接、大小和目标路径。通过校验不代表内容可信或可启动。
+
+## 故障与维护
+
+- **下载失败**：仅请求清单内固定 HTTPS 地址，允许 OpenClash 官方 GitHub 发布页向发布资源 CDN 跳转一次。若上游路径变更、发生二次跳转或网络超时，先核对上游，再选离线导入；不要取消校验。
+- **摘要不符**：核对版本、架构、文件名、压缩格式和大小。不要将报错中的文件摘要直接写回清单。替换版本时由维护者核实发布信息、签名或可信摘要及实际文件，再同步更新 URL、大小、摘要与本文表格。
+- **缓存状态**：`Catalog` 只检查是否存在以及大小，不对大文件反复计算摘要。`OpenRootFS`、`Extract` 和 `Path` 使用前重新校验。前两者通过同一文件描述符读取；调用方须关闭 `OpenRootFS` 返回的文件，`Extract` 写入失败须丢弃临时磁盘。
+- **并发与中断**：一个私有目录只运行一个管理器。同一条目不能同时写入或删除。核验完成后才在同目录改名；本地条目以独立摘要指针切换版本。普通失败或取消会清理临时文件，突然断电仍可能留下未引用文件。缓存不是备份，实例盘和迁移包必须分目录保存。离线上传调用方负责中断阻塞的请求体。
+- **验证范围**：从仓库根目录执行 `go test -race ./internal/downloads` 与 `go vet ./internal/downloads`。测试使用临时目录、合成镜像和本地 TLS 服务，不下载固件，不启动来宾，不连接真实 NAS。

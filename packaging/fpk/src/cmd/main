@@ -1,0 +1,132 @@
+#!/bin/bash
+# fnOS native application. Never configure the host network from a lifecycle hook.
+set -eu
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+control_key=${wizard_control_key:-}
+unset wizard_control_key TRIM_API_TOKEN
+
+fail() {
+    echo "$1" >&2
+    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+# fnOS supplies either /var/apps-style links or physical per-volume directories.
+[[ ${TRIM_APPNAME:-fnos-router} == fnos-router && $EUID != 0 ]] ||
+    fail '请用旁路由管理器的专用应用用户执行。'
+dest=$(readlink -e -- "${TRIM_APPDEST:-}") || fail '安装目录不可用。'
+data=$(readlink -e -- "${TRIM_PKGVAR:-}") || fail '数据目录不可用。'
+[[ -d $dest && -d $data && $dest != "$data" &&
+   ( $dest == */@appcenter/fnos-router || $dest == */fnos-router/target ) &&
+   ( $data == */@appdata/fnos-router || $data == */fnos-router/var ) ]] ||
+    fail '目录与旁路由管理器不匹配，已拒绝操作。'
+bin="$dest/server/router-manager"
+sock="$dest/app.sock"
+key="$data/management.key"
+state="$data/.manager"
+[[ ! -L $state ]] && mkdir -p -m 700 "$state" && [[ -O $state ]] ||
+    fail '运行目录归属异常。'
+chmod 700 "$state"
+pidfile="$state/pid"
+log="$state/manager.log"
+for file in "$state/lock" "$pidfile" "$log" "$sock" "$key"; do
+    [[ ! -L $file ]] || fail '拒绝操作符号链接。'
+done
+for file in "$state/lock" "$pidfile" "$log" "$key"; do
+    [[ ! -e $file || ( -f $file && -O $file && $(stat -c %h "$file") == 1 ) ]] ||
+        fail '运行文件的类型、归属或链接数异常。'
+done
+exec 9>>"$state/lock"
+flock -w 25 9 || fail '锁定管理器失败，请检查 util-linux 或稍后重试。'
+
+setup() {
+    [[ -n $control_key ]] || return 0
+    [[ $control_key =~ ^[a-zA-Z0-9_-]{32,128}$ ]] || fail '管理密钥格式不正确。'
+    if [[ -e $key ]]; then
+        [[ -f $key && -O $key && $(stat -c %a "$key") == 600 &&
+           $(<"$key") == "$control_key" ]] || fail '密钥已存在，不会覆盖。请留空以继续使用原密钥。'
+        return 0
+    fi
+    (set -C; printf '%s\n' "$control_key" > "$key") || fail '无法写入管理密钥。'
+}
+
+# Store the Linux process start time as well as the pid; a recycled pid is not ours.
+birth() {
+    local fields
+    IFS= read -r fields < "/proc/$1/stat" || return 1
+    fields=${fields##*) }
+    read -ra fields <<< "$fields"
+    printf '%s' "${fields[19]:-}"
+}
+
+running() {
+    [[ -f $pidfile ]] && read -r pid stamp < "$pidfile" &&
+    [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 && $stamp =~ ^[0-9]+$ &&
+       /proc/$pid/exe -ef $bin && $(birth "$pid") == "$stamp" ]]
+}
+
+# A request without the fnOS administrator header must be denied, even locally.
+ready() {
+    [[ -S $sock && -O $sock && $(stat -c %a "$sock") == 600 ]] &&
+    [[ $(curl -q -s --max-time 1 --noproxy '*' --unix-socket "$sock" \
+        -o /dev/null -w '%{http_code}' http://localhost/app/fnos-router/) == 403 ]]
+}
+
+clean_stale() {
+    if [[ -e $sock ]]; then
+        [[ -S $sock && -O $sock && -r /proc/net/unix ]] || fail '套接字路径异常。'
+        if grep -Fq -- " $sock" /proc/net/unix; then
+            fail '套接字仍被占用，请检查管理器进程。'
+        else
+            [[ $? == 1 ]] || fail '无法确认套接字是否在用。'
+        fi
+        unlink -- "$sock"
+    fi
+    [[ ! -f $pidfile ]] || unlink -- "$pidfile"
+}
+
+stop() {
+    if running; then
+        kill -TERM "$pid" || fail '停止管理器失败。'
+        for ((i=0; i<100; i++)); do
+            running || break
+            sleep 0.1
+        done
+        if running; then fail '管理器仍在运行，已中止操作。'; fi
+    fi
+    clean_stale
+}
+
+start() {
+    if running; then ready || fail '管理器运行中但未就绪，请检查日志。'; return; fi
+    [[ -f $bin && -x $bin && ! -L $bin && ! -L $dest/server ]] || fail '管理器不可执行。'
+    command -v curl >/dev/null || fail '系统缺少 curl，无法验证统一网关服务。'
+    clean_stale
+    # Do not pass wizard inputs, fnOS API credentials or caller-specific environment.
+    env -i PATH="$PATH" LC_ALL=C HOME="$data" \
+        "$bin" --runtime lxc --socket "$sock" --gateway-prefix /app/fnos-router --data-dir "$data" \
+        9>&- </dev/null > "$log" 2>&1 &
+    pid=$!
+    stamp=$(birth "$pid") || fail '进程启动失败。'
+    printf '%s %s\n' "$pid" "$stamp" > "$pidfile"
+    local deadline=$((SECONDS + 10))
+    while (( SECONDS < deadline )); do
+        if running && ready; then return 0; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    stop
+    fail '管理器启动失败，请检查应用数据目录 .manager/manager.log。'
+}
+
+case "${1:-}" in
+    setup) setup ;;
+    start) start ;;
+    stop) stop ;;
+    restart) stop; start ;;
+    status) running && ready || exit 3 ;;
+    *) fail '未知的管理器操作。' ;;
+esac

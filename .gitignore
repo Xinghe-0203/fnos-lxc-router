@@ -1,0 +1,5 @@
+/router-data/
+/dist/
+/router-manager
+*.fpk
+*.fnrb

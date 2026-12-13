@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>飞牛旁路由</title><link rel="stylesheet" href="./style.css"><script defer src="./app.js"></script></head>
+<body><div class="canvas">
+<header class="top glass">
+ <div class="brand"><span class="mark" aria-hidden="true">⌁</span>飞牛旁路由</div>
+ <nav aria-label="主要功能">
+  <button class="tab" data-target="overview" aria-current="page">概览</button><button class="tab" data-target="network">实例与网络</button><button class="tab" data-target="dependencies">依赖</button><button class="tab" data-target="migration">迁移</button>
+ </nav>
+ <button class="quiet" id="signout" hidden>锁定</button>
+</header>
+<main>
+<section class="intro"><div class="eyebrow">iStoreOS · Open vSwitch</div><h1>你的独立旁路由。</h1><p>预检独立局域网 IP、OVS 接口和迁移条件，不自动改动飞牛网络。</p></section>
+<div class="notice" id="notice" role="status" hidden></div>
+<section class="glass pane login" id="login">
+ <h2>打开管理面板</h2><p>输入安装向导设置的管理密钥。离开或刷新页面即锁定。</p>
+ <form id="loginform"><label>管理密钥<input id="key" type="password" minlength="32" autocomplete="current-password" required></label><button class="primary" type="submit">解锁面板</button></form>
+</section>
+<div id="workspace" hidden>
+<section data-section="overview"><div class="layout">
+ <article class="glass pane"><div class="row"><h2>运行环境</h2><span class="badge" id="mode">正在检查</span></div><div id="checks" class="list"></div></article>
+ <article class="glass pane"><h2>接入前检查</h2><p>仅使用已有 OVS 网桥。首次启动先断开网线，在来宾控制台核对 DHCP 和 IP，再让一台终端试用。</p><p id="runtime-note">当前 LXC 仅生成计划，不接入或改动飞牛网络。</p><button class="quiet tab" data-target="network">打开实例</button></article>
+</div></section>
+<section data-section="network" hidden>
+ <article class="glass pane"><div class="row"><h2>旁路由实例</h2><button class="quiet" id="refresh">刷新</button></div><div id="instances" class="list"></div></article>
+ <article class="glass pane below"><h2>创建独立实例</h2><p>新机默认断网。检查来宾网卡之后才能试接局域网。</p>
+  <form id="create" class="fields">
+   <label>名称<input name="name" required maxlength="60" value="iStoreOS"></label>
+   <label>已有 OVS 网桥<select name="bridge" required></select></label>
+   <label>镜像<select name="imageId" required></select></label>
+   <label>地址方式<select name="addressMode"><option value="static">静态 IPv4</option><option value="dhcp">由上游 DHCP 分配</option></select></label>
+   <label data-static>地址（CIDR）<input name="address" placeholder="192.168.1.2/24"></label><label data-static>上游网关<input name="gateway" placeholder="192.168.1.1"></label>
+   <label data-static>DNS（逗号分隔）<input name="dns" placeholder="192.168.1.1"></label><label>MAC（可选）<input name="mac" placeholder="默认生成独立地址"></label>
+   <label>内存 MiB<input name="memoryMiB" type="number" value="512" min="128" max="8192" required></label><label>虚拟 CPU<input name="vcpus" type="number" value="1" min="1" max="8" required></label>
+   <button class="primary" type="submit">创建实例</button>
+  </form>
+ </article>
+</section>
+<section data-section="dependencies" hidden><article class="glass pane">
+ <div class="row"><h2>按需依赖</h2><span class="badge">不随 FPK 打包</span></div><p>优先复用飞牛已有的虚拟化能力。下载并校验镜像或包，不会在宿主机执行它们。</p>
+ <div id="artifacts" class="list"></div>
+ <details><summary>导入已下载的镜像</summary><form id="artifactImport" class="fields">
+  <label>格式<select name="kind"><option value="local-x86-64">x86-64 .img.gz</option><option value="local-raw-x86-64">x86-64 .img</option></select></label>
+  <label>文件<input name="file" type="file" required></label><label>官方 SHA-256<input name="digest" pattern="[0-9a-fA-F]{64}" required></label><button class="primary" type="submit">验证并入库</button>
+ </form></details>
+</article></section>
+<section data-section="migration" hidden><div class="layout">
+ <article class="glass pane"><h2>导入整机</h2><p id="migration-note">LXC 迁移执行尚未开放。后续会导入到新实例，不启动、不覆盖。</p>
+ <form id="import"><label>迁移包<input name="file" type="file" accept=".fnrb" required></label><button type="submit" class="primary">校验并导入</button></form></article>
+ <article class="glass pane"><h2>导出整机</h2><p>先在实例页确认关机，再开始导出。文件可能含 OpenClash 订阅和凭据，请妥善保管。</p><div id="exports" class="list"></div></article>
+</div></section>
+<article class="glass pane below" id="jobsWrap" hidden><h2>后台任务</h2><div class="list" id="jobs"></div></article>
+</div>
+</main></div>
+<dialog id="modal"><div class="row"><h2 id="modalTitle">实例操作</h2><button type="button" class="quiet" id="close">关闭</button></div><div id="modalBody"></div></dialog>
+</body></html>

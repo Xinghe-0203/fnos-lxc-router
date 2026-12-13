@@ -1,0 +1,111 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+const testKey = "test-only-management-key-at-least-32-characters"
+
+func runRequest(t *testing.T, s *Server, method, path, body, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPlanIsReadOnlyAndRequiresKey(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc", Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"name":"路由测试","bridge":"ovs-demo-lan","addressMode":"static","address":"192.168.15.8/24","gateway":"192.168.15.1","dns":["192.168.15.1"],"memoryMiB":512,"vcpus":1,"imageId":"openwrt-rootfs-x86-64"}`
+	path := "/api/v1/lxc/plan"
+	if x := runRequest(t, s, http.MethodPost, path, valid, ""); x.Code != 401 {
+		t.Fatal(x.Code)
+	}
+	x := runRequest(t, s, http.MethodPost, path, valid, testKey)
+	var plan map[string]any
+	if x.Code != 200 || json.Unmarshal(x.Body.Bytes(), &plan) != nil || plan["isolated"] != true || plan["unprivileged"] != true {
+		t.Fatalf("plan failed: %d %s", x.Code, x.Body)
+	}
+	if a := s.entries(); len(a) != 0 {
+		t.Fatalf("plan unexpectedly created an instance: %v", a)
+	}
+	for _, bad := range []string{
+		strings.Replace(valid, "ovs-demo-lan", "unknown", 1),
+		strings.Replace(valid, "192.168.15.8/24", "192.168.15.1/24", 1),
+		strings.Replace(valid, "openwrt-rootfs-x86-64", "istoreos-x86-64", 1),
+	} {
+		if r := runRequest(t, s, http.MethodPost, path, bad, testKey); r.Code != 400 {
+			t.Errorf("invalid plan accepted: %d %s", r.Code, r.Body)
+		}
+	}
+}
+
+func TestPreviewCannotCreateRealInstance(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := runRequest(t, s, http.MethodPost, "/api/v1/instances", "{}", testKey)
+	if x.Code != 409 {
+		t.Fatalf("preview must refuse mutations, got %d", x.Code)
+	}
+}
+
+func TestGatewayAndLocalKeys(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc", Gateway: true, Prefix: "/app/fnos-router", Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path   string
+		admins []string
+		auth   string
+		want   int
+	}{
+		{"/app/fnos-router/", nil, "", 403},
+		{"/app/fnos-router/", []string{"1"}, "", 403},
+		{"/app/fnos-router/", []string{"true", "true"}, "", 403},
+		{"/app/fnos-router", []string{"true"}, "", 307},
+		{"/outside", []string{"true"}, "", 404},
+		{"/app/fnos-router/api/v1/status", []string{"true"}, testKey, 401},
+		{"/app/fnos-router/api/v1/status", []string{"true"}, "Bearer " + testKey, 200},
+	} {
+		r := httptest.NewRequest("GET", c.path, nil)
+		for _, a := range c.admins {
+			r.Header.Add("X-Trim-Isadmin", a)
+		}
+		if c.auth != "" {
+			r.Header.Set("Authorization", c.auth)
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		if rec.Code != c.want {
+			t.Errorf("%s: got %d, want %d", c.path, rec.Code, c.want)
+		}
+	}
+}
+
+func TestLxcDemoCannotUseKvmMutationRoutes(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc", Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/instances", "/api/v1/import"} {
+		if r := runRequest(t, s, http.MethodPost, path, "{}", testKey); r.Code != http.StatusConflict {
+			t.Errorf("LXC demo must not call KVM flow %s: %d", path, r.Code)
+		}
+	}
+	if _, err = NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc", Live: true}); err == nil {
+		t.Fatal("an embedded caller must not enable unimplemented LXC mutations")
+	}
+}

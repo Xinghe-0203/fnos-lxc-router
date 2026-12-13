@@ -1,0 +1,10 @@
+#!/bin/bash
+if [[ ${wizard_confirm_backup:-} != BACKUP ]]; then
+    msg="请先关闭来宾系统并将备份保存在应用目录外，确认后再卸载。"
+    echo "$msg" >&2
+    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then
+        echo "$msg" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+fi
+exec "$(dirname -- "$0")/main" stop

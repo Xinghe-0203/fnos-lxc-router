@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Only use your own output from build.sh. No appcenter-cli or host-network mutation.
+set -euo pipefail
+[[ $EUID != 0 && $# -ge 1 && $# -le 2 && ( -f $1 || -d $1 ) && ${2:---socket} =~ ^--(offline|socket)$ ]] ||
+    { echo "usage (non-root): $0 own-build.fpk [--offline|--socket]" >&2; exit 2; }
+pkg=$(realpath "$1")
+temp=$(mktemp -d)
+cd "$temp"
+export TRIM_APPNAME=fnos-router TRIM_APPDEST="$temp/fnos-router/target" TRIM_PKGVAR="$temp/fnos-router/var"
+export TRIM_TEMP_LOGFILE="$temp/message"
+unset wizard_control_key wizard_confirm_backup
+mkdir -p "$TRIM_APPDEST" "$TRIM_PKGVAR"
+if [[ -d $pkg ]]; then
+    cp -R "$pkg/cmd" .
+    cp -R "$pkg/app/." "$TRIM_APPDEST/"
+else
+    tar xzf "$pkg" cmd app.tgz
+    tar xzf app.tgz -C "$TRIM_APPDEST"
+fi
+trap 'cmd/main stop >/dev/null 2>&1 || :; rm -rf -- "$temp"' EXIT
+expect() {
+    local rc=0 expected=$1
+    shift
+    "$@" >/dev/null 2>&1 || rc=$?
+    [[ $rc == "$expected" ]] || { echo "expected $expected, got $rc: $1" >&2; exit 1; }
+}
+key=0123456789abcdef0123456789abcdef
+keyfile="$TRIM_PKGVAR/management.key"
+state="$TRIM_PKGVAR/.manager"
+cmd/install_init
+cmd/install_callback
+[[ ! -e $keyfile ]]
+wizard_control_key='not-valid' expect 1 cmd/install_callback
+wizard_control_key="$key" cmd/install_callback
+wizard_control_key="$key" cmd/install_callback
+[[ $(stat -c %a "$keyfile") == 600 && $(<"$keyfile") == "$key" ]]
+wizard_control_key="a$key" expect 1 cmd/install_callback
+[[ $(<"$keyfile") == "$key" ]]
+TRIM_APPNAME=other expect 1 cmd/main start
+TRIM_APPDEST="$TRIM_PKGVAR" expect 1 cmd/main stop
+expect 3 cmd/main status
+expect 1 cmd/main typo
+printf '%s 123\n' "$$" > "$state/pid"
+cmd/main stop
+[[ ! -e $state/pid ]]
+# A non-networked stand-in tests exact process ownership even when the sandbox
+# doesn't support Unix sockets. Never signal an unrelated process.
+bin="$TRIM_APPDEST/server/router-manager"
+mv "$bin" "$temp/manager"
+cp /bin/sleep "$bin"
+"$bin" 12 &
+child=$!
+stamp=$(awk '{print $22}' "/proc/$child/stat")
+printf '%s 0\n' "$child" > "$state/pid"
+cmd/main stop
+kill -0 "$child"
+printf '%s %s\n' "$child" "$stamp" > "$state/pid"
+cmd/main stop
+if kill -0 "$child" 2>/dev/null; then echo 'owned process not stopped' >&2; exit 1; fi
+wait "$child" 2>/dev/null || :
+mv "$temp/manager" "$bin"
+ln -s "$keyfile" "$state/pid"
+expect 1 cmd/main stop
+unlink "$state/pid"
+ln "$keyfile" "$state/manager.log"
+expect 1 cmd/main status
+unlink "$state/manager.log"
+mkfifo "$state/pid"
+expect 1 cmd/main status
+unlink "$state/pid"
+[[ $(<"$keyfile") == "$key" ]]
+echo test > "$TRIM_PKGVAR/keep.me"
+cmd/upgrade_init
+cmd/upgrade_callback
+expect 1 cmd/uninstall_init
+wizard_confirm_backup=BACKUP cmd/uninstall_init
+cmd/uninstall_callback
+[[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
+if grep -Fq "$key" "$TRIM_TEMP_LOGFILE"; then echo "secret leak" >&2; exit 1; fi
+echo 'OK: lifecycle guardrails, key setup, stale PID, upgrade/uninstall hooks (no OS cleanup)'
+if [[ ${2:-} == --offline ]]; then
+    echo 'SKIP: no live Unix socket lifecycle checks requested'
+    exit 0
+fi
+if ! cmd/main start; then cat "$state/manager.log" >&2; exit 1; fi
+cmd/main status
+pid=$(<"$state/pid")
+cmd/main start
+[[ "$(<"$state/pid")" == "$pid" ]]
+code() {
+    local path=$1
+    shift
+    curl -q -sS --noproxy '*' --max-time 3 --unix-socket "$TRIM_APPDEST/app.sock" \
+        -o /dev/null -w '%{http_code}' "http://localhost/app/fnos-router/$path" "$@"
+}
+admin=(-H 'X-Trim-Isadmin: true' -H 'X-Trim-Userid: 1000')
+[[ $(code '') == 403 && $(code '' -H 'X-Trim-Isadmin: false') == 403 ]]
+[[ $(code '' "${admin[@]}") == 200 && $(code app.js "${admin[@]}") == 200 ]]
+[[ $(code api/v1/dependencies "${admin[@]}") == 401 ]]
+[[ $(code api/v1/dependencies "${admin[@]}" -H "Authorization: Bearer $key") == 200 ]]
+cmd/main restart
+cmd/main status
+cmd/main stop
+cmd/main stop
+expect 3 cmd/main status
+[[ ! -e "$TRIM_APPDEST/app.sock" && $(<"$keyfile") == "$key" ]]
+echo 'OK: Unix socket, simulated admin gateway, API key, start/restart/stop'

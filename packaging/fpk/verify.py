@@ -1,0 +1,123 @@
+"""Verify either our CI staging directory or the actual fnpack archive."""
+import hashlib
+import io
+import json
+import re
+import sys
+import tarfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SCRIPTS = {"cmd/" + n for n in (
+    "main", "install_init", "install_callback", "config_init", "config_callback",
+    "upgrade_init", "upgrade_callback", "uninstall_init", "uninstall_callback",
+)}
+CONFIG = {"config/privilege", "config/resource"}
+OUTER = SCRIPTS | CONFIG | {"manifest", "ICON.PNG", "ICON_256.PNG",
+                            "wizard/install", "wizard/uninstall"}
+BINARY = "server/router-manager"
+INNER = {BINARY, "ui/config", "ui/images/icon_64.png", "ui/images/icon_256.png"}
+
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def manifest(raw):
+    result = {}
+    for line in raw.decode().splitlines():
+        if not line.strip():
+            continue
+        k, sep, v = line.partition("=")
+        k = k.strip()
+        require(sep and k and k not in result, f"malformed or duplicate manifest field: {k}")
+        result[k] = v.strip()
+    return result
+
+
+def unpack(archive, expected):
+    """Validate names and modes before reading, never extract to the filesystem."""
+    allowed_dirs = {str(p) for n in expected for p in Path(n).parents if str(p) != "."}
+    seen = set()
+    result = {}
+    for member in archive:
+        name = member.name
+        require(name not in seen and not member.mode & 0o7000, f"duplicate/unsafe member: {name}")
+        seen.add(name)
+        if member.isdir():
+            require(name in allowed_dirs, f"unexpected directory: {name}")
+            continue
+        require(member.isreg() and name in expected, f"unexpected payload: {name}")
+        if name in SCRIPTS or name == BINARY:
+            require(member.mode & 0o100 and not member.mode & 0o022, f"unsafe executable: {name}")
+        result[name] = archive.extractfile(member).read()
+    require(set(result) == expected, f"missing files: {expected - result.keys()}")
+    return result
+
+
+def payload(path):
+    if path.is_dir():
+        files = {str(p.relative_to(path)) for p in path.rglob("*") if p.is_file()}
+        require(files == OUTER | {"app/" + n for n in INNER}, "unexpected stage inventory")
+        outer = {n: (path / n).read_bytes() for n in OUTER}
+        inner = {n: (path / "app" / n).read_bytes() for n in INNER}
+        return outer, inner
+    with tarfile.open(path) as pkg:
+        outer = unpack(pkg, OUTER | {"app.tgz"})
+    # fnpack 1.3.4 includes config twice, and records app.tgz MD5 for format
+    # compatibility. This is NOT a substitute for the SHA-256 or a signature.
+    blob = outer.pop("app.tgz")
+    require(manifest(outer["manifest"]).get("checksum") ==
+            hashlib.md5(blob, usedforsecurity=False).hexdigest(), "fnpack checksum mismatch")
+    with tarfile.open(fileobj=io.BytesIO(blob)) as app:
+        inner = unpack(app, INNER | CONFIG)
+    for name in CONFIG:
+        require(inner.pop(name) == outer[name], f"conflicting {name} in app.tgz")
+    return outer, inner
+
+
+def verify(path, binary):
+    outer, inner = payload(path)
+    meta = manifest(outer["manifest"])
+    meta.pop("checksum", None)
+    require(meta == manifest((ROOT / "src/manifest").read_bytes()), "manifest differs from source")
+    require(meta["appname"] == "fnos-router" and meta["platform"] == "x86"
+            and meta["source"] == "thirdparty" and meta["checkport"] == "false"
+            and meta["desktop_applaunchname"] == "fnos-router.Application"
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", meta["version"])
+            and "service_port" not in meta and "install_dep_apps" not in meta,
+            "unexpected platform, port, dependency or identity")
+    for name in SCRIPTS | CONFIG | {"wizard/install", "wizard/uninstall"}:
+        src = ROOT / "src" / name
+        expected = src.read_bytes() if src.is_file() else b"#!/bin/bash\nexit 0\n"
+        require(outer[name] == expected, f"{name} differs from source")
+    script = outer["cmd/main"]
+    require(b"--runtime lxc --socket" in script and b"--enable-live" not in script
+            and b"--listen" not in script, "unexpected runtime or listener")
+    require(json.loads(outer["config/privilege"]) == {"defaults": {"run-as": "package"}},
+            "privileged process")
+    require(json.loads(outer["config/resource"]) == {}, "unexpected resources")
+    for n in ("install", "uninstall"):
+        require(isinstance(json.loads(outer["wizard/" + n]), list), "invalid wizard")
+    entries = json.loads(inner["ui/config"])[".url"]
+    conf = entries["fnos-router.Application"]
+    require(len(entries) == 1 and conf["gatewayPrefix"] == conf["url"] == "/app/fnos-router"
+            and conf["gatewaySocket"] == "app.sock" and conf["allUsers"] is False
+            and conf["control"]["accessPerm"] == "readonly" and "port" not in conf,
+            "admin gateway metadata mismatch")
+    for icon, size in (("ICON", 64), ("ICON_256", 256)):
+        require(outer[f"{icon}.PNG"] == inner[f"ui/images/icon_{size}.png"]
+                == (ROOT / f"assets/{icon}.png").read_bytes(), f"unexpected icon: {icon}")
+    manager = inner[BINARY]
+    require(manager == binary.read_bytes(), "binary mismatch")
+    static = ROOT.parents[1] / "internal/panel/static"
+    for name in ("index.html", "style.css", "app.js"):
+        source = static / name
+        require(source.is_file() and source.stat().st_size and source.read_bytes() in manager,
+                f"missing or stale embedded UI: {name}; rebuild the Go manager")
+    print("OK: manifest, lifecycle, admin gateway, exact binary with UI, no extra payload")
+
+
+if __name__ == "__main__":
+    verify(Path(sys.argv[1]), Path(sys.argv[2]))

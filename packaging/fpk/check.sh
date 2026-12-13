@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# No fnpack, publishing, firmware downloads, NAT/OVS changes, or VM starts.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[[ $# == 0 || ( $# == 1 && $1 == --offline ) ]] || exit 2
+export GOTOOLCHAIN=local GOPROXY=off
+for script in packaging/fpk/{*.sh,src/cmd/*}; do bash -n "$script"; done
+for script in internal/panel/static/*.js; do node --check "$script"; done
+go vet ./...
+go test -count=1 -race -timeout 4m ./...
+temp=$(mktemp -d)
+trap 'rm -rf -- "$temp"' EXIT
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' \
+    -o "$temp/router-manager" ./cmd/router-manager
+mode=${1:---socket}
+bash packaging/fpk/build.sh "$temp/router-manager" "--check-${mode#--}"

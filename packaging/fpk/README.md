@@ -1,0 +1,59 @@
+# fnOS 旁路由管理器 · FPK 预览包
+
+仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**不是可直接接管家庭网络的发行版。** 本包固定 `--runtime lxc`，不传 `--enable-live`。只做环境检查、镜像管理与网络方案预览，不会启动容器或虚拟机。没有独立 TCP 端口，也没有将虚拟机、OpenClash、固件、虚拟化运行时或安装工具打包。
+
+## 本地构建
+
+在仓库根目录，用 Go 1.24+、Linux、Bash、binutils、Python 3、GNU coreutils 和[官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)：
+
+```sh
+mkdir -p packaging/fpk/.work
+curl -q -fSL --proto '=https' --proto-redir '=https' https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 \
+  -o packaging/fpk/.work/fnpack
+echo "f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269  packaging/fpk/.work/fnpack" | sha256sum -c -
+chmod 755 packaging/fpk/.work/fnpack
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+  -o packaging/fpk/.work/router-manager ./cmd/router-manager
+packaging/fpk/build.sh packaging/fpk/.work/router-manager
+(cd packaging/fpk/dist && sha256sum -c *.sha256)
+```
+
+这个 SHA-256 是本次从官方 HTTPS 下载后记录的文件指纹，不是官方签名。构建器在执行工具前强制复核其字节，包括通过环境变量或 PATH 指定的工具。已有 fnpack 可用 `FNPACK=/绝对路径/fnpack` 指定。验证器可选：将 `FNOS_VALIDATOR` 指向 [FNOSP 官方 Skill](https://github.com/FNOSP/fnos-developer-skill/tree/ef941f19266db51ea8f8f3654e1c4ffc5d2a7286) 的 `scripts/validate_fnos_project.py` 绝对路径，再运行构建。构建只复制白名单文件，并复查成品内外两层归档、进程身份、网关参数和二进制摘要。生成 `dist/*-preview-unsigned.fpk` 与 SHA-256 文件。
+
+`fnpack build --nosign` 只供开发者本地调试，不能当正式发行包分发或上架。正式提交前需完成真机验收，再按[官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)使用开发者证书重建；私钥留在仓库外。
+
+## 不依赖 fnpack 的检查
+
+仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过实际启停和网关响应验证。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、Python 3.9+ 与下述系统工具。
+
+检查脚本对管理面板 JS 和 Shell 做语法检查，执行 `go vet`、Go 竞态测试、静态编译，在临时目录生成与正式打包相同的文件布局，校验清单及嵌入资源。这一步不执行 fnpack，不下载固件，不发布 FPK，不启动 LXC、KVM 或调整网桥。默认还会验证本地 Unix 套接字，测试请求只访问临时进程。完整 FPK 的双层归档验证由本地构建单独执行。
+
+## 安装、运行与数据
+
+- 飞牛创建专用包用户，不授予 root、额外用户组、共享目录或开放 API 权限。系统需有 Bash、coreutils、grep、flock、支持 Unix 套接字的 curl 及正常的 Linux /proc。缺少能力时不自动安装、不降级到公共端口。
+- [安装向导](https://developer.fnnas.com/docs/core-concepts/wizard)可填独立随机密钥（32–128 个英文字母、数字、下划线或短横线）；留空将在首次启动时生成。管理员可在 NAS 本机授权终端使用 `sudo cat /var/apps/fnos-router/var/management.key` 读取。仅用于管理面板，勿复用飞牛密码。应用按 0600 保存，不将其传入服务参数或日志。向导值由 fnOS 处理；不希望平台接触自设值时请选择留空。
+- 只通过[统一网关](https://developer.fnnas.com/docs/core-concepts/gateway-registration)的 `/app/fnos-router` 进入。管理员入口不可改为普通用户可见。管理器只监听 `TRIM_APPDEST/app.sock`（0600），前端嵌入 Go 二进制。网关需能访问该套接字并注入管理员身份；业务 API 还要独立密钥。若网关或虚拟化访问被拒，请先确认 fnOS 权限模型，不放宽成 0666 或改用 root 运行。
+- 业务数据保存在 `TRIM_PKGVAR`，不在安装文件目录。启停、升级及卸载钩子不创建网桥、不改宿主路由、不删除磁盘。日志在 `.manager/manager.log`，每次启动重新写入。**卸载时 fnOS 自身可能删除应用数据目录**，包括导出到本地的包。先停来宾、下载备份到另一位置并验证，再在卸载向导输入 `BACKUP`。这只表示人工确认，不是自动备份。
+
+## 验收边界
+
+用非 root 用户，只对自己刚构建的可信包运行：
+
+```sh
+packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.1*.fpk --offline
+packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.1*.fpk --socket
+```
+
+前者在临时目录检查向导输入、密钥权限、重复安装、路径归属、失效 PID、升级及卸载确认。后者额外启动真实管理器，检查本地 Unix 套接字、模拟网关请求、静态资源、密钥和重复启停。两者都不在 NAS 上安装，也不操作任何虚拟机。云端若禁用 Unix 套接字，第二步会失败，不能算作通过。
+
+最后需在隔离的 fnOS 测试机复核：安装向导和权限；管理员入口与普通用户隔离；真实网关转发；无依赖时的提示；重启、升级数据保留与卸载备份；无宿主网络变化。真实来宾接入、桥接回滚、跨机恢复和实际内存占用属于后续独立验收。
+
+## 排查
+
+| 现象 | 先检查什么 |
+|---|---|
+| 工具指纹不一致 | 停止构建。确认官方版本、Linux amd64 架构及来源，不要直接把报错文件的哈希填入脚本。 |
+| 提示前端缺失或已过期 | 重新编译整个 `./cmd/router-manager`，确认使用当前源码中的 HTML、样式和 JS，再打包。 |
+| 启动失败、403 或 401 | 查看专用用户权限、套接字和应用日志。403 通常表示未通过网关管理员校验，401 表示独立密钥未通过。不要改成裸 TCP 服务或放宽套接字权限。 |
+| 运行路径、锁文件或进程归属异常 | 先在应用中心停止服务，确认安装与数据目录属于本应用，核实是否遗留进程或异常链接。不要手工按 PID 杀进程或删除磁盘。 |
+| 检测缺项或显示待确认 | 可能是专用用户无法读取宿主状态，并不一定缺少组件。预览版不会自动安装依赖或申请额外系统组。 |

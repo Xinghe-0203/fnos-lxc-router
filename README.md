@@ -1,2 +1,51 @@
-# fnos-lxc-router
-飞牛 fnOS 的轻量旁路由管理预览：LXC / Incus 自检、现有 OVS 网络规划、按需下载和迁移规划。FPK 不捆绑镜像或运行时。
+# 飞牛旁路由管理器 · fnos-router
+
+一个给飞牛 fnOS 用的 **LXC 旁路由预检与规划工具**。目标是让 iStoreOS 共享 NAS 的 Linux 内核，通过已有的 Open vSwitch（OVS）网桥取得独立局域网 IP，再由你选择哪些设备使用它。
+
+> **当前是开发预览版，不是可用的旁路由。** 可检查宿主环境、按需缓存文件、预览网络计划。不能创建或启动真实 LXC 容器、接桥、安装 OpenClash 或迁移容器。请勿把终端的网关或 DNS 改成预览中的地址。
+
+![飞牛旁路由管理面板：LXC 环境预览](docs/images/manager-preview.webp)
+
+*真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。*[查看 OVS 计划预览](docs/images/ovs-plan-preview.webp)。
+
+
+## 现在能做什么
+
+| 操作 | 实际效果 |
+| --- | --- |
+| 检查运行环境 | 只读检查原生 LXC 或已有的本机 Incus、命名空间、cgroup、OVS、TUN 和透明代理相关内核能力。权限不足时可能只得到“待确认”。 |
+| 准备依赖 | 非演示模式可下载固定版本的 OpenWrt x86-64 rootfs、OpenClash 插件包，或导入自备的 rootfs。会写入应用私有缓存，不会安装。 |
+| 预览网络 | 选择已存在的网桥，填写独立 MAC、静态 IPv4 或上游 DHCP 客户端参数，查看隔离步骤与缺项。不会修改宿主路由、DNS、DHCP 或网桥。 |
+| 评估换机 | 有 Incus 原生备份的规划代码和独立 KVM 实验模块。**没有**可以跨飞牛设备恢复 iStoreOS 和 OpenClash 的 LXC 迁移包。 |
+
+FPK 只带管理器、内嵌网页及飞牛集成文件，不带系统镜像、插件、代理核心、LXC 或 Incus。选用 **OpenWrt 并不会得到 iStoreOS**。当前没有内置可信的 iStoreOS 容器下载源；iStoreOS 的 `.img.gz` 是虚拟机磁盘，不能作为容器根文件系统使用。
+
+## 不用 NAS，先看演示
+
+在 Linux x86-64 和 Go 1.24+ 环境中，从项目根目录运行。用普通用户即可，无须安装虚拟化运行时、Node.js 或 fnpack。
+
+```sh
+demo=$(mktemp -d)
+printf '演示目录：%s\n' "$demo"
+go run ./cmd/router-manager --demo --runtime lxc \
+  --listen 127.0.0.1:8975 --data-dir "$demo"
+```
+
+1. 在同一台电脑访问 <http://127.0.0.1:8975/>。在另一个本机终端读取上面输出目录里的 `management.key`，仅在面板输入它。
+2. 打开「实例与网络」，选择模拟网桥、演示镜像和「由上游 DHCP 分配」，预览计划。**模拟结果不代表 NAS 可用**，也不会下载真实依赖。
+3. 用 `Ctrl+C` 停止。目录仍保留管理密钥，勿上传或与其他模式共用。
+
+## 在隔离的飞牛测试机上预检
+
+目标为 x86-64，安装清单要求 fnOS ≥ 1.1.3100。未签名包只适合开发调试；请先看 [构建、校验与安装](packaging/fpk/README.md)，不要在承担家庭网络的设备上试装。
+
+1. 校验自己构建的 FPK 与摘要。通过飞牛安装向导设置独立管理密钥，或留空让应用生成。
+2. 管理员通过飞牛应用入口 `/app/fnos-router/` 打开面板。没有额外的 LAN 监听端口。密钥的授权读取方法见打包说明。
+3. 先看「概览」。若运行时、网桥或内核能力缺失，记录检查结果，**不要为通过预检而给应用 root 权限**。
+4. 需要时再到「依赖」下载或导入文件。自备 rootfs 必须是 x86-64 `.tar.gz` 并有可信 SHA-256。到「实例与网络」选择已有 OVS 网桥，预览后即完成本版流程。
+
+**验证边界：** 单元与竞态测试、浏览器演示、离线打包检查都不能证明 fnOS 网关、非特权容器、真实转发、资源占用或跨机恢复可用。真机结论以[隔离网络验收](docs/network-and-acceptance.zh-CN.md)为准，未测项不视为通过。
+
+## 继续阅读
+
+[文档目录与排障](docs/README.md) · [架构与数据范围](docs/architecture.zh-CN.md) · [开发、测试与 API](docs/development.zh-CN.md) · [迁移边界](docs/migration.md)

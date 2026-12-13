@@ -1,0 +1,118 @@
+# 开发、测试与 API
+
+以下路径都从仓库根目录算起。目标是 Linux x86-64；探测模块依赖 Linux，Windows 或 macOS 上不要直接运行宿主预检。
+
+## 1. 构建与检查
+
+建议 Go 1.24+，使用标准库。[网页资源](../internal/panel/static)通过 `go:embed` 编进管理器，改完 HTML、CSS 或 JavaScript 要重编译，不需要 npm 打包。竞态测试在支持的 Linux 主机上需启用 CGO 并提供 C 编译器，**只在最终构建命令中**关闭 CGO。
+
+```sh
+go version
+go vet ./...
+go test -race -count=1 ./...
+mkdir -p dist
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' \
+  -o dist/router-manager ./cmd/router-manager
+dist/router-manager --help
+```
+
+完整的本机检查还需要普通用户、Bash、Node.js、binutils、Python 3.9+、GNU coreutils 及飞牛脚本依赖。根据环境选一条：
+
+```sh
+bash packaging/fpk/check.sh           # 含本地 Unix 套接字检查
+bash packaging/fpk/check.sh --offline # 若环境禁止套接字：跳过套接字检查
+```
+
+上面两条都会检查脚本、执行 Go 测试并在临时目录构建；**不生成正式 FPK**。离线选项不能代替套接字测试，模拟网关成功也不等于飞牛网关验收。要生成开发包，先按[打包说明](../packaging/fpk/README.md)核验官方 fnpack，再运行：
+
+```sh
+bash packaging/fpk/build.sh dist/router-manager
+(cd packaging/fpk/dist && sha256sum -c *.sha256)
+```
+
+输出在 `packaging/fpk/dist/`，带 `preview-unsigned` 后缀。不要将密钥、真实缓存、磁盘、导出包或开发签名材料提交到仓库。
+
+## 2. 选择运行方式
+
+[命令行入口](../cmd/router-manager/main.go)使用同一二进制。每次实验选一个新的私有数据目录，尤其不要用模拟进程打开真实数据。
+
+| 参数组合 | 硬件和数据行为 |
+| --- | --- |
+| `--runtime lxc --demo` | 模拟能力与网桥，预览 LXC 计划，不下载真实依赖。 |
+| `--runtime lxc`（默认） | 读取本机能力，允许真实缓存和网络预览，不创建或运行容器。FPK 用此模式。 |
+| `--runtime kvm --demo` | 模拟来宾状态，用小文件测试实例操作及迁移流程，仍会落盘。 |
+| `--runtime kvm` | 探测虚拟化环境，允许真实缓存，不开放真实实例变更。 |
+| `--runtime kvm --enable-live` | 真实 KVM 实验，可能创建磁盘、操作 libvirt 来宾及其网卡。仅限已验证的隔离实验机，绝非 LXC 开关。 |
+
+`--demo` 和 `--enable-live` 互斥；LXC 拒绝 `--enable-live`。KVM 实验依赖主机自身的 KVM、libvirt（`qemu:///system`）、`virsh` 和 OVS 等能力，需要在主机上单独准备。不要把该模式加进飞牛启动脚本。
+
+- `--data-dir` 默认 `./router-data`，`--token-file` 默认其下的 `management.key`。首次启动可自动生成；现有密钥应为仅当前用户可读写的普通文件。
+- `--listen` 默认 `127.0.0.1:8975`，必须填写回环 IP 和端口，不能使用通配地址。`--socket` 改用绝对路径的 Unix 套接字，替代 TCP。非空 `--gateway-prefix` 只允许配合套接字使用 `/app/fnos-router`。
+
+## 3. 最小可复现的预览
+
+在终端 A 启动，记下输出的目录名，保留进程：
+
+```sh
+demo=$(mktemp -d)
+echo "$demo"
+dist/router-manager --runtime lxc --demo --data-dir "$demo"
+```
+
+在终端 B 把第一行路径改成上面的实际值。示例只连本机演示服务，密钥不会进入 URL 或命令行参数。
+
+```sh
+demo=/tmp/替换为本次演示目录
+python3 - "$demo" <<'PY'
+import http.client, json, pathlib, sys
+key = (pathlib.Path(sys.argv[1]) / "management.key").read_text().strip()
+def api(path, data=None):
+    conn = http.client.HTTPConnection("127.0.0.1", 8975, timeout=10)
+    try:
+        body = None if data is None else json.dumps(data)
+        conn.request("GET" if data is None else "POST", "/api/v1/" + path,
+                     body, {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError((response.status, response.read().decode()))
+        return json.load(response)
+    finally:
+        conn.close()
+
+status = api("status")
+if not status["demo"] or status["runtime"] != "lxc":
+    raise SystemExit("不是 LXC 演示服务，停止。")
+print(api("lxc/plan", {"name": "lab", "bridge": api("bridges")[0],
+      "imageId": "openwrt-rootfs-x86-64", "addressMode": "dhcp",
+      "memoryMiB": 512, "vcpus": 1}))
+PY
+```
+
+应看到模拟网桥、隔离步骤和警告；不会拿到运行中的容器或真实租约。结束后在终端 A 按 `Ctrl+C`。
+
+## 4. 接口速查
+
+以下路径相对 `/api/v1`。飞牛入口再加 `/app/fnos-router` 前缀。所有 API 需要单个 `Authorization: Bearer <管理密钥>`；网关的管理员身份由平台注入，不由浏览器脚本自行添加。访问边界见[架构说明](architecture.zh-CN.md)。JSON 参数提交一个对象，不加未知字段。二进制上传直接发送文件内容，不是 multipart。
+
+| 方法和路径 | 作用与限制 |
+| --- | --- |
+| `GET /status` | 先读 `runtime`、`demo`、`live` 和 `report`，勿把模拟结果当实机能力。 |
+| `GET /bridges` | 当前能核实的网桥名。读取失败时不要退回任意手填桥名。 |
+| `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。缓存存在不表示已安装。 |
+| `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
+| `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
+| `POST /lxc/plan` | 预览，不保存实例。非演示环境先准备可信的 rootfs 并选择实际可见的 OVS 网桥。 |
+| `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
+
+网络请求参数：`name` 为非空名称，最长 60 个字符；`memoryMiB` 为 128–8192，`vcpus` 为 1–8。`addressMode=dhcp` 时不提交静态字段；`static` 时提供 `address`（私网 CIDR）、`gateway` 和 `dns`（字符串数组）。MAC 可省略。数值是输入上限，不是已为容器分配的资源。
+
+**以下是 KVM 实验接口，不是 LXC 迁移接口。** 实例相关写操作限于模拟或显式开放的实机模式：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /instances`、`POST /instances` | 列表、异步创建。真实创建用受支持的磁盘而非 rootfs。 |
+| `POST /instances/{id}/{action}` | `console-plan` 获取控制台建议，`review` 复核导入映射，`start` / `stop` 启停，`connect` / `confirm` / `disconnect` 试接、确认与断开，`export` 停机导出。 |
+| `GET /exports/{id}` | 使用完成的**导出任务 ID** 下载归档，不是实例 ID。 |
+| `POST /import` | 上传受支持的整机归档，导入为新实例，不能直接作为 LXC 恢复。 |
+
+常见响应：`400` 输入或校验错误，`401` 密钥错误，`403` 飞牛身份不符合要求，`409` 当前模式或状态不允许，`429` 任务队列已满，`503` 无法查询网桥。失败时先读服务返回的 `error`，再结合[排障表](README.md)判断。接口定义以 [HTTP 路由与处理器](../cmd/router-manager/http.go) 为准。

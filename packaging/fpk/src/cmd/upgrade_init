@@ -1,0 +1,3 @@
+#!/bin/bash
+# Refuse a binary replacement while the manager is still running.
+exec "$(dirname -- "$0")/main" stop
