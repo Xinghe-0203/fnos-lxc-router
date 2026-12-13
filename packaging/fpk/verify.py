@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import re
+import stat
 import sys
 import tarfile
 from pathlib import Path
@@ -36,30 +37,53 @@ def manifest(raw):
     return result
 
 
+def parent_dirs(names):
+    return {str(p) for n in names for p in Path(n).parents if str(p) != "."}
+
+
+def verify_mode(name, mode, executable):
+    require(not mode & 0o7000, f"special permission bits: {name}")
+    if executable:
+        require(mode & 0o100 and not mode & 0o022, f"unsafe executable: {name}")
+
+
 def unpack(archive, expected):
     """Validate names and modes before reading, never extract to the filesystem."""
-    allowed_dirs = {str(p) for n in expected for p in Path(n).parents if str(p) != "."}
+    allowed_dirs = parent_dirs(expected)
     seen = set()
     result = {}
     for member in archive:
         name = member.name
-        require(name not in seen and not member.mode & 0o7000, f"duplicate/unsafe member: {name}")
+        require(name not in seen, f"duplicate member: {name}")
         seen.add(name)
+        verify_mode(name, member.mode, name in SCRIPTS or name == BINARY)
         if member.isdir():
             require(name in allowed_dirs, f"unexpected directory: {name}")
             continue
         require(member.isreg() and name in expected, f"unexpected payload: {name}")
-        if name in SCRIPTS or name == BINARY:
-            require(member.mode & 0o100 and not member.mode & 0o022, f"unsafe executable: {name}")
         result[name] = archive.extractfile(member).read()
     require(set(result) == expected, f"missing files: {expected - result.keys()}")
     return result
 
 
 def payload(path):
+    require(not path.is_symlink(), "package input must not be a symbolic link")
     if path.is_dir():
-        files = {str(p.relative_to(path)) for p in path.rglob("*") if p.is_file()}
-        require(files == OUTER | {"app/" + n for n in INNER}, "unexpected stage inventory")
+        allowed = OUTER | {"app/" + n for n in INNER}
+        directories = parent_dirs(allowed)
+        files = set()
+        for entry in path.rglob("*"):
+            name = entry.relative_to(path).as_posix()
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                require(name in directories, f"unexpected stage directory: {name}")
+                verify_mode(name, info.st_mode, False)
+                continue
+            require(name in allowed and stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                    f"unexpected stage file: {name}")
+            verify_mode(name, info.st_mode, name in SCRIPTS or name == "app/" + BINARY)
+            files.add(name)
+        require(files == allowed, f"missing stage files: {allowed - files}")
         outer = {n: (path / n).read_bytes() for n in OUTER}
         inner = {n: (path / "app" / n).read_bytes() for n in INNER}
         return outer, inner

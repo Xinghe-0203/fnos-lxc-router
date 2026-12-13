@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 
 MAX_RESPONSE = 1 << 20
@@ -60,7 +61,7 @@ class Demo:
         uptime = status["managerUptimeSeconds"]
         check(type(uptime) is int and uptime >= 0, "invalid manager uptime")
 
-    def request(self, path, status, body=None, key=""):
+    def request(self, path, status, body=None, key="", media=("application/json",)):
         check(self.proc.poll() is None, "manager exited during test")
         headers = {"Authorization": "Bearer " + key} if key else {}
         if body is not None:
@@ -75,6 +76,8 @@ class Demo:
             response = conn.getresponse()
             check(response.status == status, f"{path}: HTTP {response.status}, expected {status}")
             check(response.getheader("Cache-Control") == "no-store", f"{path}: cache policy")
+            check(response.getheader("X-Content-Type-Options") == "nosniff", f"{path}: MIME sniffing")
+            check(response.headers.get_content_type() in media, f"{path}: wrong content type")
             data = response.read(MAX_RESPONSE + 1)
             check(0 < len(data) <= MAX_RESPONSE, f"{path}: unexpected response length")
             check(self.key.encode() not in data, f"{path}: management key in response")
@@ -83,10 +86,10 @@ class Demo:
             conn.close()
 
     def api(self, path, body=None, status=200, key=None):
-        data = self.request("/api/v1/" + path, status, body, self.key if key is None else key)
-        if path.startswith("exports/") and status == 200:
-            return data
-        return json.loads(data)
+        archive = path.startswith("exports/") and status == 200
+        media = "application/octet-stream" if archive else "application/json"
+        data = self.request("/api/v1/" + path, status, body, self.key if key is None else key, (media,))
+        return data if archive else json.loads(data)
 
     def only_instance(self, state, connected=False, trial=False):
         one, = self.api("instances")["instances"]
@@ -147,9 +150,43 @@ def check_pins(catalog):
           "release pins differ from internal/downloads/README.md")
 
 
+class PanelLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script":
+            self.urls.append(attrs.get("src") or "")
+        if tag == "link" and "stylesheet" in (attrs.get("rel") or "").split():
+            self.urls.append(attrs.get("href") or "")
+
+
+def check_panel(app):
+    # Compare the bytes served to browsers, not just the Go embed payload.
+    root = Path(__file__).resolve().parents[1] / "internal/panel/static"
+    media = {".css": ("text/css",), ".js": ("text/javascript", "application/javascript")}
+    assets = sorted(p for p in root.rglob("*") if p.suffix in media)
+    check({p.suffix for p in assets} == set(media), "panel script or stylesheet missing")
+    links = PanelLinks()
+    for file in [root / "index.html", *assets]:
+        check(file.resolve() == file and file.is_file() and file.stat().st_size <= MAX_RESPONSE,
+              f"invalid panel source: {file.name}")
+        source = file.read_bytes()
+        if file.suffix == ".html":
+            links.feed(source.decode("utf-8"))
+            links.close()
+            expected = sorted("./" + p.relative_to(root).as_posix() for p in assets)
+            check(sorted(links.urls) == expected, "expected each local panel script and stylesheet once")
+            endpoint, types = "/", ("text/html",)
+        else:
+            endpoint, types = "/" + file.relative_to(root).as_posix(), media[file.suffix]
+        check(app.request(endpoint, 200, media=types) == source, f"stale embedded panel: {endpoint}")
+
+
 def check_lxc(app):
-    for path in ["/", "/style.css", "/app.js"]:
-        app.request(path, 200)
+    check_panel(app)
     catalog = app.api("dependencies")
     check_pins(catalog)
     image = next(row["id"] for row in catalog if row["kind"] == "rootfs")
