@@ -13,8 +13,9 @@ import argparse
 import gzip
 import hashlib
 import io
-import tarfile
+import json
 import re
+import tarfile
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -130,7 +131,112 @@ def check_gateway(page, secret):
         unlock(page, secret)
 
 
-def check_download(page, secret):
+def with_firmware(archive):
+    # Extend only our synthetic KVM demo archive with an inert EFI marker.
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as demo:
+        config = json.load(demo.extractfile("manifest.json"))
+        disk = demo.extractfile("disk0.raw").read(4097)
+        assert len(disk) == 4096
+    marker = b"demo only"
+    config["files"].append({"name": "efi.vars", "size": len(marker),
+                            "sha256": hashlib.sha256(marker).hexdigest()})
+    manifest = json.dumps(config).encode()
+    entries = [("manifest.json", manifest), ("disk0.raw", disk), ("efi.vars", marker)]
+    checks = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in entries)
+    entries.insert(1, ("SHA256SUMS", checks.encode()))
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as out:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            out.addfile(info, io.BytesIO(data))
+        size = out.offset + 1024  # exactly two terminal tar blocks
+    return gzip.compress(buffer.getvalue()[:size])
+
+
+def check_restore(page, archive, output):
+    def upload(contents):
+        page.set_input_files("#import [name=file]", {
+            "name": "demo.fnrb", "mimeType": "application/octet-stream", "buffer": contents
+        })
+        with page.expect_response("**/api/v1/import") as response:
+            page.locator("#import button").click()
+        expect(page.locator("#import button")).to_be_enabled()
+        return response.value
+
+    def instances():
+        with page.expect_response("**/api/v1/instances") as response:
+            refresh(page)
+        return response.value.json()["instances"]
+
+    original, = instances()
+    assert original["state"] == "stopped"
+    posts = []
+    page.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
+    page.route("**/api/v1/import", lambda route: route.fulfill(status=201, json={"imported": True}), times=1)
+    upload(archive)
+    expect(page.locator("#notice.error")).to_contain_text("结果未确认")
+    assert upload(archive[:-9]).status == 400
+    expect(page.locator("#notice.error")).to_be_visible()
+    assert instances() == [original]
+
+    response = upload(archive)
+    assert response.status == 201
+    copy = response.json()
+    assert copy["imported"] and copy["hold"] == "network" and copy["id"] != original["config"]["id"]
+    expect(page.locator("#import [name=file]")).to_have_value("")
+    expect(page.locator("#notice")).to_contain_text(copy["id"])
+    row = page.locator("#instances .item").filter(has_text=copy["id"])
+    expect(row).to_contain_text("等待复核")
+    expect(row.locator("button")).to_have_count(1)
+    assert not any(url.endswith(("/start", "/connect", "/review")) for url in posts)
+    row.get_by_text("映射网桥").click()
+    modal = page.locator("#modalBody")
+    expect(modal).to_contain_text(copy["mac"])
+    expect(modal).to_contain_text(copy["bridge"])
+    expect(modal.locator("select")).to_have_value("")
+    capture(page, output, "kvm-demo-map", full=False)
+    page.set_viewport_size({"width": 320, "height": 568})
+    assert modal.evaluate("el => el.scrollWidth <= el.clientWidth")
+    expect(page.locator("#close")).to_be_in_viewport()
+    modal.locator("select").select_option("ovs-demo-lan")
+    modal.locator("input").fill("00:11:22:33:44:55")
+    modal.get_by_role("button", name="保存映射", exact=True).click()
+    expect(page.locator("#modalNotice")).to_be_visible()
+    modal.get_by_text("生成新 MAC").click()
+    fresh = modal.locator("input").input_value()
+    assert re.fullmatch(r"02(:[0-9a-f]{2}){5}", fresh)
+    modal.get_by_role("button", name="保存映射", exact=True).click()
+    expect(row.get_by_text("断网启动")).to_be_visible()
+    expect(page.locator("#notice")).to_contain_text("已映射到 ovs-demo-lan")
+    assert not any(url.endswith(("/start", "/connect")) for url in posts)
+    current = instances()
+    assert len(current) == 2 and original in current
+    restored = next(e for e in current if e["config"]["id"] == copy["id"])
+    assert restored["state"] == "stopped" and not restored["connected"]
+    assert restored["config"]["bridge"] == "ovs-demo-lan" and restored["config"]["mac"] == fresh
+    row.get_by_text("断网启动").click()
+    row.get_by_text("控制台说明").click()
+    expect(modal.locator("pre")).to_have_count(1)  # verification only, no first-boot script
+    page.locator("#close").click()
+    row.get_by_text("关机").click()
+    expect(row.get_by_text("断网启动")).to_be_visible()
+
+    navigate(page, "migration")
+    firmware = upload(with_firmware(archive))
+    assert firmware.status == 201 and firmware.json()["hold"] == "firmware"
+    locked = page.locator("#instances .item").filter(has_text=firmware.json()["id"])
+    expect(locked).to_contain_text("含 EFI 固件状态")
+    expect(locked.locator("button")).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth") == 320
+    capture(page, output, "kvm-demo-restored-320")
+    assert sum(url.endswith("/start") for url in posts) == 1
+    assert not any(url.endswith("/connect") for url in posts)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    navigate(page, "migration")
+
+
+def check_download(page, secret, output=None):
     navigate(page, "migration")
     save = page.get_by_role("button", name="保存到电脑")
     downloads = []
@@ -158,6 +264,7 @@ def check_download(page, secret):
     assert page.evaluate("window.saved")
     assert page.evaluate("window.written") == result.value.path().stat().st_size
     assert page.evaluate("window.pickerCalls") == 1
+    check_restore(page, result.value.path().read_bytes(), output)
 
     def bad_archive(route):
         name = "router-" + route.request.url.split("/")[-1] + ".fnrb"
@@ -542,7 +649,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     if mode == "kvm-demo":
                         if trial_expiry:
                             check_trials(page, output)
-                        check_download(page, secret)
+                        check_download(page, secret, output)
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
                     page.locator("#signout").click()
                     expect(page.locator("#login")).to_be_visible()

@@ -333,6 +333,16 @@ function readiness(checks, ready) {
   }
   $('#checks').replaceChildren(...(rows.length ? rows : [node('p', '未收到检查明细。')]))
 }
+function instanceName(c) {
+  if (c.imported) return c.name + ' · 导入副本 ' + c.id
+  return entries.some((other) => other.config.id !== c.id && other.config.name === c.name)
+    ? c.name + ' · ' + c.id : c.name
+}
+function holdNote(c) {
+  if (c.hold === 'network') return '等待复核网桥和 MAC'
+  if (c.hold === 'firmware') return '含 EFI 固件状态，当前版本不支持启动'
+  return c.hold ? '等待人工复核，不可启动' : ''
+}
 function renderAddresses() {
   const el = $('#addresses')
   const plans = isLxc() ? [{ config: lastPlan }] : entries
@@ -354,18 +364,20 @@ function renderAddresses() {
           ? '本次会话预览 · 未执行'
           : '仅预览，不接入网络'
         : (info.demo ? '模拟 · ' : '') + (known ? stateLabel[state] || '未确认' : '未确认') + ' · ' + link
-      title.append(node('strong', c?.name || 'LXC 网络计划'), node('span', status, 'tag'))
+      const name = isLxc() ? c?.name || 'LXC 网络计划' : instanceName(c)
+      title.append(node('strong', name), node('span', status, 'tag'))
       const planned = c?.addressMode === 'dhcp' ? '上游 DHCP' : c?.address
       for (const [label, value] of [
         [isLxc() ? '计划 IP' : '配置 IP', planned || '未配置'],
         ['实际 IP', isLxc() ? '不适用' : '未采集'],
-        ['目标网桥', c?.bridge || '未选择']
+        [c?.hold ? '源网桥（未映射）' : '目标网桥', c?.bridge || '未选择']
       ]) {
         const cell = node('div')
         cell.append(node('dt', label), node('dd', value))
         dl.append(cell)
       }
       box.append(title, dl)
+      if (c?.hold) box.append(node('p', holdNote(c), 'wait'))
       return box
     })
   )
@@ -496,14 +508,14 @@ function renderStatus() {
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
   $('#export-note').textContent = isLxc()
     ? '不支持导出 LXC 迁移包。'
-    : '先在实例页确认关机，再开始导出。文件可能含订阅和凭据，请妥善保管。'
+    : '先关机，再从实例页开始导出。迁移包未加密，可能含订阅和凭据，请妥善保管。'
   const form = $('#create')
   $('#runtime-note').textContent = isLxc()
     ? '当前 LXC 仅生成计划，不执行接入或更改飞牛网络。'
     : '试接后 75 秒未确认将尝试撤回，仅管理本实例的虚拟网卡。'
   $('#migration-note').textContent = isLxc()
     ? 'LXC 迁移执行暂未开放；不会导入或启动真实容器。'
-    : '导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
+    : '只导入可信的 .fnrb 文件。导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
   const format = $('#artifactImport [name=kind]')
   setChoices(
     format,
@@ -526,6 +538,7 @@ function renderStatus() {
     !!blockers.length || form.querySelector('button').hasAttribute('aria-busy')
   $('#create-note').hidden = !blockers.length
   metric('#create-note', blockers.join(' · '), 'wait')
+  $('#import [name=file]').disabled = isLxc() || !active()
   $('#import button').disabled = isLxc() || !active() || $('#import button').hasAttribute('aria-busy')
 }
 function chooseBridges() {
@@ -704,16 +717,16 @@ function renderInstances(rows) {
   el.replaceChildren(
     ...rows.map(({ config: c, state, connected }) => {
       const actions = []
+      const title = instanceName(c)
+      const bridge = c.hold ? '源网桥 ' + (c.bridge || '未记录') : c.bridge
       if (!active() || snapshot.instanceError)
-        return item(
-          c.name,
-          [snapshot.instanceError || '只读配置', c.bridge, c.address || '上游 DHCP', '实际 IP 未采集'].join(
-            ' · '
-          )
-        )
-      if (c.hold === 'network') actions.push(button('映射网桥', () => networkReview(c)))
+        return item(title, [
+          snapshot.instanceError || '只读配置', holdNote(c), bridge, c.address || '上游 DHCP', '实际 IP 未采集'
+        ].filter(Boolean).join(' · '))
+      if (c.hold === 'network' && state === 'stopped' && bridges.length)
+        actions.push(button('映射网桥', () => networkReview(c)))
       else if (!c.hold && state === 'stopped') actions.push(button('断网启动', () => act(c, 'start')))
-      else if (state === 'running') {
+      else if (!c.hold && state === 'running') {
         actions.push(
           button('关机', () => act(c, 'stop')),
           button('控制台说明', () => consolePlan(c))
@@ -727,17 +740,16 @@ function renderInstances(rows) {
         else if (!c.trialUntil) actions.push(button('试接 OVS', () => connect(c)))
       }
       if (state === 'stopped' && !c.hold)
-        actions.push(button('整机导出', async () => track(await post('instances/' + c.id + '/export'), c.name)))
-      return item(
-        c.name,
-        [
-          stateLabel[state] || state,
-          c.bridge,
-          c.address || '上游 DHCP',
-          state === 'unknown' ? '网卡未确认' : connected ? '已接入' : '断网'
-        ].join(' · '),
-        actions
-      )
+        actions.push(button('整机导出', async () => track(await post('instances/' + c.id + '/export'), title)))
+      const row = item(title, [
+        stateLabel[state] || state, bridge, c.address || '上游 DHCP', c.mac,
+        state === 'unknown' ? '网卡未确认' : connected ? '已接入' : '断网'
+      ].filter(Boolean).join(' · '), actions)
+      if (c.hold) {
+        const note = c.hold === 'network' && !bridges.length ? '，请先检查目标 OVS 网桥。' : ''
+        row.firstChild.append(node('p', holdNote(c) + note, 'wait'))
+      }
+      return row
     })
   )
 }
@@ -761,7 +773,7 @@ function renderTrials() {
   const slots = rows.map(({ config, connected }) => {
     const line = node('div')
     const text = node('span')
-    line.append(node('strong', config.name + '：'), text)
+    line.append(node('strong', instanceName(config) + '：'), text)
     list.append(line)
     return { config, connected, text, confirm: buttons.get(config.id) }
   })
@@ -796,15 +808,23 @@ async function act(c, action, value) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
   if (action === 'confirm' && !(trialSeconds(c) > 0))
     throw new Error('试接时间已过或无法核实，请先刷新。')
-  await post('instances/' + c.id + '/' + action, value)
+  const result = await post('instances/' + c.id + '/' + action, value)
+  if (result?.ok !== true) throw new Error('操作结果未确认，请刷新核对，不要直接重复操作。')
   $('#modal').close()
+  notice('')
   await load()
+  if (key && action === 'review') {
+    const copy = entries.find((e) => e.config.id === c.id)
+    if (!copy || copy.config.hold || copy.config.bridge !== value.bridge || snapshot.instanceError)
+      throw new Error('映射结果待核实，请刷新检查新实例。')
+    notice('副本 ' + c.id + ' 已映射到 ' + value.bridge + '。请断网启动，核对来宾设置。')
+  }
 }
 async function consolePlan(c) {
   const plan = await post('instances/' + c.id + '/console-plan')
   modal('断网初始化', [
     node('p', '用飞牛虚拟机控制台登录来宾，并更改默认密码。已有备份只核对，不运行新机脚本。', 'muted'),
-    ...(plan.script ? [node('pre', plan.script)] : []),
+    ...(!c.imported && plan.script ? [node('pre', plan.script)] : []),
     node('pre', plan.check)
   ])
 }
@@ -821,9 +841,14 @@ function networkReview(c) {
   const macLabel = node('label', 'MAC（留空保留原值）'),
     macField = node('input')
   macLabel.append(macField)
+  const freshMAC = button('生成新 MAC', () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(5))
+    macField.value = '02:' + Array.from(bytes, (n) => n.toString(16).padStart(2, '0')).join(':')
+    macField.focus()
+  })
   const submit = node('button', '保存映射', 'primary')
   submit.type = 'submit'
-  form.append(field, macLabel, submit)
+  form.append(field, macLabel, freshMAC, submit)
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
     if (submit.disabled) return
@@ -836,8 +861,14 @@ function networkReview(c) {
       submit.disabled = !snapshot || snapshot.stale === true
     }
   })
+  const source = node('dl', null, 'facts')
+  for (const [name, value] of [
+    ['导入副本', c.id], ['源网桥', c.bridge], ['原 MAC', c.mac],
+    ['原地址配置', c.addressMode === 'dhcp' ? '上游 DHCP' : c.address]
+  ]) source.append(node('dt', name), node('dd', value || '未记录'))
   modal('确认目标网桥', [
-    node('p', '复用旧 MAC 前先停止旧机器。导入后仍需到来宾核对 DHCP 和 IP。', 'muted'),
+    source,
+    node('p', '保存映射不会启动或接网。复用原 MAC 或 IP 前，先让源机离线。更换 MAC 不会改写来宾静态 IP，仍需断网核对 DHCP 和地址。'),
     form
   ])
 }
@@ -1068,10 +1099,18 @@ onForm('#artifactImport', async (d) => {
   await load()
 })
 onForm('#import', async (d) => {
-  await api('import', { method: 'POST', body: d.get('file') })
-  notice('已导入为新实例，需要重新检查网桥。')
+  const copy = await api('import', { method: 'POST', body: d.get('file') })
+  if (copy?.imported !== true || typeof copy.id !== 'string' || !copy.id || !copy.hold ||
+      entries.some((e) => e.config.id === copy.id))
+    throw new Error('导入结果未确认，请刷新核对实例，不要直接重复导入。')
+  $('#import').reset()
   await load()
+  if (!key) return
   go('network')
+  const present = entries.find((e) => e.config.id === copy.id)
+  if (!present || snapshot.instanceError)
+    throw new Error('已收到导入回执，未能核对新实例。请刷新，不要重复导入。')
+  notice('已导入副本 ' + copy.id + '。' + holdNote(present.config))
 })
 $$('[data-target]').forEach((el) => el.addEventListener('click', () => go(el.dataset.target)))
 function lock() {
