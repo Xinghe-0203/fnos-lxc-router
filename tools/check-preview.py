@@ -4,11 +4,13 @@
 import datetime
 import http.client
 import json
+import math
 import os
 import re
 import select
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -241,10 +243,65 @@ def check_restart(app, ids):
               and not view["config"].get("trialUntil"), "trial left an inconsistent demo state")
 
 
+def manager_sample(app):
+    check(app.proc.poll() is None, "manager exited before sampling")
+    proc = Path("/proc") / str(app.proc.pid)
+    # stat field 3 starts after the last ') '; 14 and 15 are utime and stime.
+    fields = (proc / "stat").read_text().rsplit(") ", 1)[1].split()
+    ticks = int(fields[11]) + int(fields[12])
+    rollup = (proc / "smaps_rollup").read_text()
+    rss = re.search(r"^Rss:\s+(\d+) kB$", rollup, re.MULTILINE)
+    check(rss, "process RSS unavailable")
+    return ticks, int(rss[1])
+
+
+def measure(app):
+    # A small fixed sample, not a stress tool. No external target or workload flags.
+    paths = ("status", "bridges", "dependencies", "instances")
+    tick_hz = os.sysconf("SC_CLK_TCK")
+    for phase, seconds in [("warmup", 10), ("idle", 60), ("polling", 60)]:
+        times, memory = [], []
+        before, _ = manager_sample(app)
+        start = time.monotonic()
+        for second in range(seconds):
+            if phase != "idle" and second % 2 == 0:
+                mark = time.monotonic()
+                for path in paths:
+                    app.api(path)
+                times.append((time.monotonic() - mark) * 1000)
+            deadline = start + second + 1
+            time.sleep(max(0, deadline - time.monotonic()))
+            after, rss = manager_sample(app)
+            check(time.monotonic() - deadline < 0.5, "sampling schedule delayed; retry when idle")
+            memory.append(rss)
+        elapsed = time.monotonic() - start
+        if phase == "warmup":
+            continue
+        check(after >= before, "process CPU counter changed unexpectedly")
+        result = {"scope": "lxc-demo-manager-only", "phase": phase, "elapsedSeconds": round(elapsed, 3),
+                  "samples": len(memory), "rssMedianKiB": statistics.median(memory),
+                  "rssSampleMaxKiB": max(memory), "cpuTicks": after - before, "ticksPerSecond": tick_hz,
+                  "cpuOneCorePct": round((after - before) * 100 / tick_hz / elapsed, 3),
+                  "successfulRequests": len(times) * len(paths)}
+        if times:
+            result.update(intervalSeconds=2, cycles=len(times),
+                          cycleMedianMs=round(statistics.median(times), 3),
+                          cycleP95Ms=round(sorted(times)[math.ceil(0.95 * len(times)) - 1], 3))
+        print(json.dumps(result), flush=True)
+    for name in ("instances", "downloads", "exports", "jobs"):
+        check(not any((app.root / name).iterdir()), f"sampling left data in {name}")
+
+
 def main():
-    if len(sys.argv) != 2 or os.geteuid() == 0:
-        sys.exit("usage (non-root): python3 tools/check-preview.py dist/router-manager")
-    binary = Path(sys.argv[1]).resolve(strict=True)
+    sampling = len(sys.argv) == 3 and sys.argv[1] == "--measure"
+    if (not sampling and len(sys.argv) != 2) or os.geteuid() == 0:
+        sys.exit("usage (non-root): python3 tools/check-preview.py [--measure] dist/router-manager")
+    binary = Path(sys.argv[-1]).resolve(strict=True)
+    if sampling:
+        with tempfile.TemporaryDirectory(prefix="router-measure-") as directory:
+            with demo(binary, Path(directory).resolve(), "lxc") as app:
+                measure(app)
+        return
     for runtime, run in [("lxc", check_lxc), ("kvm", check_kvm)]:
         with tempfile.TemporaryDirectory(prefix="router-demo-") as directory:
             root = Path(directory).resolve()

@@ -79,6 +79,16 @@ python3 tools/check-preview.py dist/router-manager
 
 默认 `bash packaging/fpk/check.sh` 会运行以上两项，`--offline` 跳过管理器的回环及 Unix 套接字检查。Go 单元测试仍可能使用本地模拟服务。脚本没有启动真实 LXC 或 KVM，不能证明 LXC 迁移、飞牛网关、实际流量或 OpenClash 可用。实测范围见[分层验收记录](validation.zh-CN.md)。
 
+### 可选：只测演示管理器进程
+
+在可读取本人子进程 `/proc` 的 Linux 开发机运行 `python3 tools/check-preview.py --measure dist/router-manager`。它不进入默认构建，不接受目标地址或并发参数，也不运行日常回归。程序只启动一个回环 LXC **演示**管理器：
+
+1. 预热 10 秒，不计入结果。随后依次记录 60 秒空闲、60 秒只读轮询，每秒采样一次。定时偏差超过半秒会中止，不追赶或增加并发。
+2. 轮询阶段每 2 秒顺序读取 `status`、`bridges`、`dependencies`、`instances` 四个接口，各自使用新的回环 HTTP 连接。共 30 轮、120 个请求。报告的延迟是一轮四次请求的总用时（含连接与解析），不是单次响应或 DNS 延迟。请求失败即停止，不得只采纳出错前的数据。
+3. 输出两行 JSON。[`smaps_rollup`](https://docs.kernel.org/filesystems/proc.html) 的 `Rss` 记录子进程驻留内存，单位 KiB。报告中位数和**采样最大值**，未捕获采样间峰值。按 [`stat` 字段定义](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)取用户态与内核态 CPU 时钟滴答增量，除以 `SC_CLK_TCK` 和实际经过的秒数，换算成单核百分比。增量为 0 只表示低于计时粒度。
+
+此处不计客户端或浏览器进程、真实宿主探测、文件传输、来宾及实际网络负载。要比较完整旁路由方案，请另按[同口径资源验收](network-and-acceptance.zh-CN.md#7-后续实验如何比较资源占用)执行。
+
 ### 可选：浏览器交互与响应式布局
 
 在**授权的隔离开发机**上按 [Playwright for Python 官方说明](https://playwright.dev/python/docs/library)准备 Python 包和 Chromium，编译管理器后运行：
