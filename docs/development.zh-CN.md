@@ -100,6 +100,22 @@ KVM 演示的导出和恢复使用本机 Go 管理器生成的 `.fnrb`，覆盖�
 
 请勿以 `python -O` 禁用该脚本的断言。可选的 `--screenshots` 会写入包括宿主探测结果在内的截图，分享前必须检查并脱敏。
 
+### 可选：回环上传中断与替换
+
+先按 [iStoreOS 离线准备](istoreos-offline.zh-CN.md#本地复现)分别生成 25.12.6 和 24.10.8 两份 `staging.tar.gz`，在下例中替换两个样本路径。只接受[记录过相同字节数和摘要的衍生测试包](istoreos-offline.zh-CN.md#验证与边界)，不是原始固件、用户实例备份或任意归档。转换工具或 Go 版本不同可能得到不同字节；不匹配时先核实原因，勿直接修改脚本中的摘要。
+
+用普通用户运行。除两份输入外，另需本地磁盘至少 1 GiB 可用空间。工作目录须已存在、归本人所有、权限 `0700`，请勿选内存盘。示例假设主目录在磁盘上。
+
+```sh
+testdir=$(mktemp -d "$HOME/router-cache-check.XXXXXXXX")
+python3 tools/check-cache-transfer.py dist/router-manager \
+  --work-dir "$testdir" \
+  --rootfs-25 /实际路径/25/staging.tar.gz \
+  --rootfs-24 /实际路径/24/staging.tar.gz
+```
+
+[检查脚本](../tools/check-cache-transfer.py)不会加入默认构建。它用本次受信构建的管理器，在独立临时子目录启用**非演示 LXC 缓存**，只连接随机回环端口的依赖清单与自备文件导入接口。先后验证 8 MiB 断传、同条目并发写入、错误摘要、正确替换和两次重启，直接读回缓存字节复算 SHA-256。正常结束、检查失败或收到可捕获的中断时会清理进程及临时子目录，保留输入和外层工作目录。详见[验证记录](validation.zh-CN.md#独立-linux-验证来源和大文件缓存)。
+
 ### 手动查看预览返回值
 
 在终端 A 启动，记下输出的目录名，保留进程：
