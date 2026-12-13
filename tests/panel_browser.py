@@ -332,6 +332,138 @@ def check_plan(page, output, secret):
     assert sum(url.endswith("/lxc/plan") for url in posted) == 1
 
 
+def check_monitor(page, output, secret):
+    # Only this test advances the browser clock. The Go manager and all
+    # network responses are live, except where a failure is explicitly routed.
+    page.clock.install()
+    navigate(page, "overview")
+    switch = page.locator("#auto-refresh")
+    notice = page.locator("#freshness")
+    requests = []
+
+    def record(req):
+        if "/api/v1/" in req.url:
+            requests.append((req.method, req.url.split("/")[-1]))
+
+    def finish_read():
+        expect(page.locator("#refresh")).to_be_enabled(timeout=30000)
+
+    def tick():
+        with page.expect_request("**/api/v1/status"):
+            page.clock.fast_forward(61000)
+        finish_read()
+
+    page.on("request", record)
+    expect(switch).not_to_be_checked()
+    page.clock.fast_forward(121000)
+    expect(notice).to_contain_text("超过 2 分钟")
+    assert not requests
+    with page.expect_request("**/api/v1/status"):
+        switch.check()
+    finish_read()
+    expect(notice).to_be_hidden()
+    assert len(requests) == 4, requests
+    tick()
+    assert len(requests) == 8, requests
+
+    # Do not poll while editing, while a modal is open or while hidden.
+    navigate(page, "network")
+    page.fill("#create [name=name]", "尚未提交的网络计划")
+    page.clock.fast_forward(61000)
+    assert len(requests) == 8, requests
+    with page.expect_request("**/api/v1/status"):
+        navigate(page, "overview")
+    finish_read()
+    expect(page.locator("#create [name=name]")).to_have_value("尚未提交的网络计划")
+    page.locator("#display").click()
+    page.clock.fast_forward(61000)
+    assert len(requests) == 12, requests
+    page.locator("#appearance button").click()
+    page.evaluate("""() => {
+      Object.defineProperty(document, "hidden", {configurable:true, value:true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    }""")
+    page.clock.fast_forward(61000)
+    assert len(requests) == 12, requests
+    with page.expect_request("**/api/v1/status"):
+        page.evaluate("""() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+    finish_read()
+    assert len(requests) == 16, requests
+
+    # A foreground modal opening while the status request is in flight
+    # suspends the remaining probes and keeps the current snapshot.
+    pending = []
+    page.route("**/api/v1/status", lambda route: pending.append(route), times=1)
+    with page.expect_request("**/api/v1/status"):
+        page.clock.fast_forward(61000)
+    expect(page.locator("#refresh")).to_be_disabled()
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.clock.fast_forward(5000)
+    assert len(pending) == 1 and len(requests) == 17, requests
+    page.locator("#display").click()
+    pending[0].continue_()
+    finish_read()
+    expect(page.locator("#appearance")).to_be_visible()
+    assert len(requests) == 17, requests
+    page.locator("#appearance button").click()
+
+    # A failed optional probe must not wipe out the last good bridge list.
+    prior = page.locator("#bridge-names").text_content()
+    page.route("**/api/v1/bridges", fail_read, times=1)
+    tick()
+    expect(notice).to_contain_text("自动刷新已暂停")
+    expect(page.locator("#bridge-names")).to_have_text(prior)
+    expect(page.locator("#observed")).to_have_text("刷新失败")
+    expect(page.locator("#create button")).to_be_disabled()
+    expect(switch).not_to_be_checked()
+    expect(switch).to_be_disabled()
+    capture(page, output, "lxc-demo-stale", full=False)
+    page.clock.fast_forward(125000)
+    assert len(requests) == 21, requests
+    refresh(page)
+    expect(notice).to_be_hidden()
+    expect(page.locator("#create button")).to_be_enabled()
+    switch.check()
+    page.route("**/api/v1/status", lambda route: route.fulfill(
+        status=200, content_type="text/plain", body="invalid token"
+    ), times=1)
+    with page.expect_request("**/api/v1/status"):
+        page.clock.fast_forward(61000)
+    expect(page.locator("#workspace")).to_be_hidden()
+    expect(page.locator("#notice.error")).to_contain_text("重新登录飞牛")
+    expect(switch).not_to_be_checked()
+    page.clock.fast_forward(125000)
+    assert len(requests) == 26, requests
+    assert all(method == "GET" for method, _ in requests), requests
+    page.remove_listener("request", record)
+    unlock(page, secret)
+    expect(switch).not_to_be_checked()
+
+    # This last POST is an explicit click in demo mode. While it is pending
+    # we must not race it with any automatic reads, even back on the overview.
+    requests.clear()
+    pending.clear()
+    page.on("request", record)
+    switch.check()
+    navigate(page, "network")
+    page.select_option("#create [name=bridge]", "ovs-demo-test")
+    page.select_option("#create [name=addressMode]", "dhcp")
+    page.route("**/api/v1/lxc/plan", lambda route: pending.append(route), times=1)
+    with page.expect_request("**/api/v1/lxc/plan"):
+        page.locator("#create button").click()
+    navigate(page, "overview")
+    page.clock.fast_forward(61000)
+    assert requests == [("POST", "plan")], requests
+    pending[0].continue_()
+    expect(page.locator("#modal")).to_be_visible()
+    page.locator("#close").click()
+    switch.uncheck()
+    page.remove_listener("request", record)
+
+
 def check_without_rootfs(page, output):
     # Exercise the real LXC demo handler while the browser cannot read the
     # catalog. An existing OVS bridge stays mandatory, a cached image does not.
@@ -687,6 +819,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     if mode == "lxc-demo":
                         check_without_rootfs(page, output)
                         check_network(page, output)
+                        check_monitor(page, output, secret)
                     if mode == "kvm-demo":
                         if trial_expiry:
                             check_trials(page, output)

@@ -92,6 +92,7 @@ function go(section) {
   if (!key) return
   $('#title').textContent = sections[section]
   $('#trial-link').hidden = section === 'network'
+  $('#auto-label').hidden = section !== 'overview'
   $('#title').focus({ preventScroll: true })
   window.scrollTo(0, 0)
   $$('[data-section]').forEach((el) => {
@@ -101,6 +102,7 @@ function go(section) {
     if (el.dataset.target === section) el.setAttribute('aria-current', 'page')
     else el.removeAttribute('aria-current')
   })
+  scheduleDashboard()
 }
 function apiURL(path) {
   return new URL('api/v1/' + path, document.baseURI)
@@ -641,24 +643,72 @@ function renderArtifacts(all) {
   )
   updateDownloadButtons()
 }
-async function load() {
+// One opt-in, read-only refresh loop per unlocked session. Its next poll is
+// scheduled only after the last read settled, never by a fixed interval.
+const automatic = $('#auto-refresh')
+const minute = 60000
+let dashboardTimer
+function snapshotAge() {
+  const { clock, wall } = snapshot.sampled
+  return Math.max(0, performance.now() - clock, Date.now() - wall)
+}
+function canRefreshDashboard() {
+  return key && automatic.checked && !document.hidden && !$('#auto-label').hidden &&
+    !$('dialog[open], button[aria-busy], #checks :focus-visible, #issues :focus-visible') &&
+    !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
+    !entries.some((row) => row.config.trialUntil)
+}
+function scheduleDashboard() {
+  clearTimeout(dashboardTimer)
+  if (!key || !snapshot || snapshot.stale || document.hidden || $('#refresh').disabled) return
+  const age = snapshotAge()
+  if (age >= 2 * minute) {
+    $('#freshness').textContent = '这份数据已超过 2 分钟。请先刷新，再核对网络或实例状态。'
+    $('#freshness').hidden = false
+  }
+  if (automatic.checked && !$('#auto-label').hidden) {
+    // While a modal, a job or a trial is active, only reconsider locally.
+    if (age >= minute && canRefreshDashboard()) {
+      void load(true) // load marks the previous snapshot; auth failures lock the panel
+      return
+    }
+    dashboardTimer = setTimeout(scheduleDashboard, age >= minute ? 5000 : minute - age)
+  } else if (age < 2 * minute) dashboardTimer = setTimeout(scheduleDashboard, 2 * minute - age)
+}
+automatic.addEventListener('change', scheduleDashboard)
+document.addEventListener('visibilitychange', scheduleDashboard)
+async function load(background = false) {
+  clearTimeout(dashboardTimer)
   const ticket = ++generation
+  const obsolete = () => ticket !== generation || (background && !canRefreshDashboard())
   const refresh = $('#refresh')
   refresh.disabled = true
   $('#workspace').setAttribute('aria-busy', 'true')
-  metric('#observed', '正在刷新…')
+  if (!background) metric('#observed', '正在刷新…')
   try {
     const status = await query('status')
+    if (obsolete()) return
     const sampled = { clock: performance.now(), wall: Date.now(), server: Date.parse(status.observedAt) }
     if (
       !['lxc', 'kvm'].includes(status.runtime) ||
       typeof status.demo !== 'boolean' ||
-      typeof status.live !== 'boolean'
+      typeof status.live !== 'boolean' ||
+      (status.report?.checks != null && !Array.isArray(status.report.checks))
     )
       throw new Error('管理器状态不完整，请刷新重试')
-    if (ticket !== generation) return
     const [b, a, i] = await Promise.allSettled([query('bridges'), query('dependencies'), query('instances')])
-    if (ticket !== generation) return
+    if (obsolete()) return
+    if ((b.status === 'fulfilled' && b.value != null && !Array.isArray(b.value)) ||
+        (a.status === 'fulfilled' && !Array.isArray(a.value)) ||
+        (i.status === 'fulfilled' && !Array.isArray(i.value?.instances)))
+      throw new Error('管理器列表数据不完整，请刷新核实。')
+    // A transient failure should not erase previously available data. On a
+    // manual refresh, unavailable probes are reported individually as usual.
+    if (background && (
+      (!snapshot.bridgeError && b.status === 'rejected') ||
+      (!snapshot.dependencyError && a.status === 'rejected') ||
+      (!snapshot.instanceError && (i.status === 'rejected' || i.value.warning))
+    )) throw new Error('部分数据未能重新读取。')
     if (info.runtime !== status.runtime || info.demo !== status.demo) lastPlan = undefined
     info = status
     bridges = b.status === 'fulfilled' ? b.value || [] : []
@@ -677,22 +727,33 @@ async function load() {
     renderTrials()
     overview()
     renderExports()
+    automatic.disabled = false
+    $('#freshness').hidden = true
   } catch (err) {
-    if (ticket !== generation) return
+    if (obsolete()) return
     if (snapshot) {
       snapshot.stale = true
+      const paused = automatic.checked
+      automatic.checked = false
+      automatic.disabled = true
+      const stamp = Date.parse(info.observedAt)
+      const prior = Number.isFinite(stamp) ? timeFormat.format(stamp) + ' 采集的' : '上次的'
+      $('#freshness').textContent = (paused ? '自动刷新已暂停。' : '') +
+        '以下为' + prior + '数据，当前状态未确认。请手动刷新。'
+      $('#freshness').hidden = false
       renderTrials()
-      metric('#observed', '刷新失败 · 以下为上次结果', 'wait')
+      metric('#observed', '刷新失败', 'wait')
       metric('#service', '未确认', 'wait dot')
       $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button,#exports button,#modalBody button').forEach(
         (el) => (el.disabled = true)
       )
     }
-    throw err
+    if (!background) throw err
   } finally {
     if (ticket === generation) {
       refresh.disabled = false
       $('#workspace').removeAttribute('aria-busy')
+      scheduleDashboard()
     }
   }
 }
@@ -764,9 +825,7 @@ function renderInstances(rows) {
 // Only the server can withdraw the NIC. Expiry here triggers a read, not a POST.
 let trialTimer
 function trialSeconds(config) {
-  const { wall, clock, server } = snapshot.sampled
-  const elapsed = Math.max(performance.now() - clock, Date.now() - wall)
-  const remaining = Date.parse(config.trialUntil) - server - elapsed
+  const remaining = Date.parse(config.trialUntil) - snapshot.sampled.server - snapshotAge()
   return Number.isFinite(remaining) ? Math.max(0, Math.ceil(remaining / 1000)) : null
 }
 function renderTrials() {
@@ -1129,6 +1188,9 @@ function lock() {
   generation++
   clearTimeout(pollTimer)
   clearTimeout(trialTimer)
+  clearTimeout(dashboardTimer)
+  automatic.checked = false
+  $('#freshness').hidden = true
   $('#trial-list').replaceChildren()
   $('#trial-banner').hidden = true
   pollTimer = null

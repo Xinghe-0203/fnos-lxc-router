@@ -273,6 +273,49 @@ main {
 .refresh {
   gap: 14px;
 }
+#auto-label {
+  padding-block: 7px;
+  display: flex;
+  align-items: center;
+  flex: none;
+  font-size: inherit;
+  cursor: pointer;
+}
+#auto-refresh {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  margin: 0;
+  width: 36px;
+  min-height: 22px;
+  padding: 2px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--line);
+  cursor: pointer;
+}
+#auto-refresh::before {
+  content: '';
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: var(--raised);
+}
+#auto-refresh:checked {
+  background: var(--primary);
+}
+#auto-refresh:checked::before {
+  transform: translateX(14px);
+}
+@media (forced-colors: active) {
+  #auto-refresh {
+    appearance: auto;
+  }
+  #auto-refresh::before {
+    content: none;
+  }
+}
 .refresh button {
   font-size: 1rem;
   padding-inline: 16px;
@@ -557,7 +600,7 @@ dd {
 .notice.error {
   border-color: currentColor;
 }
-#trial-banner {
+#trial-banner, #freshness {
   border-color: var(--wait);
 }
 #trial-banner .row > strong {
@@ -1085,6 +1128,10 @@ progress {
   .refresh {
     width: 100%;
     justify-content: space-between;
+    gap: 8px;
+  }
+  #auto-label > span span {
+    display: none;
   }
   .refresh button {
     min-height: 40px;

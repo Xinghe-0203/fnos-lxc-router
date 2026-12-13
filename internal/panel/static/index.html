@@ -122,12 +122,17 @@
             </div>
             <div class="refresh">
               <span id="observed" role="status"></span>
+              <label id="auto-label" title="仅在查看概览时每分钟读取一次状态。锁定后关闭。">
+                <input id="auto-refresh" type="checkbox" role="switch" aria-label="每分钟自动刷新概览" />
+                <span>每分钟<span>自动刷新</span></span>
+              </label>
               <button class="quiet" id="refresh">
                 <svg aria-hidden="true"><use href="#reload" /></svg>
                 刷新
               </button>
             </div>
           </div>
+          <div id="freshness" class="notice" role="status" hidden></div>
           <aside id="trial-banner" class="notice" hidden aria-label="OVS 网卡试接">
             <div class="row">
               <strong>OVS 网卡试接</strong>
