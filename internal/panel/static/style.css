@@ -440,6 +440,24 @@ main {
 .layout, .dashboard {
   grid-template-columns: minmax(0, 1.78fr) minmax(312px, 1fr);
 }
+@media (min-width: 801px) {
+  [data-section='migration'] .layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+    align-items: start;
+  }
+}
+#export-index {
+  padding: 10px 14px;
+  background: var(--inset);
+  border-radius: 16px;
+}
+#exports summary {
+  color: var(--accent);
+  font-size: 1rem;
+}
+#exports .caption {
+  font-variant-numeric: tabular-nums;
+}
 .dashboard {
   grid-template-areas: 'network host' 'checks next' 'checks files';
   grid-template-rows: auto auto 1fr;

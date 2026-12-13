@@ -75,6 +75,48 @@ function transferView({ node, item, button, fetchAuth, notice, stale }) {
     }
   }
 
+  // A failed or malformed listing is not proof that the archive directory is empty.
+  const validID = (id) => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id)
+  function readIndex(data) {
+    if (!Array.isArray(data?.exports) || !Number.isSafeInteger(data.limit) ||
+        data.limit < 1 || data.limit > 80 || data.exports.length > data.limit ||
+        typeof data.truncated !== 'boolean' || (data.truncated && data.exports.length !== data.limit))
+      return null
+    const seen = new Set()
+    for (const entry of data.exports) {
+      if (!validID(entry?.id) || seen.has(entry.id) ||
+          !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 1 ||
+          typeof entry.modifiedAt !== 'string' || !Number.isFinite(Date.parse(entry.modifiedAt))) return null
+      seen.add(entry.id)
+    }
+    return data
+  }
+
+  function renderExports(list, index, completed) {
+    // The server orders files by modification time. A job can finish before
+    // the refreshed list arrives; never infer a file time from the job.
+    const tasks = new Map(completed.filter((job) => validID(job.id)).map((job) => [job.id, job]))
+    const records = new Map(index?.exports.map((entry) => [entry.id, {
+      ...entry, subject: tasks.get(entry.id)?.subject
+    }]))
+    const unlisted = [...tasks.values()].filter((job) => !records.has(job.id)).reverse()
+    const rows = [...unlisted, ...records.values()].map(exportRow)
+    for (const [id, { row }] of downloads) {
+      // Keep a live cancel button even if a manual refresh omits this file.
+      const detached = !records.has(id) && !tasks.has(id)
+      row.toggleAttribute('data-detached', detached)
+      if (detached) rows.unshift(row)
+    }
+    if (rows.length > 3) {
+      const older = rows.splice(3)
+      const more = node('details')
+      more.open = list.querySelector('details')?.open || older.some((row) => row.querySelector('[data-cancel]'))
+      more.append(node('summary', '其余 ' + older.length + ' 份迁移包'), ...older)
+      rows.push(more)
+    }
+    list.replaceChildren(...rows)
+  }
+
   function exportRow(job) {
     const existing = downloads.get(job.id)
     if (existing) return existing.row
@@ -110,11 +152,20 @@ function transferView({ node, item, button, fetchAuth, notice, stale }) {
           downloads.delete(job.id)
           status.box.remove()
           save.disabled = stale()
+          if (row.hasAttribute('data-detached')) row.remove()
         }
       }
     })
     save.disabled = stale()
-    const row = item('整机迁移包 · ' + job.subject, job.id, [save])
+    const title = job.subject ? '本次导出 · ' + job.subject : '历史迁移包'
+    const detail = job.modifiedAt
+      ? '文件修改于 ' + new Date(job.modifiedAt).toLocaleString('zh-CN', { hour12: false }) +
+        ' · ' + sizeLabel(job.sizeBytes)
+      : '任务已完成，尚未在归档列表核实'
+    const row = item(title, detail, [save])
+    row.firstChild.append(node('div', 'ID ' + job.id, 'caption'))
+    row.firstChild.id = 'export-' + job.id
+    save.setAttribute('aria-describedby', row.firstChild.id)
     return row
   }
 
@@ -217,7 +268,7 @@ function transferView({ node, item, button, fetchAuth, notice, stale }) {
     downloads.clear()
   }
   return {
-    upload, exportRow, lock, sizeLabel,
+    upload, readIndex, renderExports, lock, sizeLabel,
     get uploading() { return uploads.size > 0 },
     get busy() { return uploads.size + downloads.size > 0 }
   }

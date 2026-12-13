@@ -346,6 +346,55 @@ def check_restore(page, archive, output):
     navigate(page, "migration")
 
 
+def check_export_index(page, output):
+    listing = page.locator("#export-index")
+    rows = page.locator("#exports .item")
+    with page.expect_response("**/api/v1/exports") as response:
+        refresh(page)
+    data = response.value.json()
+    entry, = data["exports"]
+    assert not data["truncated"] and data["limit"] == 80
+    expect(rows).to_have_count(1)  # current task and disk entry have the same ID
+    expect(rows).to_contain_text("本次导出")
+    expect(rows).to_contain_text(entry["id"])
+    expect(rows).to_contain_text("文件修改于")
+    expect(listing).to_contain_text("另行确认")
+    capture(page, output, "kvm-demo-archive")
+
+    # Simulated older entries exercise the maximum display count on mobile.
+    fixture = {"limit": 80, "truncated": True, "exports": [entry] + [
+        {"id": f"{n:024x}", "sizeBytes": 2**30, "modifiedAt": "2024-02-02T14:36:15Z"}
+        for n in range(1, 80)]}
+    page.route("**/api/v1/exports", lambda r: r.fulfill(json=fixture), times=1)
+    refresh(page)
+    expect(listing).to_contain_text("仅列最近 80 份")
+    expect(rows).to_have_count(80)
+    expect(rows.nth(1)).to_contain_text("1.00 GiB")
+    expect(rows.last).to_be_hidden()
+    for width in (1440, 1001, 801, 390, 320):
+        page.set_viewport_size({"width": width, "height": 860})
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+    capture(page, output, "kvm-synthetic-archive-320")
+    page.locator("#exports summary").press("Enter")
+    expect(rows.last).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth") == 320
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    # A failed or invalid read is not an empty directory. Retain the known
+    # session job without rendering a download URL from an invalid record.
+    bad = {**data, "exports": [{**entry, "id": "invalid"}]}
+    for handler in [fail_read, lambda r: r.fulfill(json=bad)]:
+        page.route("**/api/v1/exports", handler, times=1)
+        refresh(page)
+        expect(listing).to_contain_text("读取失败")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("尚未在归档列表核实")
+        expect(rows).to_contain_text(entry["id"])
+        expect(page.locator("#service")).to_have_text("已响应")
+    refresh(page)
+    expect(rows).to_contain_text("文件修改于")
+
+
 def check_interrupted_save(page, output, expected_size=None):
     # A delayed writable proves receiving the last byte is not persistence.
     # There is no system file picker or real user file in this fixture.
@@ -402,6 +451,10 @@ def check_interrupted_save(page, output, expected_size=None):
         expect(status).to_contain_text("未提供总大小")
         assert not bar.evaluate("el => el.hasAttribute('value')")
         page.evaluate("() => { window.fetch = window.actualFetch }")
+        page.route("**/api/v1/exports", fail_read, times=1)
+        refresh(page)
+        expect(page.locator("#export-index")).to_contain_text("读取失败")
+        expect(status.get_by_text("取消下载")).to_be_enabled()
         page.route("**/api/v1/status", lambda route: route.fulfill(
             status=200, content_type="text/plain", body="invalid token"
         ), times=1)
@@ -463,9 +516,13 @@ def check_download(page, secret, output=None):
     assert page.evaluate("window.testStream.calls") == 1 and len(downloads) == 1
     unlock(page, secret)
     expect(page.locator("#jobsWrap")).to_be_hidden()
-    navigate(page, "network")
-    page.get_by_role("button", name="整机导出", exact=True).first.click()
     navigate(page, "migration")
+    expect(page.locator("#exports .item")).to_have_count(1)
+    expect(page.locator("#exports")).to_contain_text("历史迁移包")
+    filename = re.fullmatch(r"router-([0-9a-f]{24})\.fnrb", result.value.suggested_filename)
+    assert filename
+    expect(page.locator("#exports")).to_contain_text(filename[1])
+    expect(page.locator("#exports")).not_to_contain_text("已保存")
     check_interrupted_save(page, output)
     unlock(page, secret)
     expect(page.locator("#jobsWrap")).to_be_hidden()
@@ -874,6 +931,7 @@ def check_jobs(page, output):
 
     posts = []
     page.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
+    expect(page.locator("#export-index")).to_contain_text("暂未列出")
     navigate(page, "network")
     assert page.locator("#create [name=imageId]").evaluate("el => el.required && el.validity.valueMissing")
     page.select_option("#create [name=bridge]", "ovs-demo-test")
@@ -912,6 +970,9 @@ def check_jobs(page, output):
     capture(page, output, "kvm-export")
     navigate(page, "migration")
     expect(action("保存到电脑")).to_be_visible()
+    before = len(posts)
+    check_export_index(page, output)
+    assert len(posts) == before
 
 
 def check_trials(page, output):
@@ -965,6 +1026,9 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                 mode = runtime + ("-demo" if demo else "")
                 with manager(binary, runtime, demo) as (origin, secret):
                     page = browser.new_page(locale="zh-CN", reduced_motion="reduce", color_scheme="light")
+                    archive_requests = []
+                    page.on("request", lambda req: archive_requests.append(req.url)
+                            if "/api/v1/exports" in req.url else None)
                     page.set_default_timeout(10000)
                     page.on("pageerror", lambda err: errors.append(str(err)))
                     page.on("console", lambda msg: errors.append(msg.text)
@@ -1022,6 +1086,9 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         if trial_expiry:
                             check_trials(page, output)
                         check_download(page, secret, output)
+                    else:
+                        assert not archive_requests, archive_requests
+                        expect(page.locator("#export-index")).to_be_hidden()
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
                     page.locator("#signout").click()
                     expect(page.locator("#login")).to_be_visible()

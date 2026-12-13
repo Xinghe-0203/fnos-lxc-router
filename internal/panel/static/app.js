@@ -225,6 +225,9 @@ function isLxc() {
 function active() {
   return info.demo || info.live
 }
+function hasArchives(status = info) {
+  return status.runtime === 'kvm' && (status.demo || status.live)
+}
 const sections = { overview: '运行概览', network: '实例与网络', dependencies: '依赖', migration: '迁移' }
 let lastPlan,
   snapshot,
@@ -386,21 +389,19 @@ function renderAddresses() {
     })
   )
 }
+function completedExports() {
+  return [...jobs.values()].filter((j) => j.kind === 'export' && j.status === 'done')
+}
 function fileState() {
   if (!snapshot) return
-  const done = [...jobs.values()].filter((j) => j.kind === 'export' && j.status === 'done')
-  const backup = isLxc()
-    ? 'LXC 暂不支持'
-    : done.length
-      ? (info.demo ? '模拟 · ' : '') + done.length + ' 个导出包'
-      : '未记录导出包'
-  facts('#file-state', [
-    [
-      isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
-      snapshot.dependencyError ? '读取失败' : snapshot.cached + ' 个'
-    ],
-    [isLxc() ? '整机迁移' : '本次会话', backup]
-  ])
+  const rows = [[isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
+    snapshot.dependencyError ? '读取失败' : snapshot.cached + ' 个']]
+  if (hasArchives()) {
+    const count = completedExports().length, index = snapshot.archives
+    rows.push(['本次会话', count ? (info.demo ? '模拟 · ' : '') + count + ' 个导出包' : '未记录导出包'],
+      ['服务端归档', index ? (index.truncated ? '仅列最近 ' : '已列出 ') + index.exports.length + ' 份' : '读取失败'])
+  } else rows.push(['整机迁移', isLxc() ? 'LXC 暂不支持' : '只读预览未开放'])
+  facts('#file-state', rows)
 }
 function overview() {
   const { report, demo, runtime, observedAt, managerUptimeSeconds } = info
@@ -515,9 +516,12 @@ function renderStatus() {
   const importing = $('#artifactImport').hasAttribute('data-uploading')
   for (const field of $$('#artifactImport input, #artifactImport select')) field.disabled = info.demo || importing
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
+  $('#export-title').textContent = hasArchives() ? '导出与历史归档' : '导出整机'
   $('#export-note').textContent = isLxc()
     ? '不支持导出 LXC 迁移包。'
-    : '先关机，再从实例页开始导出。迁移包未加密，可能含订阅和凭据，请妥善保管。'
+    : active()
+      ? '在「实例与网络」关机后导出。迁移包未加密，可能含订阅和凭据，请妥善保管。'
+      : '只读预览不开放整机导出或历史归档。'
   const form = $('#create')
   form.querySelector('[name=imageId]').required = !isLxc()
   $('#image-label').textContent = isLxc() ? 'rootfs（可选）' : '镜像'
@@ -528,7 +532,9 @@ function renderStatus() {
     : '试接后 75 秒未确认将尝试撤回，仅管理本实例的虚拟网卡。'
   $('#migration-note').textContent = isLxc()
     ? 'LXC 迁移执行暂未开放；不会导入或启动真实容器。'
-    : '只导入可信的 .fnrb 文件。导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
+    : active()
+      ? '只导入可信的 .fnrb 文件。导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
+      : '只读预览不开放迁移包导入。'
   const format = $('#artifactImport [name=kind]')
   setChoices(
     format,
@@ -698,7 +704,10 @@ async function load(background = false) {
       (status.report?.checks != null && !Array.isArray(status.report.checks))
     )
       throw new Error('管理器状态不完整，请刷新重试')
-    const [b, a, i] = await Promise.allSettled([query('bridges'), query('dependencies'), query('instances')])
+    const [b, a, i, e] = await Promise.allSettled([
+      query('bridges'), query('dependencies'), query('instances'),
+      hasArchives(status) ? query('exports') : undefined
+    ])
     if (obsolete()) return
     if ((b.status === 'fulfilled' && b.value != null && !Array.isArray(b.value)) ||
         (a.status === 'fulfilled' && !Array.isArray(a.value)) ||
@@ -720,6 +729,7 @@ async function load(background = false) {
       bridgeError: b.status === 'rejected' ? b.reason.message : '',
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
+      archives: transfers.readIndex(e.value),
       cached: artifacts.filter((v) => v.cached && v.kind === (isLxc() ? 'rootfs' : 'image')).length
     }
     chooseBridges()
@@ -1033,11 +1043,21 @@ function renderJobs() {
   )
 }
 function renderExports() {
-  $('#exports').replaceChildren(
-    ...[...jobs.values()]
-      .filter((j) => j.kind === 'export' && j.status === 'done')
-      .map(transfers.exportRow)
-  )
+  const label = $('#export-index')
+  label.hidden = !hasArchives()
+  if (label.hidden) {
+    $('#exports').replaceChildren()
+    return
+  }
+  const index = snapshot.archives
+  label.classList.toggle('wait', !index)
+  label.textContent = !index
+    ? '服务端归档列表读取失败，请手动刷新。仅显示本次会话的导出任务和正在下载的文件。'
+    : !index.exports.length
+      ? '服务端暂未列出可下载的迁移包。'
+      : (index.truncated ? '仅列最近 ' : '服务端列出 ') + index.exports.length +
+        ' 份。按文件修改时间排序，不代表任务完成时间。请另行确认电脑上的保存结果。'
+  transfers.renderExports($('#exports'), index, completedExports())
 }
 onForm('#loginform', async () => {
   const field = $('#key')
@@ -1167,7 +1187,7 @@ function lock() {
   $('#login').hidden = false
   $$('#workspace form').forEach((form) => form.reset())
   updateAddressFields()
-  $$('#modalBody, #jobs, #exports, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
+  $$('#modalBody, #jobs, #exports, #export-index, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
      '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
   )
