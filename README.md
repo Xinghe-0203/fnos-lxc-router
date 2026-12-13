@@ -2,13 +2,15 @@
 
 一个给飞牛 fnOS 用的 **LXC 旁路由预检与规划工具**。目标是让 iStoreOS 共享 NAS 的 Linux 内核，通过已有的 Open vSwitch（OVS）网桥取得独立局域网 IP，再由你选择哪些设备使用它。
 
-> **当前是开发预览版，不是可用的旁路由。** 可检查宿主环境、按需缓存文件、预览网络计划。不能创建或启动真实 LXC 容器、接桥、安装 OpenClash 或迁移容器。请勿把终端的网关或 DNS 改成预览中的地址。
+> **当前是开发预览版，不是可用的旁路由。** FPK 可检查宿主环境、按需缓存文件、预览网络计划。不能创建或启动真实 LXC 容器、接桥、安装 OpenClash 或迁移容器。请勿把终端的网关或 DNS 改成预览中的地址。
 
 ![飞牛旁路由运行仪表盘：LXC 环境预检](docs/images/manager-preview.webp)
 
 *真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
 
 **在飞牛里实际跑过吗？** 已在隔离的 fnOS 1.2.1202 虚拟机安装 0.1.2，并经应用中心[原位更新到 0.1.4](docs/upgrade.zh-CN.md)，原管理密钥和缓存记录保留。该机 13 项必查中 5 项通过，未找到原生 LXC 工具，网桥也未能读取。[查看飞牛实测截图与复测步骤](docs/validation.zh-CN.md)
+
+**容器启动过吗？** 在另一台断网的 Debian 虚拟机上，[独立验收工具](docs/offline-incus.zh-CN.md#首次实测debian-上离线启动-openwrt)已启动 OpenWrt 非特权容器。工具未能确认关机，随后只读复查才确认已停。这不代表飞牛上已能运行 iStoreOS。
 
 ## 现在能做什么
 

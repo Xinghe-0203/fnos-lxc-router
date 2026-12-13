@@ -25,7 +25,7 @@ Incus 的状态更新按实例名寻址，不能把先读后写视为原子比�
 
 ## 本地验收入口（不随 FPK 安装）
 
-可用 `go build -o router-offline ./cmd/router-offline` 构建实验性命令，并用 `./router-offline --help` 查看命令。真正操作只能由隔离 Linux 测试机的本地管理员执行。命令把私有身份记录和待处理动作分别同步写入专属目录；重启或超时后如仍有待处理记录，只允许只读检查，不会猜测上一个动作结果或自动清除标记。不能把此命令放进网页、给普通用户授权或设为 setuid。该入口当前只通过合成后端与本地文件回归，尚未在真实 Incus 启动来宾。
+可用 `go build -o router-offline ./cmd/router-offline` 构建实验性命令，并用 `./router-offline --help` 查看命令。真正操作只能由隔离 Linux 测试机的本地管理员执行。命令把私有身份记录和待处理动作分别同步写入专属目录；重启或超时后如仍有待处理记录，只允许只读检查，不会猜测上一个动作结果或自动清除标记。不能把此命令放进网页、给普通用户授权或设为 setuid。[独立 Debian 实测](../../docs/offline-incus.zh-CN.md#首次实测debian-上离线启动-openwrt)已在真实 Incus 启动 OpenWrt；来宾停止后仍有待复核标记，关机确认未通过。
 
 ## 回归与依据
 
@@ -34,6 +34,6 @@ go test -race -count=1 ./internal/incuslocal
 go vet ./internal/incuslocal
 ```
 
-覆盖完整模拟生命周期、冲突、重定向、截断或过大响应、异步任务错配、丢包与超时、重入、保护配置、展开设备漂移、非回环回滚和回滚前被替换。没有连接真实 Incus、调整宿主网络或进行真实 ARM 运行验证。
+覆盖完整模拟生命周期、冲突、重定向、截断或过大响应、异步任务错配、丢包与超时、重入、保护配置、展开设备漂移、非回环回滚和回滚前被替换。上述单元测试不连接真实 Incus、不调整宿主网络，也不包含真实 ARM 运行验证。
 
 上游依据：[本机 REST 与异步任务](https://linuxcontainers.org/incus/docs/main/rest-api/)、[项目限制](https://linuxcontainers.org/incus/docs/main/reference/projects/)、[实例选项](https://linuxcontainers.org/incus/docs/main/reference/instance_options/)、[创建时的 profile 选择](https://github.com/lxc/incus/blob/stable-6.0/cmd/incusd/instances_post.go)、[状态更新和关机超时](https://github.com/lxc/incus/blob/main/cmd/incusd/instance_state.go)、[UID/GID 映射](https://github.com/lxc/incus/blob/main/internal/server/instance/drivers/driver_lxc.go)。
