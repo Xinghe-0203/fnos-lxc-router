@@ -92,6 +92,8 @@ python3 tests/panel_browser.py dist/router-manager
 
 检查覆盖四个页面、320 至 1440 像素的多个视口、明暗主题与无障碍显示、计划地址和实际地址分离、模拟任务中断与重新查询、锁定及密钥不落浏览器存储。测试还通过替代响应复现网关会话失效、网桥信号与地址冲突，核对提示和不自动重发的行为；**这些响应不是实际飞牛或 OVS 的探测结果**。
 
+KVM 演示的导出和恢复使用本机 Go 管理器生成的 `.fnrb`，覆盖浏览器下载、原包导入为新副本、未映射前禁止启动、映射后断网启动和关机。还检查截断输入、缺少回执以及合成 EFI 标记时的限制。这些行为不能证明 LXC 或真实 KVM 已恢复。
+
 需要检查离线导入界面时，运行 `python3 tests/panel_browser.py dist/router-manager --cache-fixture`。它使用非演示模式管理器，向临时缓存上传含发行标记和模拟文件头的合成归档，再上传一份只用 gzip 压缩的普通文本。预期第一次导入通过，第二次显示错误，刷新后 API 和页面仍显示第一份归档的入库摘要。不解包、不启动来宾、不需要真实固件。
 
 可选参数 `--trial-expiry` 用于 KVM 演示试接。它让浏览器时钟比服务端快一小时，保持管理器时间不变，实际等待 75 秒试接到期，检查服务端自行撤回**模拟网卡**，浏览器没有代发确认或断开请求。可和 `--cache-fixture` 同时使用；这不代表真实 OVS 端口或 LXC 网络已验证。
@@ -150,7 +152,7 @@ PY
 | `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。缓存存在不表示已安装。 |
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
-| `POST /lxc/plan` | 预览，不保存实例。非演示环境先准备可信的 rootfs 并选择实际可见的 OVS 网桥。 |
+| `POST /lxc/plan` | 只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空，选中 rootfs 也不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 
 非演示 LXC 的 `status.report.bridgeLinks` 描述网桥**本地接口**：`bridge`、`operState`、`carrier`、`status` 及可选的 `mtu`。查询桥名成功不等于接口已启用，更不证明上联正常。网络预览返回的 `network.verdict` 与 `report.ready` 是两个独立判断：

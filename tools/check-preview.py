@@ -154,7 +154,7 @@ def check_lxc(app):
     request = dict(sample(app), imageId=image)
     static = dict(request, addressMode="static", address="192.168.7.10/24",
                   gateway="192.168.7.1", dns=["192.168.7.1"])
-    for params in [request, static]:
+    for params in [sample(app), dict(request, imageId=""), request, static]:
         plan = app.api("lxc/plan", params)
         check(plan["bridge"] == request["bridge"] and plan["isolated"] is True
               and plan["unprivileged"] is True and plan["steps"] and plan["warnings"],
