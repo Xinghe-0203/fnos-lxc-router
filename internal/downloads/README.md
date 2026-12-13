@@ -34,6 +34,12 @@
 
 [OpenWrt](https://github.com/openwrt/openwrt/blob/v25.12.6/COPYING) 与 [iStoreOS](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING) 的主仓库 COPYING 标注 GPL-2.0-only，其他组件可能使用不同许可证；[OpenClash v0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE) 主仓库为 MIT。不要据此推断第三方包、代理内核或数据文件的许可范围。
 
+### 摘要一致和来源验签是两种检查
+
+- **OpenWrt 25.12.6 x86-64 rootfs**：维护者在独立环境以[固定版官方公钥](https://github.com/openwrt/keyring/blob/fbae29d730f81c892f52e0ff00fe867444aeeae6/gpg/0x1D53D1877742E911.asc)核对 [`sha256sums.asc`](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums.asc) 对摘要清单的签名，主密钥指纹为 `8A8BC12F46B836C0F9CDB36F1D53D1877742E911`。再用清单中指定文件的摘要核对原件。此结论不扩展到同目录的其它文件。
+- **两版 iStoreOS 和两个 OpenClash 插件包**：核对固定发布摘要和文件字节，未独立验证发布者签名。iStoreOS 24 固件中的签名记录、文件扩展名和下载成功都不能替代验签。插件未在来宾安装。
+- **运行中的管理器**使用固定清单，不自动下载公钥或执行验签工具；自备衍生归档的摘要也不代表上游为它签名。可查阅[iStoreOS 离线准备和来源边界](../../docs/istoreos-offline.zh-CN.md)。
+
 ## 如何离线导入
 
 1. 先从可信发布记录或自己的受控构建环境取得预期的 64 位十六进制 SHA-256。对下载后才拿到的未知文件自行计算摘要，只能检查后续传输是否改变文件，不能证明来源安全。
