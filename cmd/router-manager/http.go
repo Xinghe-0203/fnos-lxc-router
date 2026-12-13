@@ -59,6 +59,7 @@ type Job struct {
 	Total      int64  `json:"total"`
 	Error      string `json:"error,omitempty"`
 	finishedAt time.Time
+	finished   chan struct{}
 }
 
 type Server struct {
@@ -70,6 +71,8 @@ type Server struct {
 	mu         sync.Mutex
 	write      sync.Mutex
 	jobs       map[string]*Job
+	jobContext context.Context
+	cancelJobs context.CancelFunc
 	demoStates map[string]runtimevm.Status
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
@@ -94,9 +97,10 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	jobContext, cancelJobs := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, startedAt: time.Now(), vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
 		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{},
-		lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork}
+		lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork, jobContext: jobContext, cancelJobs: cancelJobs}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
 		return nil, err
@@ -306,6 +310,9 @@ func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) launch(kind string, run func(context.Context, *Job) (string, error)) (Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.jobContext.Err() != nil {
+		return Job{}, errors.New("管理器正在停止，未启动新任务")
+	}
 	const maxRememberedJobs = 80
 	running := 0
 	var oldest *Job
@@ -325,15 +332,19 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 		}
 		delete(s.jobs, oldest.ID)
 	}
-	j := &Job{ID: randID(12), Kind: kind, Status: "running"}
+	j := &Job{ID: randID(12), Kind: kind, Status: "running", finished: make(chan struct{})}
 	s.jobs[j.ID] = j
 	initial := *j
 	go func() {
-		ctx, done := context.WithTimeout(context.Background(), 3*time.Hour)
+		ctx, done := context.WithTimeout(s.jobContext, 3*time.Hour)
 		defer done()
-		_, e := run(ctx, j)
+		e := ctx.Err()
+		if e == nil {
+			_, e = run(ctx, j)
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		defer close(j.finished)
 		j.finishedAt = time.Now()
 		if e != nil {
 			j.Status = "failed"
@@ -343,6 +354,21 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 		}
 	}()
 	return initial, nil
+}
+
+// Gate new launches and snapshot the existing ones under the same mutex.
+// Waiting outside the lock allows each job to clean up and publish its status.
+func (s *Server) stopJobs() []<-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelJobs()
+	var running []<-chan struct{}
+	for _, j := range s.jobs {
+		if j.Status == "running" {
+			running = append(running, j.finished)
+		}
+	}
+	return running
 }
 func (s *Server) jobInfo(id string) (Job, bool) {
 	s.mu.Lock()

@@ -81,6 +81,8 @@ python3 tools/check-preview.py dist/router-manager
 
 默认检查也会运行[正常停止回归](../tools/check-cache-stop.py)：分别模拟卡住的合成缓存上传、浏览器建立但未使用的连接，以及只发了一半请求头的连接。每种情况只向临时回环管理器发一次 SIGTERM。重启前后核对原管理密钥、旧缓存和索引，保留原有的无关残留，只清理本次请求写入的半包。这不是断电、SIGKILL 或后台下载任务的清理保证。
 
+正常停止也会拒绝新后台任务，取消已有任务，并与 HTTP 清理共享最多 5 秒的等待时间；超时不会报告干净退出。[竞态测试](../cmd/router-manager/http_shutdown_test.go)验证合成后台任务先自行清除所拥有的暂存文件，再结束服务。它不保证恢复被强制中止的任务，也不自动清理历史文件。
+
 需要复核 KVM 实验的保留上限与重启行为，可运行 [80 份合成归档回归](../tools/check-export-retention.py)：
 
 ```sh

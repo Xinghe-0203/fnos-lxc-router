@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func serveManager(ctx context.Context, listener net.Listener, handler http.Handler) error {
+func serveManager(ctx context.Context, listener net.Listener, handler http.Handler, stopJobs func() []<-chan struct{}) error {
 	initial := newInitialConnections()
 	srv := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -30,6 +30,10 @@ func serveManager(ctx context.Context, listener net.Listener, handler http.Handl
 		// Serving can stop before individual handlers have released their
 		// temporary files. Wait for shutdown, not just listener closure.
 		initial.closeOnShutdown()
+		var jobs []<-chan struct{}
+		if stopJobs != nil {
+			jobs = stopJobs()
+		}
 		drainErr := srv.Shutdown(drain)
 		if drainErr != nil {
 			_ = srv.Close()
@@ -38,8 +42,24 @@ func serveManager(ctx context.Context, listener net.Listener, handler http.Handl
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
-		return errors.Join(err, drainErr)
+		return errors.Join(err, drainErr, waitJobs(drain, jobs))
 	}
+}
+
+func waitJobs(ctx context.Context, jobs []<-chan struct{}) error {
+	for _, job := range jobs {
+		select {
+		case <-job:
+		case <-ctx.Done():
+			// If the cleanup raced the deadline, prefer its observed result.
+			select {
+			case <-job:
+			default:
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
 }
 
 type initialConnections struct {

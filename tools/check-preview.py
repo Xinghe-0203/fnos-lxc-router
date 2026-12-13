@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a self-built manager on a random loopback port. No live mode or NAS."""
 
+import argparse
 import datetime
 import http.client
 import json
@@ -329,12 +330,23 @@ def measure(app):
         check(not any((app.root / name).iterdir()), f"sampling left data in {name}")
 
 
+class PreviewParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Preserve the original failure status and never echo arbitrary arguments.
+        self.print_usage(sys.stderr)
+        self.exit(1, "invalid arguments; see --help\n")
+
+
 def main():
-    sampling = len(sys.argv) == 3 and sys.argv[1] == "--measure"
-    if (not sampling and len(sys.argv) != 2) or os.geteuid() == 0:
-        sys.exit("usage (non-root): python3 tools/check-preview.py [--measure] dist/router-manager")
-    binary = Path(sys.argv[-1]).resolve(strict=True)
-    if sampling:
+    parser = PreviewParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manager", type=Path, help="trusted router-manager built from this checkout (non-root)")
+    parser.add_argument("--measure", action="store_true",
+                        help="sample the LXC demo manager for 130 seconds instead of running regressions")
+    args = parser.parse_args()
+    check(os.geteuid() != 0, "run as a non-root user")
+    binary = args.manager.resolve()
+    check(binary.is_file() and os.access(binary, os.X_OK), "expected an executable manager build")
+    if args.measure:
         with tempfile.TemporaryDirectory(prefix="router-measure-") as directory:
             with demo(binary, Path(directory).resolve(), "lxc") as app:
                 measure(app)
@@ -353,12 +365,13 @@ def main():
         print(f"PASS: {runtime} demo only (loopback, temporary data): {detail}")
 
 
-def stop(_signum, _frame):
-    raise SystemExit(128 + signal.SIGTERM)
+def stop(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, stop)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, stop)
     try:
         main()
     except Exception as exc:

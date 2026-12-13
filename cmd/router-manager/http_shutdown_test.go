@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,7 +41,7 @@ func TestShutdownUnblocksStalledRequestAndWaitsForCleanup(t *testing.T) {
 		}
 	})
 	server := make(chan error, 1)
-	go func() { server <- serveManager(ctx, listener, handler) }()
+	go func() { server <- serveManager(ctx, listener, handler, nil) }()
 	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -93,5 +97,90 @@ func TestShutdownUnblocksStalledRequestAndWaitsForCleanup(t *testing.T) {
 		} else if e, ok := err.(net.Error); ok && e.Timeout() {
 			t.Fatal("incomplete connection was not closed promptly")
 		}
+	}
+}
+
+func TestShutdownCancelsAndWaitsForBackgroundTask(t *testing.T) {
+	root := t.TempDir()
+	manager, err := NewServer(Config{Root: root, Key: strings.Repeat("x", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	created := make(chan error, 1)
+	canceled := make(chan struct{})
+	cleanup := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case cleanup <- struct{}{}:
+		default:
+		}
+	}()
+	dir := filepath.Join(root, "downloads")
+	working := filepath.Join(dir, "active.part")
+	other := filepath.Join(dir, "previous.part")
+	if err := os.WriteFile(other, []byte("previous"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := manager.launch("fixture", func(ctx context.Context, _ *Job) (string, error) {
+		err := os.WriteFile(working, []byte("staged"), 0600)
+		created <- err
+		if err != nil {
+			return "", err
+		}
+		defer os.Remove(working)
+		<-ctx.Done()
+		close(canceled)
+		<-cleanup
+		return "", ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := make(chan error, 1)
+	go func() { server <- serveManager(ctx, listener, manager, manager.stopJobs) }()
+	if err := <-created; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background task wasn't canceled")
+	}
+	if _, err := manager.launch("late", func(context.Context, *Job) (string, error) {
+		t.Error("a new job ran during shutdown")
+		return "", nil
+	}); err == nil {
+		t.Fatal("a new job was accepted during shutdown")
+	}
+	select {
+	case <-server:
+		t.Fatal("server shut down before background cleanup")
+	default:
+	}
+	cleanup <- struct{}{}
+	select {
+	case err := <-server:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server didn't finish")
+	}
+	if _, err := os.Stat(working); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the active task left a partial file")
+	}
+	if got, err := os.ReadFile(other); err != nil || string(got) != "previous" {
+		t.Fatal("an unrelated partial was changed")
+	}
+	if job, ok := manager.jobInfo(j.ID); !ok || job.Status != "failed" {
+		t.Fatal("didn't record canceled task")
 	}
 }

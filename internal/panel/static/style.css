@@ -1439,6 +1439,16 @@ progress {
   .metrics strong {
     margin: 0;
   }
+  #move-cache {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+  #move-cache dd {
+    text-align: left;
+  }
+  #move-cache dd + dt {
+    margin-top: 9px;
+  }
 }
 :root[data-opaque] {
   --sky: none;

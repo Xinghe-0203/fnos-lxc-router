@@ -93,7 +93,7 @@ func run() error {
 	log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveManager(ctx, l, h)
+	return serveManager(ctx, l, h, h.stopJobs)
 }
 
 func managementKey(path string) (string, error) {
