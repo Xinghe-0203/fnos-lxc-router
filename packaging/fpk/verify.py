@@ -13,8 +13,8 @@ SCRIPTS = {"cmd/" + n for n in (
     "upgrade_init", "upgrade_callback", "uninstall_init", "uninstall_callback",
 )}
 CONFIG = {"config/privilege", "config/resource"}
-OUTER = SCRIPTS | CONFIG | {"manifest", "ICON.PNG", "ICON_256.PNG",
-                            "wizard/install", "wizard/uninstall"}
+WIZARDS = {"wizard/install", "wizard/upgrade", "wizard/uninstall"}
+OUTER = SCRIPTS | CONFIG | WIZARDS | {"manifest", "ICON.PNG", "ICON_256.PNG"}
 BINARY = "server/router-manager"
 INNER = {BINARY, "ui/config", "ui/images/icon_64.png", "ui/images/icon_256.png"}
 
@@ -88,7 +88,7 @@ def verify(path, binary):
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", meta["version"])
             and "service_port" not in meta and "install_dep_apps" not in meta,
             "unexpected platform, port, dependency or identity")
-    for name in SCRIPTS | CONFIG | {"wizard/install", "wizard/uninstall"}:
+    for name in SCRIPTS | CONFIG | WIZARDS:
         src = ROOT / "src" / name
         expected = src.read_bytes() if src.is_file() else b"#!/bin/bash\nexit 0\n"
         require(outer[name] == expected, f"{name} differs from source")
@@ -98,8 +98,15 @@ def verify(path, binary):
     require(json.loads(outer["config/privilege"]) == {"defaults": {"run-as": "package"}},
             "privileged process")
     require(json.loads(outer["config/resource"]) == {}, "unexpected resources")
-    for n in ("install", "uninstall"):
-        require(isinstance(json.loads(outer["wizard/" + n]), list), "invalid wizard")
+    for name in WIZARDS:
+        wizard = json.loads(outer[name])
+        require(isinstance(wizard, list) and wizard, "invalid wizard")
+        if name in ("wizard/upgrade", "wizard/uninstall"):
+            confirmation = [item for step in wizard for item in step["items"]
+                            if item.get("field") == "wizard_confirm_backup"]
+            require(len(confirmation) == 1 and not confirmation[0].get("initValue")
+                    and any(rule.get("pattern") == "^BACKUP$" for rule in confirmation[0]["rules"]),
+                    "backup confirmation must be explicit")
     entries = json.loads(inner["ui/config"])[".url"]
     conf = entries["fnos-router.Application"]
     require(len(entries) == 1 and conf["gatewayPrefix"] == conf["url"] == "/app/fnos-router"
@@ -112,10 +119,12 @@ def verify(path, binary):
     manager = inner[BINARY]
     require(manager == binary.read_bytes(), "binary mismatch")
     static = ROOT.parents[1] / "internal/panel/static"
-    for name in ("index.html", "style.css", "app.js"):
-        source = static / name
-        require(source.is_file() and source.stat().st_size and source.read_bytes() in manager,
-                f"missing or stale embedded UI: {name}; rebuild the Go manager")
+    assets = {static / name for name in ("index.html", "style.css", "app.js")}
+    assets.update(p for p in static.rglob("*") if p.suffix in (".css", ".html", ".js"))
+    for source in sorted(assets):
+        require(not source.is_symlink() and source.is_file() and source.stat().st_size
+                and source.read_bytes() in manager,
+                f"missing or stale embedded UI: {source.relative_to(static)}; rebuild the Go manager")
     print("OK: manifest, lifecycle, admin gateway, exact binary with UI, no extra payload")
 
 

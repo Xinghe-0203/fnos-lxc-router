@@ -1,7 +1,6 @@
 package downloads
 
 import (
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -177,6 +176,14 @@ func (m *Manager) verified(ctx context.Context, a Artifact) (*os.File, error) {
 	if err == nil {
 		_, err = f.Seek(0, io.SeekStart)
 	}
+	// Recheck older caches too. Their digests could cover a gzip stream that
+	// predates archive validation. Do not remove such files automatically.
+	if err == nil && a.Kind == "rootfs" {
+		err = checkRootFS(ctx, f)
+		if err == nil {
+			_, err = f.Seek(0, io.SeekStart)
+		}
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -223,20 +230,17 @@ func (m *Manager) store(ctx context.Context, a Artifact, r io.Reader, progress f
 	if hex.EncodeToString(hash.Sum(nil)) != a.SHA256 {
 		return "", ErrChecksum
 	}
-	// An upload's user-supplied checksum does not establish file format.
-	// Rootfs payloads are validated by the container importer, never unpacked
-	// here. Disk images have a different, bounded structural check.
-	if a.URL == "" {
+	// Check the shape of all rootfs archives, including pinned downloads,
+	// before replacing any previous copy. This does not extract guest files.
+	if a.URL == "" || a.Kind == "rootfs" {
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 			return "", err
 		}
 		switch a.Kind {
 		case "rootfs":
-			header, err := gzip.NewReader(tmp)
-			if err != nil {
-				return "", ErrRootFS
+			if err := checkRootFS(ctx, tmp); err != nil {
+				return "", err
 			}
-			header.Close()
 		case "image":
 			if err := unpack(ctx, a, tmp, io.Discard, MaxImageBytes); err != nil {
 				return "", err

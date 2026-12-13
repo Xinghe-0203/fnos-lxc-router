@@ -257,9 +257,10 @@ func (m *Manager) Path(id string) (string, error) {
 	return f.Name(), nil
 }
 
-// OpenRootFS returns a verified descriptor positioned at offset 0. The caller
-// must close it and securely validate the tar payload in a fresh staging area.
-// A known hash for a user-supplied archive is not proof it is safe to extract.
+// OpenRootFS returns a descriptor at offset 0 after checking both the digest
+// and archive structure. This is not authorization to boot or extract. Any
+// future importer must confine operations to a fresh guest root and verify
+// provenance, mapping and runtime policy independently. The caller must close it.
 func (m *Manager) OpenRootFS(ctx context.Context, id string) (*os.File, error) {
 	a, err := m.find(id)
 	if err != nil {

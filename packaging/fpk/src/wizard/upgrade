@@ -1,0 +1,20 @@
+[
+  {
+    "stepTitle": "更新前确认备份",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "先停止来宾并在应用目录之外保存、验证已有数据。更新不应替换你的管理密钥或缓存，遇到失败请保持备份，先尝试重新启用旧版，不要直接卸载。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_confirm_backup",
+        "label": "已独立备份或确认没有需要保留的资料，请输入 BACKUP",
+        "rules": [
+          { "required": true, "message": "未确认备份，请取消更新。" },
+          { "pattern": "^BACKUP$", "message": "请先确认备份。" }
+        ]
+      }
+    ]
+  }
+]

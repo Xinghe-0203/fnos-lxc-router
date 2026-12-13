@@ -36,6 +36,7 @@ function setupDisplay() {
 }
 setupDisplay()
 let key = ''
+let session = 0
 let info = {}
 let bridges = []
 let entries = []
@@ -102,26 +103,69 @@ function go(section) {
 function apiURL(path) {
   return new URL('api/v1/' + path, document.baseURI)
 }
-async function fetchAuth(path, options = {}) {
+// An expired fnOS gateway can return HTTP 200 with a plain-text login error.
+// Discard non-API responses without showing their body or replaying a request.
+function expireSession(response, reason, writing) {
+  response.body?.cancel().catch(() => {})
+  const message = reason + (writing ? '刚才的操作结果未确认，请核实状态，不要直接重复提交。' : '')
+  lock()
+  notice(message, true)
+  $('#key').focus({ preventScroll: true })
+  throw new Error(message)
+}
+async function fetchAuth(path, options = {}, expected = 'application/json') {
+  const current = session
   const h = new Headers(options.headers || {})
   h.set('Authorization', 'Bearer ' + key)
+  h.set('Accept', expected)
   const response = await fetch(apiURL(path), {
     ...options,
     headers: h,
     credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'manual',
     cache: 'no-store'
   })
+  if (current !== session) {
+    response.body?.cancel().catch(() => {})
+    throw new Error('面板已锁定，未使用之前的响应。')
+  }
+  const type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase()
+  const writing = options.method === 'POST'
+  if (response.status === 403)
+    expireSession(response, '需要飞牛管理员权限。请用管理员账户重新登录飞牛后打开应用。', writing)
+  if (response.status === 401 && type === 'application/json')
+    expireSession(response, '管理密钥无效。请核对安装向导中的密钥并重新解锁。', writing)
+  if (response.type === 'opaqueredirect' || response.status === 401 ||
+      (response.ok && ['text/plain', 'text/html', 'application/xhtml+xml'].includes(type)))
+    expireSession(response, '飞牛网关没有返回应用数据。请重新登录飞牛，从应用中心打开旁路由。', writing)
   if (!response.ok) {
     let reason = '请求未完成（' + response.status + '）'
-    try {
-      reason = (await response.json()).error || reason
-    } catch {}
+    if (type === 'application/json') {
+      try {
+        const message = (await response.json()).error
+        if (typeof message === 'string' && message && !message.includes(key)) reason = message
+      } catch {}
+    }
     throw new Error(reason)
+  }
+  if (type !== expected) {
+    response.body?.cancel().catch(() => {})
+    throw new Error('响应类型不符合预期，请检查飞牛登录状态和应用服务。')
   }
   return response
 }
 async function api(path, options = {}) {
-  return (await fetchAuth(path, options)).json()
+  const current = session
+  const response = await fetchAuth(path, options)
+  try {
+    const data = await response.json()
+    if (current !== session) throw new Error('面板已锁定，未使用之前的响应。')
+    return data
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('应用响应不完整，请核实状态后再操作。')
+    throw error
+  }
 }
 // Bound read-only probes. Never replay a mutation when a response is lost.
 async function query(path, timeout = 20000) {
@@ -619,7 +663,7 @@ function renderInstances(rows) {
   )
 }
 async function act(c, action, value) {
-  if (snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
+  if (!snapshot || snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
   await post('instances/' + c.id + '/' + action, value)
   $('#modal').close()
   await load()
@@ -657,7 +701,7 @@ function networkReview(c) {
     } catch (err) {
       notice(err.message, true)
     } finally {
-      submit.disabled = snapshot.stale === true
+      submit.disabled = !snapshot || snapshot.stale === true
     }
   })
   modal('确认目标网桥', [
@@ -700,11 +744,13 @@ function schedulePoll() {
 async function pollJobs() {
   pollTimer = null
   polling = true
+  const current = session
   let ended = false
   try {
     await Promise.all([...jobs.values()].filter(canPoll).map(async (job) => {
       try {
         const next = await query('jobs/' + job.id, 10000)
+        if (current !== session) return
         if (next.id !== job.id || !['running', 'done', 'failed'].includes(next.status))
           throw new Error('任务状态不完整')
         jobs.set(job.id, { ...next, subject: job.subject, misses: 0 })
@@ -715,7 +761,7 @@ async function pollJobs() {
         job.readError = err.message
       }
     }))
-    if (!key) return
+    if (!key || current !== session) return
     renderJobs()
     if (ended) {
       renderExports()
@@ -766,24 +812,62 @@ function renderExports() {
   )
 }
 async function downloadExport(j) {
-  const file = await fetchAuth('exports/' + j.id)
+  const current = session
   const name = 'router-' + j.id + '.fnrb'
-  if (window.showSaveFilePicker && file.body) {
-    const out = await window.showSaveFilePicker({ suggestedName: name })
-    await file.body.pipeTo(await out.createWritable())
-    return
-  }
+  const file = await fetchAuth('exports/' + j.id, {}, 'application/octet-stream')
+  const disposition = file.headers.get('Content-Disposition')
   const size = Number(file.headers.get('Content-Length'))
-  if (!size || size > 64 * 1024 * 1024) {
-    await file.body?.cancel()
-    throw new Error('文件较大，请用支持流式保存的桌面浏览器')
+  const allowed = ['attachment; filename=' + name, 'attachment; filename="' + name + '"']
+  const streaming = typeof window.showSaveFilePicker === 'function'
+  if (file.status !== 200 || !file.body || !allowed.includes(disposition) ||
+      (file.headers.has('Content-Length') && (!Number.isSafeInteger(size) || size < 3))) {
+    file.body?.cancel().catch(() => {})
+    throw new Error('迁移包响应不完整，未保存文件。')
   }
-  const url = URL.createObjectURL(await file.blob())
-  const a = node('a')
-  a.href = url
-  a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 5000)
+  if (!streaming && (!size || size > 64 * 1024 * 1024)) {
+    file.body.cancel().catch(() => {})
+    throw new Error('文件较大或大小未知，请用支持流式保存的桌面浏览器')
+  }
+  // .fnrb v1 is tar.gz. Confirm the gzip signature before opening a file
+  // picker, even if a gateway labelled its error page as a binary attachment.
+  const magic = [0x1f, 0x8b, 0x08], chunks = []
+  const reader = file.body.getReader()
+  let count = 0, out
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (current !== session) throw new Error('面板已锁定，下载已中止。')
+      if (done) break
+      for (let i = 0; i < value.length && count + i < magic.length; i++)
+        if (value[i] !== magic[count + i]) throw new Error('不是有效的迁移包，未保存文件。')
+      count += value.length
+      if (size && count > size) throw new Error('迁移包长度异常。')
+      if (streaming && count >= magic.length) {
+        if (!out) {
+          const target = await window.showSaveFilePicker({ suggestedName: name })
+          out = await target.createWritable()
+          for (const chunk of chunks) await out.write(chunk)
+        }
+        await out.write(value)
+      } else chunks.push(value)
+    }
+    if (count < magic.length || (size && count !== size)) throw new Error('迁移包下载不完整。')
+    if (out) await out.close()
+    else {
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }))
+      const a = node('a')
+      a.href = url
+      a.download = name
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    if (out) await out.abort().catch(() => {})
+    if (error.name !== 'AbortError') throw error
+  } finally {
+    reader.releaseLock()
+  }
 }
 onForm('#loginform', async () => {
   key = $('#key').value.trim()
@@ -855,8 +939,23 @@ onForm('#import', async (d) => {
 $$('[data-target]').forEach((el) => el.addEventListener('click', () => go(el.dataset.target)))
 function lock() {
   key = ''
+  session++
   generation++
   clearTimeout(pollTimer)
+  pollTimer = null
+  jobs.clear()
+  info = {}
+  entries = []
+  bridges = []
+  snapshot = lastPlan = undefined
+  $('#jobsWrap').hidden = true
+  $('#login').hidden = false
+  $$('#workspace form').forEach((form) => form.reset())
+  $$('[data-static]').forEach((el) => { el.hidden = false })
+  $$('#modalBody, #jobs, #exports, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
+     '#file-state, #bridge-names, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
+    (el) => el.replaceChildren()
+  )
   $('#key').value = ''
   $$('dialog[open]').forEach((el) => el.close())
   $('#workspace').hidden = true

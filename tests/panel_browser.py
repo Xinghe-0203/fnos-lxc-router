@@ -100,7 +100,80 @@ def fail_read(route):
     route.fulfill(status=503, json={"error": "模拟暂时离线"})
 
 
-def check_plan(page, output):
+def unlock(page, secret):
+    page.fill("#key", secret)
+    page.click("#loginform button")
+    expect(page.locator("#workspace")).to_be_visible(timeout=30000)
+
+
+def check_gateway(page, secret):
+    # fnOS may respond with HTTP 200 even after the desktop session has ended.
+    for status, mime, message in [
+        (200, "text/plain; charset=utf-8", "重新登录飞牛"),
+        (200, "text/html", "重新登录飞牛"),
+        (403, "text/plain", "管理员权限"),
+        (401, "application/json", "管理密钥无效"),
+    ]:
+        page.route("**/api/v1/status", lambda route: route.fulfill(
+            status=status, content_type=mime, body="invalid token / private-marker"
+        ), times=1)
+        page.click("#refresh")
+        expect(page.locator("#workspace")).to_be_hidden()
+        expect(page.locator("#notice.error")).to_contain_text(message)
+        expect(page.locator("#notice.error")).not_to_contain_text("private-marker")
+        expect(page.locator("#key")).to_have_value("")
+        unlock(page, secret)
+
+
+def check_download(page, secret):
+    navigate(page, "migration")
+    save = page.get_by_role("button", name="保存到电脑")
+    downloads = []
+    page.on("download", lambda download: downloads.append(download))
+    # Exercise both the Blob fallback and streaming support without any native
+    # file picker. The manager here is in demo mode with a synthetic disk.
+    page.evaluate("window.showSaveFilePicker = undefined")
+    with page.expect_download() as result:
+        save.click()
+    with result.value.path().open("rb") as stored:
+        assert stored.read(3) == bytes([0x1F, 0x8B, 8])
+    page.evaluate("""() => {
+      window.pickerCalls = 0; window.written = 0; window.saved = false;
+      window.showSaveFilePicker = async () => {
+        window.pickerCalls++;
+        return {createWritable: async () => ({
+          write: async chunk => { window.written += chunk.length },
+          close: async () => { window.saved = true },
+          abort: async () => { window.saved = false }
+        })};
+      };
+    }""")
+    save.click()
+    expect(save).not_to_have_attribute("aria-busy", "true")
+    assert page.evaluate("window.saved")
+    assert page.evaluate("window.written") == result.value.path().stat().st_size
+    assert page.evaluate("window.pickerCalls") == 1
+
+    def bad_archive(route):
+        name = "router-" + route.request.url.split("/")[-1] + ".fnrb"
+        route.fulfill(status=200, content_type="application/octet-stream", body="invalid token",
+                      headers={"Content-Disposition": "attachment; filename=" + name})
+
+    page.route("**/api/v1/exports/*", bad_archive, times=1)
+    save.click()
+    expect(page.locator("#notice.error")).to_contain_text("不是有效的迁移包")
+    page.route("**/api/v1/exports/*", lambda route: route.fulfill(
+        status=200, content_type="text/plain", body="invalid token"
+    ), times=1)
+    save.click()
+    expect(page.locator("#workspace")).to_be_hidden()
+    expect(page.locator("#notice.error")).to_contain_text("重新登录飞牛")
+    assert page.evaluate("window.pickerCalls") == 1 and len(downloads) == 1
+    unlock(page, secret)
+    expect(page.locator("#jobsWrap")).to_be_hidden()
+
+
+def check_plan(page, output, secret):
     expect(page.locator("#import button")).to_be_disabled()
     expect(page.locator("#artifactImport button")).to_be_disabled()
     expect(page.locator("#artifacts button")).to_have_count(0)
@@ -129,6 +202,19 @@ def check_plan(page, output):
     refresh(page)
     expect(page.locator("#service")).to_have_text("已响应")
     expect(page.locator("#create button")).to_be_enabled()
+    # A gateway can expire while a form is being submitted. Do not replay it.
+    navigate(page, "network")
+    posted = []
+    page.on("request", lambda req: posted.append(req.url) if req.method == "POST" else None)
+    page.route("**/api/v1/lxc/plan", lambda route: route.fulfill(
+        status=200, content_type="text/plain", body="invalid token"
+    ), times=1)
+    page.select_option("#create [name=bridge]", "ovs-demo-lan")
+    page.locator("#create button").click()
+    expect(page.locator("#notice.error")).to_contain_text("结果未确认")
+    unlock(page, secret)
+    expect(page.locator("#addresses")).not_to_contain_text("192.168.15.8/24")
+    assert sum(url.endswith("/lxc/plan") for url in posted) == 1
 
 
 def check_jobs(page, output):
@@ -190,7 +276,7 @@ def run(binary, chromium, output):
                     page.goto(origin)
                     page.fill("#key", "incorrect-test-value-" * 2)
                     page.click("#loginform button")
-                    expect(page.locator("#notice.error")).to_be_visible()
+                    expect(page.locator("#notice.error")).to_contain_text("管理密钥无效")
                     expect(page.locator("#workspace")).to_be_hidden()
                     page.fill("#key", secret)
                     with page.expect_response("**/api/v1/status") as response:
@@ -202,7 +288,7 @@ def run(binary, chromium, output):
                         expect(page.locator("#readiness")).to_have_text("模拟数据")
                         expect(page.locator(".gauge")).to_be_hidden()
                         if runtime == "lxc":
-                            check_plan(page, output)
+                            check_plan(page, output, secret)
                         else:
                             check_jobs(page, output)
                     else:
@@ -222,6 +308,9 @@ def run(binary, chromium, output):
                     check_layout(page, mode, output)
                     if mode == "lxc":
                         check_display(page, output)
+                        check_gateway(page, secret)
+                    if mode == "kvm-demo":
+                        check_download(page, secret)
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
                     page.locator("#signout").click()
                     expect(page.locator("#login")).to_be_visible()

@@ -27,7 +27,7 @@ trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 mkdir -p app/{server,ui/images} config cmd wizard
 install -m755 "$manager" app/server/router-manager
-for item in manifest config/{privilege,resource} app/ui/config wizard/{install,uninstall}; do
+for item in manifest config/{privilege,resource} app/ui/config wizard/{install,upgrade,uninstall}; do
     install -m644 "$root/src/$item" "$item"
 done
 for item in cmd/{main,install_callback,upgrade_init,uninstall_init}; do

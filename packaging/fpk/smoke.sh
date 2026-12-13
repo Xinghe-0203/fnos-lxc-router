@@ -70,9 +70,15 @@ expect 1 cmd/main status
 unlink "$state/pid"
 [[ $(<"$keyfile") == "$key" ]]
 echo test > "$TRIM_PKGVAR/keep.me"
-cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=skip expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/upgrade_init
 cmd/upgrade_callback
 expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
+grep -q '更新向导' "$TRIM_TEMP_LOGFILE"
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/uninstall_init
 wizard_confirm_backup=BACKUP cmd/uninstall_init
 cmd/uninstall_callback
 [[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
