@@ -70,7 +70,8 @@ function networkView(node) {
     header.append(node('strong', name), node('span', (demo ? '模拟 · ' : '') + '预览于 ' + recorded, 'tag'))
     const rows = [
       ['目标网桥', plan.bridge],
-      ['计划 IP', addressMode === 'dhcp' ? '上游 DHCP（未获取）' : address]
+      ['计划 IP', addressMode === 'dhcp' ? '上游 DHCP（未获取）' : address],
+      ['rootfs', saved.imageName ? saved.imageName + '（未校验）' : '未选择，仅预览网络']
     ]
     if (net?.mac) rows.push(['候选 MAC', net.mac])
     const content = [header, facts(rows)]

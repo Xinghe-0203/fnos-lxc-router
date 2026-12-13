@@ -485,9 +485,9 @@ function overview() {
   if (dependencyError) issue('依赖读取失败', dependencyError)
   else if (!demo && !cached)
     issue(
-      '准备系统镜像',
-      isLxc() ? '在「依赖」中下载或导入已校验的 rootfs。' : '在「依赖」中准备磁盘镜像。',
-      'wait',
+      isLxc() ? '按需准备 rootfs' : '准备系统镜像',
+      isLxc() ? '可先预览网络计划。需要缓存时，再到「依赖」中下载或导入。' : '在「依赖」中准备磁盘镜像。',
+      isLxc() ? 'info' : 'wait',
       () => go('dependencies')
     )
   if (!issues.length) issue('检查来宾网络', '先离线核实 DHCP、IP 和 MAC，预检不验证实际转发。', 'info')
@@ -500,7 +500,10 @@ function renderStatus() {
   $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '预览 LXC 网络计划' : '创建独立实例'
-  $('#artifact-title').textContent = isLxc() ? '导入已下载的 rootfs' : '导入已下载的镜像'
+  $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs' : '导入已下载的镜像'
+  $('#digest-help').textContent = isLxc()
+    ? '请从可信来源核对所选 .tar.gz 的摘要。由固件转换时，填写转换结果的摘要，不是原始磁盘镜像的摘要。'
+    : '请从可信来源核对所选文件的摘要。压缩镜像与解压后的镜像摘要不同。'
   $('#network-link span').textContent = isLxc() ? '网络规划' : '查看实例'
   $('#artifact-note').hidden = !info.demo
   $('#cache-note').hidden = !isLxc() || info.demo
@@ -510,8 +513,12 @@ function renderStatus() {
     ? '不支持导出 LXC 迁移包。'
     : '先关机，再从实例页开始导出。迁移包未加密，可能含订阅和凭据，请妥善保管。'
   const form = $('#create')
+  form.querySelector('[name=imageId]').required = !isLxc()
+  $('#image-label').textContent = isLxc() ? 'rootfs（可选）' : '镜像'
+  $('#memory-label').textContent = isLxc() ? '计划内存 MiB' : '内存 MiB'
+  $('#cpu-label').textContent = isLxc() ? '计划 CPU 数量' : '虚拟 CPU'
   $('#runtime-note').textContent = isLxc()
-    ? '当前 LXC 仅生成计划，不执行接入或更改飞牛网络。'
+    ? '可先选择已有 OVS 网桥预览网络，无需下载 rootfs。不会校验镜像、分配资源或更改飞牛网络。'
     : '试接后 75 秒未确认将尝试撤回，仅管理本实例的虚拟网卡。'
   $('#migration-note').textContent = isLxc()
     ? 'LXC 迁移执行暂未开放；不会导入或启动真实容器。'
@@ -532,7 +539,7 @@ function renderStatus() {
   const blockers = [
     !isLxc() && !active() && '只读模式不创建实例',
     snapshot.bridgeError || (!bridges.length && '没有可选的 OVS 网桥'),
-    snapshot.dependencyError || (!info.demo && !snapshot.cached && '请在「依赖」中准备系统镜像')
+    !isLxc() && (snapshot.dependencyError || (!info.demo && !snapshot.cached && '请在「依赖」中准备系统镜像'))
   ].filter(Boolean)
   form.querySelector('button').disabled =
     !!blockers.length || form.querySelector('button').hasAttribute('aria-busy')
@@ -622,7 +629,7 @@ function renderArtifacts(all) {
   setChoices(
     $('#create [name=imageId]'),
     pick.map((a) => [a.id, a.name]),
-    '先下载或导入镜像'
+    isLxc() ? '暂不选择，仅预览网络' : '先下载或导入镜像'
   )
   if (snapshot.dependencyError) {
     $('#artifacts').replaceChildren(node('p', snapshot.dependencyError))
@@ -1057,24 +1064,27 @@ onForm('#create', async (d) => {
     bridge: d.get('bridge'),
     imageId: d.get('imageId'),
     addressMode: mode,
-    mac: d.get('mac'),
+    mac: d.get('mac').trim(),
     memoryMiB: Number(d.get('memoryMiB')),
     vcpus: Number(d.get('vcpus'))
   }
   if (mode === 'static')
     Object.assign(data, {
-      address: d.get('address'),
-      gateway: d.get('gateway'),
+      address: d.get('address').trim(),
+      gateway: d.get('gateway').trim(),
       dns: d
         .get('dns')
-        .split(',')
+        .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean)
     })
   if (isLxc()) {
+    const imageName = data.imageId ? $('#create [name=imageId]').selectedOptions[0].textContent : ''
     const plan = await post('lxc/plan', data)
+    if (plan?.bridge !== data.bridge || !Array.isArray(plan.warnings))
+      throw new Error('未收到所选网桥的完整计划，请刷新核对。')
     lastPlan = {
-      name: data.name, addressMode: data.addressMode, address: data.address,
+      name: data.name, addressMode: data.addressMode, address: data.address, imageName,
       bridge: plan.bridge, plan, recorded: timeFormat.format(new Date()), demo: info.demo
     }
     renderAddresses()
@@ -1131,7 +1141,7 @@ function lock() {
   $('#jobsWrap').hidden = true
   $('#login').hidden = false
   $$('#workspace form').forEach((form) => form.reset())
-  $$('[data-static]').forEach((el) => { el.hidden = false })
+  updateAddressFields()
   $$('#modalBody, #jobs, #exports, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
      '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
@@ -1154,6 +1164,11 @@ $('#refresh').addEventListener('click', () => {
   notice('')
   load().catch((e) => notice(e.message, true))
 })
-$('#create [name=addressMode]').addEventListener('change', (e) =>
-  $$('[data-static]').forEach((el) => (el.hidden = e.target.value === 'dhcp'))
-)
+function updateAddressFields() {
+  const dhcp = $('#create [name=addressMode]').value === 'dhcp'
+  for (const field of $$('[data-static]')) {
+    field.hidden = dhcp
+    field.querySelector('input').disabled = dhcp
+  }
+}
+$('#create [name=addressMode]').addEventListener('change', updateAddressFields)

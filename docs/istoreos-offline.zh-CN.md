@@ -21,6 +21,22 @@
 
 [iStoreOS 分区源码](https://github.com/istoreos/istoreos/blob/istoreos-25.12/scripts/gen_image_generic.sh)将 rootfs 放在第二分区。两份实际文件的 MBR 第二分区均从第 263168 个 512 字节扇区开始，长 524288 个扇区。工具只复制 [SquashFS 4 的 bytes_used](https://github.com/torvalds/linux/blob/v6.12/fs/squashfs/squashfs_fs.h) 对应的固定字节范围，校验其摘要，并读完整个 gzip 以检查流尾和磁盘长度。24.10 这一份原厂文件在 gzip 之后还有 532 字节 [FWx0 签名记录](https://github.com/openwrt/fwtool/blob/master/fwimage.h)，仅对该固定发布物核对整包及尾部摘要；没有独立认证签名者。自备磁盘仍拒绝额外尾部。
 
+## 哪些来源做过独立验签
+
+iStoreOS 两版和 [OpenClash 0.48.002 两个插件包](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002)核对的是发布源 SHA-256 与实际文件，并非全部做过独立签名验证。下面的 OpenPGP 复核只针对**另外一项**官方 OpenWrt 25.12.6 x86-64 rootfs；不能用它担保 iStoreOS 或第三方软件。管理器运行时本身依赖内置摘要，不下载或执行验签工具。
+
+在独立目录备好 [OpenWrt 固定版目录](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/)的 `sha256sums`、`sha256sums.asc` 和 `openwrt-25.12.6-x86-64-rootfs.tar.gz`，以及 [OpenWrt 公钥库固定快照](https://github.com/openwrt/keyring/blob/fbae29d730f81c892f52e0ff00fe867444aeeae6/gpg/0x1D53D1877742E911.asc)中的原始公钥文件。本次用 `sqv` 验证了清单签名及主密钥指纹，再核对清单中的指定文件，未将该目录中其他文件列为已验证。
+
+```bash
+set -euo pipefail
+signer=$(sqv --keyring 0x1D53D1877742E911.asc --signature-file sha256sums.asc sha256sums)
+test "$signer" = 8A8BC12F46B836C0F9CDB36F1D53D1877742E911
+name=openwrt-25.12.6-x86-64-rootfs.tar.gz
+pin=$(awk -v file="*$name" '$2==file {print $1}' sha256sums)
+test "$pin" = 55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d1930456da4
+printf '%s  %s\n' "$pin" "$name" | sha256sum --check -
+```
+
 ## 本地复现
 
 在普通 Linux x86-64 用户的可信私有目录进行。只使用未改动的官方固件、已安装的 Go 1.24+ 和可信软件源的 [Debian 13 squashfs-tools-ng 1.3.2-1](https://manpages.debian.org/trixie/squashfs-tools-ng/sqfs2tar.1.en.html)。实测使用 Debian 签名软件索引校验工具包，未执行固件中的任何程序。每次准备一个版本建议预留至少 4 GiB 可用磁盘，选支持硬链接的本地文件系统，避免把大文件放在内存盘。下例从仓库根目录执行，输出目录在仓库之外。

@@ -294,9 +294,12 @@ def check_plan(page, output, secret):
     page.select_option("#create [name=imageId]", "openwrt-rootfs-x86-64")
     page.fill("#create [name=address]", "192.168.15.8/24")
     page.fill("#create [name=gateway]", "192.168.15.1")
-    page.fill("#create [name=dns]", "192.168.15.1")
-    page.locator("#create button").click()
+    page.fill("#create [name=dns]", "192.168.15.1， 192.168.15.2")
+    with page.expect_request("**/api/v1/lxc/plan") as request:
+        page.locator("#create button").click()
+    assert request.value.post_data_json["dns"] == ["192.168.15.1", "192.168.15.2"]
     expect(page.locator("#modal")).to_be_visible()
+    expect(page.locator("#modalBody")).to_contain_text("未校验")
     expect(page.locator("#modalTitle")).to_contain_text("不执行")
     capture(page, output, "plan", full=False)
     page.locator("#close").click()
@@ -327,6 +330,41 @@ def check_plan(page, output, secret):
     unlock(page, secret)
     expect(page.locator("#addresses")).not_to_contain_text("192.168.15.8/24")
     assert sum(url.endswith("/lxc/plan") for url in posted) == 1
+
+
+def check_without_rootfs(page, output):
+    # Exercise the real LXC demo handler while the browser cannot read the
+    # catalog. An existing OVS bridge stays mandatory, a cached image does not.
+    page.route("**/api/v1/dependencies", fail_read, times=1)
+    refresh(page)
+    navigate(page, "network")
+    image = page.locator("#create [name=imageId]")
+    assert not image.evaluate("el => el.required")
+    expect(image).to_have_value("")
+    form = page.locator("#create")
+    submit = form.locator("button")
+    expect(submit).to_be_enabled()
+    assert form.locator("[name=bridge]").evaluate("el => el.required")
+    form.locator("[name=bridge]").select_option("ovs-demo-test")
+    assert form.locator("[name=address]").evaluate("el => el.validity.valueMissing")
+    form.locator("[name=addressMode]").select_option("dhcp")
+    expect(form.locator("[name=address]")).to_be_disabled()
+    with page.expect_response("**/api/v1/lxc/plan") as response:
+        submit.click()
+    data = response.value.request.post_data_json
+    assert data["imageId"] == "" and "address" not in data and response.value.status == 200
+    expect(page.locator("#modalBody")).to_contain_text("未选择，仅预览网络")
+    capture(page, output, "lxc-demo-network-only", full=False)
+    page.locator("#close").click()
+    page.route("**/api/v1/lxc/plan", lambda route: route.fulfill(
+        status=200, json={"bridge": "ovs-demo-lan", "warnings": []}
+    ), times=1)
+    submit.click()
+    expect(page.locator("#notice.error")).to_contain_text("未收到所选网桥的完整计划")
+    expect(page.locator("#modal")).to_be_hidden()
+    form.locator("[name=addressMode]").select_option("static")
+    expect(form.locator("[name=address]")).to_be_enabled()
+    refresh(page)
 
 
 def check_network(page, output):
@@ -488,6 +526,7 @@ def check_cache(page):
     navigate(page, "dependencies")
     expect(page.locator("#cache-note")).to_contain_text("不能据此启动容器")
     page.locator("#artifact-title").click()
+    expect(page.locator("#digest-help")).to_contain_text("填写转换结果的摘要")
     submit(archive.getvalue())
     expect(page.locator("#notice")).to_contain_text("摘要与结构检查通过，尚未验证启动")
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
@@ -512,6 +551,7 @@ def check_jobs(page, output):
     posts = []
     page.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
     navigate(page, "network")
+    assert page.locator("#create [name=imageId]").evaluate("el => el.required && el.validity.valueMissing")
     page.select_option("#create [name=bridge]", "ovs-demo-test")
     page.select_option("#create [name=imageId]", "demo-image")
     page.select_option("#create [name=addressMode]", "dhcp")
@@ -645,6 +685,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         if cache_fixture:
                             check_cache(page)
                     if mode == "lxc-demo":
+                        check_without_rootfs(page, output)
                         check_network(page, output)
                     if mode == "kvm-demo":
                         if trial_expiry:
