@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,12 +37,13 @@ type Check struct {
 }
 
 type Report struct {
-	Arch    string   `json:"arch"`
-	Backend string   `json:"backend"`
-	Kernel  string   `json:"kernel"`
-	Ready   bool     `json:"ready"`
-	Checks  []Check  `json:"checks"`
-	Bridges []string `json:"bridges"`
+	Arch        string       `json:"arch"`
+	Backend     string       `json:"backend"`
+	Kernel      string       `json:"kernel"`
+	Ready       bool         `json:"ready"`
+	Checks      []Check      `json:"checks"`
+	Bridges     []string     `json:"bridges"`
+	BridgeLinks []BridgeLink `json:"bridgeLinks"`
 }
 
 // Ready only means the observed prerequisites were positive. Container
@@ -50,18 +52,24 @@ func Preflight(ctx context.Context) Report          { return host().probe(ctx) }
 func Bridges(ctx context.Context) ([]string, error) { return host().bridges(ctx) }
 
 type source struct {
-	root    fs.FS
-	listOVS func(context.Context, string) (string, error)
-	isTun   func(fs.FileInfo) bool
-	incus   func(context.Context) error
+	root       fs.FS
+	listOVS    func(context.Context, string) (string, error)
+	isTun      func(fs.FileInfo) bool
+	incus      func(context.Context) error
+	interfaces func() ([]net.Interface, error)
+	addresses  func() ([]net.Addr, error)
 }
 
 func host() source {
-	return source{root: os.DirFS("/"), listOVS: listOVS, incus: incusAPI, isTun: func(st fs.FileInfo) bool {
-		info, ok := st.Sys().(*syscall.Stat_t)
-		// Linux /dev/net/tun is the misc device major 10, minor 200.
-		return ok && st.Mode()&fs.ModeCharDevice != 0 && info.Rdev == 10<<8|200
-	}}
+	return source{
+		root: os.DirFS("/"), listOVS: listOVS, incus: incusAPI,
+		interfaces: net.Interfaces, addresses: net.InterfaceAddrs,
+		isTun: func(st fs.FileInfo) bool {
+			info, ok := st.Sys().(*syscall.Stat_t)
+			// Linux /dev/net/tun is the misc device major 10, minor 200.
+			return ok && st.Mode()&fs.ModeCharDevice != 0 && info.Rdev == 10<<8|200
+		},
+	}
 }
 
 func (s source) tool(name string) (string, error) {
@@ -161,14 +169,27 @@ func (s source) bridges(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("未找到可用的 ovs-vsctl: %w", e)
 	}
 	out, e := s.listOVS(ctx, path)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e != nil {
 		return nil, errors.New("无法读取现有 OVS 网桥，请检查 OVS 服务与访问权限")
 	}
 	bridges := []string{}
-	for _, name := range strings.Split(out, "\n") {
-		if !bridgeName.MatchString(name) || name == "lo" {
+	// Bound the filesystem work as well as the subprocess output. Never
+	// expose a truncated subset as the complete bridge inventory.
+	seen := make(map[string]bool)
+	for name := range strings.SplitSeq(out, "\n") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !bridgeName.MatchString(name) || name == "lo" || seen[name] {
 			continue
 		}
+		if len(seen) >= maxBridgeCandidates {
+			return nil, errors.New("OVS 网桥数量超过只读检查上限，未返回局部结果")
+		}
+		seen[name] = true
 		// LXC identifies OVS by the absence of a Linux bridge sysfs node.
 		// Require positive OVS DB membership and a visible netdev as well.
 		path := "sys/class/net/" + name
@@ -181,10 +202,14 @@ func (s source) bridges(ctx context.Context) ([]string, error) {
 		}
 	}
 	slices.Sort(bridges)
-	return slices.Compact(bridges), nil
+	return bridges, nil
 }
 
 func (s source) text(path string) (string, error) {
+	return s.boundedText(path, 4<<20)
+}
+
+func (s source) boundedText(path string, max int64) (string, error) {
 	st, e := fs.Stat(s.root, path)
 	if e != nil {
 		return "", e
@@ -206,9 +231,8 @@ func (s source) text(path string) (string, error) {
 		defer gz.Close()
 		r = gz
 	}
-	const max = 4 << 20
 	data, e := io.ReadAll(io.LimitReader(r, max+1))
-	if e != nil || len(data) > max {
+	if e != nil || int64(len(data)) > max {
 		return "", errors.New("系统信息不可读或过大")
 	}
 	return strings.TrimSpace(string(data)), nil
@@ -231,7 +255,7 @@ func (r *Report) add(id, state, detail string) {
 	}
 }
 func (s source) probe(ctx context.Context) Report {
-	r := Report{Arch: runtime.GOARCH, Ready: true, Bridges: []string{}}
+	r := Report{Arch: runtime.GOARCH, Ready: true, Bridges: []string{}, BridgeLinks: []BridgeLink{}}
 	release, _ := s.text("proc/sys/kernel/osrelease")
 	if releaseName.MatchString(release) {
 		r.Kernel = release
@@ -303,6 +327,12 @@ func (s source) probe(ctx context.Context) Report {
 		r.add("ovs", unknown, "未找到同时可由 OVS 和当前网络命名空间核实的网桥")
 	} else {
 		r.Bridges = bridges
+		for _, bridge := range bridges {
+			if ctx.Err() != nil {
+				break
+			}
+			r.BridgeLinks = append(r.BridgeLinks, s.bridgeLink(bridge))
+		}
 		r.add("ovs", available, fmt.Sprintf("可见 %d 个现有 OVS 网桥；未挂接端口", len(bridges)))
 	}
 	if st, e := fs.Stat(s.root, "dev/net/tun"); e != nil {

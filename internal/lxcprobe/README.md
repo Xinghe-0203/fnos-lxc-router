@@ -4,7 +4,7 @@
 
 ## 读懂检查结果
 
-`Preflight(ctx)` 返回 `arch`（管理程序的 Go 架构）、`kernel`、`backend`、`ready`、`checks` 与 `bridges`。所有信息只代表当前挂载、网络命名空间和权限下的观察结果，不是对整台宿主机的全局鉴定。
+`Preflight(ctx)` 返回 `arch`（管理程序的 Go 架构）、`kernel`、`backend`、`ready`、`checks`、`bridges` 与 `bridgeLinks`。所有信息只代表当前挂载、网络命名空间和权限下的观察结果，不是对整台宿主机的全局鉴定。
 
 | 值 | 含义 | 如何处理 |
 | --- | --- | --- |
@@ -22,9 +22,30 @@
 3. **共享内核**：检查用户与网络命名空间可见性，若相应的 `max_*_namespaces` 为 0 则标记缺项；非零也不保证还有剩余配额。检查 cgroup v2 的 memory 控制器和 TUN 设备号 10:200。对 veth、nf_tables、nft_tproxy、nft_socket，接受运行内核明确内置、`/proc/modules` 显示 Live 或 sysfs 的 `initstate=live`。仅有模块目录、`CONFIG_*=m`、磁盘配置或 modules.builtin 不能证明已启用。内核完全禁用的功能不能通过容器内的安装包补齐。
 4. **现有 OVS**：`Bridges(ctx)` 的唯一外部命令是 `ovs-vsctl --timeout=4 --real list-br`。只接受标准系统路径、root 所有、路径和文件均不可由组或其他用户写入的普通程序，拒绝 setuid/setgid。命令总时限 5 秒，退出后等待管道回收最多 500 毫秒，输出限 64 KiB。筛除 VLAN 假桥、回环、不合规名称、当前不可见的网卡和普通 Linux 网桥。严格筛选可能隐藏定制安装或自定义路径中的合法桥，不会自动改用其他设备。
 
+### 网桥可见不代表能转发
+
+`bridges` 保留已核实的桥名，即使桥的本地接口暂时未启用。每条 `bridgeLinks` 包含 `bridge`、`operState`、`carrier`、`status`，读到有效值时还包含 `mtu`。只读取同名 netdev 的 sysfs 信息，每项最多 32 字节；采样前后再次核对接口索引。每次最多检查 256 个不同的候选桥名，超限时不返回部分清单。
+
+| `status` | 判断依据 | 下一步 |
+| --- | --- | --- |
+| `up` | 本地接口运行状态为 up、载波为 on，采样时接口索引一致 | 仍须核对物理上联、VLAN 及实际转发 |
+| `down` | 载波为 off，或接口报告 down、lowerlayerdown、notpresent | 保持来宾断网，不自动换到其他网口 |
+| `unknown` | 无法读取、索引变化、接口状态未确定，或只有一项正向证据 | 核对当前网络命名空间、权限和桥状态，不推断硬件损坏 |
+
 ## 网络计划与禁止项
 
-`Preview(ctx, bridge)` 再次核实选中的现有桥。返回值是**描述性方案**，不是 shell 命令、LXC 配置或已生效的安全策略。`isolated`、`unprivileged` 指目标，不是对运行实例的认证。
+`Preview(ctx, bridge)` 再次核实选中的现有桥。`PreviewNetwork(ctx, bridge, guest.Network)` 还会验证候选网络参数并返回 `network`。返回值是**描述性方案**，不是 shell 命令、LXC 配置或已生效的安全策略。`isolated`、`unprivileged` 指目标，不是对运行实例的认证。
+
+### 如何读候选地址检查
+
+1. `network.link` 在上述采样基础上交叉核对本机接口名、索引和管理启用状态。`mac` 是这次的候选值，并未预留。静态 IP 只比较主机地址本身，不将同一网段视为冲突；DHCP 客户端不会申请租约，两个 IP 字段均为 `not_applicable`。
+2. `hostIP`、`hostMAC` 在当前网络命名空间的**所有本机接口**中比对；即使其他接口暂未启用，也不应复用其地址。`arpIP`、`arpMAC` 只核对 `/proc/net/arp` 中**设备名与所选桥完全一致**的已完成以太网记录。不会把其他桥或 VLAN 子接口的记录算在该桥上。未完成的同 IP 记录是 `unknown`，不是已证实冲突。
+3. `conflict` 代表本机匹配或缓存命中，缓存可能已过期。`not_seen` 仅表示本次未匹配。`unknown` 代表读取、解析、容量或接口一致性不足。只要发现冲突、缺少必要证据或链路未确认启用，`verdict` 均为 `blocked`；否则为 `review`，**仍须人工复核**，与 `ready` 相互独立。
+4. Go 标准库先返回本机快照，应用最多逐项比较 4096 个接口、8192 个本机地址。ARP 文件上限 1 MiB，最多比较 8192 行，每行最多 512 字节。超限不作无冲突判断。API 不输出宿主地址清单、邻居清单、其他设备名称或原始系统错误。
+
+本模块不发送 ARP、ICMP、DNS 或 DHCP 探测，不检查交换机转发表、上游 DHCP 池、离线设备、其他命名空间或未出现在该桥缓存的主机。接桥前须重新核实 IP 和 MAC、租约及地址保留项。迁移时，先让源端断网再让目标端试接；`rollback` 给出人工回退步骤，**不是自动撤回机制**。
+
+### 权限和回退原则
 
 - 原生 LXC 仅从本地从属 ID 文件选择当前账户至少 65536 个连续 UID、GID 的候选段，起点不低于 65536；发现与其他本地账户重叠时不建议该段。不预留、不输出别人的范围。需另行复核现有容器、外部身份源、映射工具、`lxc-user-nic` 与 `lxc-usernet` 的账户、桥名和配额。Incus 由守护进程隔离分配，不直接套用原生 LXC 的候选段。
 - 首启只应有回环接口或未接桥的 veth。LXC 的 `empty` 不是 `none`，后者共享宿主网络；拒绝继承宿主网络命名空间、`lxc.namespace.share.net`、`lxc.namespace.keep` 保留网络以及向宿主写入路由的 veth router 模式。Incus 需复核合并配置和继承的设备，而非只看实例的局部配置。
@@ -36,6 +57,7 @@
 - [LXC 网络和命名空间](https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html)、[非特权网络授权](https://linuxcontainers.org/lxc/manpages/man5/lxc-usernet.5.html)、[LXC stable-5.0 的 OVS 接入逻辑](https://github.com/lxc/lxc/blob/stable-5.0/src/lxc/network.c#L2563-L2647)。
 - [Incus 安全边界](https://linuxcontainers.org/incus/docs/main/explanation/security/)、[实例选项与保护开关](https://linuxcontainers.org/incus/docs/main/reference/instance_options/)、[本地 REST API](https://linuxcontainers.org/incus/docs/main/rest-api/)、[用户映射](https://linuxcontainers.org/incus/docs/main/userns-idmap/)、[上游桥接实现](https://github.com/lxc/incus/blob/main/internal/server/device/nic_bridged.go#L981-L1004)。
 - [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)、[透明代理](https://docs.kernel.org/networking/tproxy.html)、[TUN/TAP](https://docs.kernel.org/networking/tuntap.html)、[OVS 参数手册](https://www.openvswitch.org/support/dist-docs/ovs-vsctl.8.html)。
+- [Linux 网络接口运行状态](https://docs.kernel.org/networking/operstates.html)、[sysfs 网络接口字段](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-net)、[网络命名空间与 ARP 表格式](https://man7.org/linux/man-pages/man5/proc_pid_net.5.html)、[内核 ATF_COM 定义](https://github.com/torvalds/linux/blob/master/include/uapi/linux/if_arp.h)、[Go 本机地址枚举](https://pkg.go.dev/net#InterfaceAddrs)。
 
 ## 验证与尚未覆盖项
 
@@ -47,6 +69,6 @@ go test -race -count=1 ./internal/lxcprobe
 CGO_ENABLED=0 go test -count=1 ./internal/lxcprobe
 ```
 
-这些测试使用模拟文件系统、OVS 和 Incus 应答。经管理员授权后，额外使用 `LXC_PROBE_READONLY=1 go test -count=1 -run TestOptInReadOnlyHostReport -v ./internal/lxcprobe` 获取当前环境的只读报告。测试运行通过不等于 `ready=true`。
+这些测试使用模拟文件系统、OVS、Incus、本机接口和 ARP 数据，覆盖同名桥更换、缓存过期风险、跨接口冲突、DHCP、超限、取消和返回数据脱敏。仅在管理员授权的隔离测试虚拟机中，才可额外使用 `LXC_PROBE_READONLY=1 go test -count=1 -run TestOptInReadOnlyHostReport -v ./internal/lxcprobe` 获取当前环境的只读报告。测试运行通过不等于 `ready=true`。
 
 开发云环境（Linux 6.18.64 / amd64）未就绪：命名空间可见，VETH 和 NF_TABLES 内置，NFT_TPROXY 与 NFT_SOCKET 在运行内核中明确禁用。标准目录看不到 LXC、Incus、ovs-vsctl，未发现 TUN 节点，无法核实 cgroup v2。没有连接实际 Incus 守护进程、运行实际 OVS 命令、启动来宾或测试流量。这不是飞牛真机结果，不能外推到用户设备。

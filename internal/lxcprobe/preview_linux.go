@@ -8,26 +8,47 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"fnos-router/internal/guest"
 )
 
 // Plan is a descriptive proposal only. It is neither an LXC config nor an
 // executable script. No client field can request a command or a mount.
 type Plan struct {
-	Backend      string   `json:"backend"`
-	Bridge       string   `json:"bridge"`
-	Isolated     bool     `json:"isolated"`
-	Unprivileged bool     `json:"unprivileged"`
-	UIDMap       string   `json:"uidMap"`
-	GIDMap       string   `json:"gidMap"`
-	Steps        []string `json:"steps"`
-	Warnings     []string `json:"warnings"`
+	Backend      string           `json:"backend"`
+	Bridge       string           `json:"bridge"`
+	Isolated     bool             `json:"isolated"`
+	Unprivileged bool             `json:"unprivileged"`
+	UIDMap       string           `json:"uidMap"`
+	GIDMap       string           `json:"gidMap"`
+	Steps        []string         `json:"steps"`
+	Warnings     []string         `json:"warnings"`
+	Rollback     []string         `json:"rollback"`
+	Network      *NetworkEvidence `json:"network,omitempty"`
 }
 
 func Preview(ctx context.Context, bridge string) (Plan, error) {
+	return host().preview(ctx, bridge, nil)
+}
+
+// PreviewNetwork includes local network evidence for this candidate only.
+// The returned plan is never executable, even when no matches were seen.
+func PreviewNetwork(ctx context.Context, bridge string, n guest.Network) (Plan, error) {
+	return host().preview(ctx, bridge, &n)
+}
+
+func (s source) preview(ctx context.Context, bridge string, n *guest.Network) (Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
 	if !bridgeName.MatchString(bridge) || bridge == "lo" {
 		return Plan{}, errors.New("请选择有效 OVS 网桥")
 	}
-	s := host()
+	if n != nil {
+		if err := guest.Validate(*n); err != nil {
+			return Plan{}, err
+		}
+	}
 	report := s.probe(ctx)
 	if e := ctx.Err(); e != nil {
 		return Plan{}, e
@@ -38,7 +59,23 @@ func Preview(ctx context.Context, bridge string) (Plan, error) {
 			name, uid = u.Username, u.Uid
 		}
 	}
-	return s.plan(report, bridge, name, uid)
+	p, err := s.plan(report, bridge, name, uid)
+	if err != nil || n == nil {
+		return p, err
+	}
+	for _, link := range report.BridgeLinks {
+		if link.Bridge != bridge {
+			continue
+		}
+		evidence, err := s.network(ctx, link, *n)
+		if err != nil {
+			return Plan{}, err
+		}
+		p.Network = &evidence
+		p.Warnings = append(p.Warnings, evidence.warnings()...)
+		return p, nil
+	}
+	return Plan{}, errors.New("本次预览缺少所选 OVS 网桥的链路记录")
 }
 
 func (s source) plan(r Report, bridge, name, uid string) (Plan, error) {
@@ -94,9 +131,14 @@ func (s source) plan(r Report, bridge, name, uid string) (Plan, error) {
 		p.Warnings = append(p.Warnings, "尚无可核实的 Incus 或原生 LXC 后端。")
 	}
 	p.Steps = append(p.Steps,
-		"先离线准备系统，确认来宾未提供 DHCP 服务、不发送 IPv6 RA，且 IP/MAC 无冲突。",
-		"仅在管理员复核后，才考虑将单个独立 MAC 的 veth 接入已有网桥 "+bridge+"；不改变宿主默认路由。",
-		"先以一台测试终端验证管理和转发，失败时只撤回来宾网卡。")
+		"先离线准备系统，确认来宾未提供 DHCPv4/v6 服务、不发送 IPv6 RA、未启用 NDP 代理。迁移时旧实例须先断网。",
+		"核实 IP/MAC、上联与 VLAN，记录测试终端原网关和 DNS，保留独立的飞牛管理通道。",
+		"仅在管理员复核通过后，才考虑把一个来宾端口接入现有桥 "+bridge+"，先用一台测试终端验证；不改宿主或主路由默认设置。")
+	p.Rollback = []string{
+		"试接异常时，先通过独立管理通道断开本实例网卡。仅撤回已核实归属的来宾端口，不删除已有桥或上联网口。",
+		"恢复测试终端原网关、DNS 和自动获取设置，复核飞牛管理页与主路由连通性。",
+		"迁移回退时先确认新实例已断网，再恢复原实例，避免同一 IP 或 MAC 同时上线。",
+	}
 	return p, nil
 }
 

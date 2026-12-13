@@ -24,9 +24,9 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 
 ## 不依赖 fnpack 的检查
 
-仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过实际启停和网关响应验证。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、Python 3.9+ 与下述系统工具。
+仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过演示管理器回环检查和 Unix 套接字检查，Go 测试仍可能启动本机模拟服务。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、Python 3.9+ 与下述系统工具。
 
-检查脚本对管理面板 JS 和 Shell 做语法检查，执行 `go vet`、Go 竞态测试、静态编译，在临时目录生成与正式打包相同的文件布局，校验清单及嵌入资源。这一步不执行 fnpack，不下载固件，不发布 FPK，不启动 LXC、KVM 或调整网桥。默认还会验证本地 Unix 套接字，测试请求只访问临时进程。完整 FPK 的双层归档验证由本地构建单独执行。
+检查脚本对管理面板 JS 和 Shell 做语法检查，执行 `go vet`、Go 竞态测试、静态编译，在临时目录生成与正式打包相同的文件布局，校验清单及嵌入资源。这一步不执行 fnpack，不下载固件，不发布 FPK，不启动 LXC、KVM 或调整网桥。默认还会用[临时管理器](../../tools/check-preview.py)验证 LXC 预览、KVM 模拟盘冷备份与重启，再验证本地 Unix 套接字。测试请求只访问本机临时进程。完整 FPK 的双层归档验证由本地构建单独执行。
 
 ## 手动安装与签名提示
 

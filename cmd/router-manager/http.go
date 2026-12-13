@@ -73,6 +73,8 @@ type Server struct {
 	demoStates map[string]runtimevm.Status
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
+	lxcBridges func(context.Context) ([]string, error)
+	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
 }
 
 var slug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
@@ -93,7 +95,8 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 	s := &Server{cfg: cfg, startedAt: time.Now(), vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
-		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{}}
+		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{},
+		lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
 		return nil, err
@@ -222,7 +225,7 @@ func (s *Server) bridgesFor(ctx context.Context) ([]string, error) {
 		return []string{"ovs-demo-lan", "ovs-demo-test"}, nil
 	}
 	if s.cfg.Runtime == "lxc" {
-		return lxcprobe.Bridges(ctx)
+		return s.lxcBridges(ctx)
 	}
 	return s.vm.Bridges(ctx)
 }
@@ -248,7 +251,7 @@ func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, 200, map[string]any{"backend": "lxc", "bridge": x.Bridge, "isolated": true, "unprivileged": true, "steps": []string{"准备经过校验的 rootfs", "断网初始化来宾并检查 DHCP", "核对 TUN、TPROXY 和命名空间限制", "通过现有 OVS 试接，不写宿主机网络"}, "warnings": []string{"模拟计划，不执行实际命令"}})
 		return
 	}
-	v, e := lxcprobe.Preview(r.Context(), x.Bridge)
+	v, e := s.lxcPreview(r.Context(), x.Bridge, x.guestNetwork())
 	if e != nil {
 		failure(w, 409, e.Error())
 		return

@@ -13,4 +13,9 @@ trap 'rm -rf -- "$temp"' EXIT
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w' \
     -o "$temp/router-manager" ./cmd/router-manager
 mode=${1:---socket}
+if [[ $mode == --socket ]]; then
+    python3 tools/check-preview.py "$temp/router-manager"
+else
+    echo 'SKIP: no manager loopback smoke requested'
+fi
 bash packaging/fpk/build.sh "$temp/router-manager" "--check-${mode#--}"

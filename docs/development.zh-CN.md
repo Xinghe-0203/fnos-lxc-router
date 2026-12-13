@@ -20,7 +20,7 @@ dist/router-manager --help
 
 ```sh
 bash packaging/fpk/check.sh           # 含本地 Unix 套接字检查
-bash packaging/fpk/check.sh --offline # 若环境禁止套接字：跳过套接字检查
+bash packaging/fpk/check.sh --offline # 跳过管理器的回环与 Unix 套接字检查
 ```
 
 上面两条都会检查脚本、执行 Go 测试并在临时目录构建；**不生成正式 FPK**。离线选项不能代替套接字测试，模拟网关成功也不等于飞牛网关验收。要生成开发包，先按[打包说明](../packaging/fpk/README.md)核验官方 fnpack，再运行：
@@ -50,6 +50,23 @@ bash packaging/fpk/build.sh dist/router-manager
 - `--listen` 默认 `127.0.0.1:8975`，必须填写回环 IP 和端口，不能使用通配地址。`--socket` 改用绝对路径的 Unix 套接字，替代 TCP。非空 `--gateway-prefix` 只允许配合套接字使用 `/app/fnos-router`。
 
 ## 3. 最小可复现的预览
+
+### 一条命令回归演示流程
+
+编译后用普通用户运行[本机检查脚本](../tools/check-preview.py)，只传入本次受信构建的管理器路径：
+
+```sh
+python3 tools/check-preview.py dist/router-manager
+```
+
+脚本使用 Python 3.9+ 标准库，启动临时管理器，绑定 `127.0.0.1` 的随机端口。各模式使用独立临时目录和临时密钥，不接受 NAS 地址、外部归档或现有密钥。先确认 `demo=true`、`live=false`，再发送模拟操作。正常结束、检查失败或中断时会回收测试进程和临时文件。
+
+- **LXC 演示**：校验管理密钥、状态时间和内嵌资源；分别预览 DHCP 客户端及静态地址，拒绝矛盾参数和不允许的写入，确认实例、下载、导出及任务目录为空。
+- **KVM 演示**：检查断网启动、模拟试接与撤回、运行时拒绝导出。对停机后的 4 KiB 合成盘写入随机标记；截断归档应被拒绝且不残留文件，完整副本应使用新 ID、保留相同字节并等待网络复核。重启管理器后再次核对密钥、实例和隔离状态。
+
+默认 `bash packaging/fpk/check.sh` 会运行以上两项，`--offline` 跳过管理器的回环及 Unix 套接字检查。Go 单元测试仍可能使用本地模拟服务。脚本没有启动真实 LXC 或 KVM，不能证明 LXC 迁移、飞牛网关、实际流量或 OpenClash 可用。实测范围见[分层验收记录](validation.zh-CN.md)。
+
+### 手动查看预览返回值
 
 在终端 A 启动，记下输出的目录名，保留进程：
 

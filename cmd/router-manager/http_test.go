@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"fnos-router/internal/guest"
+	"fnos-router/internal/lxcprobe"
 )
 
 const testKey = "test-only-management-key-at-least-32-characters"
@@ -81,6 +85,50 @@ func TestPreviewCannotCreateRealInstance(t *testing.T) {
 	x := runRequest(t, s, http.MethodPost, "/api/v1/instances", "{}", testKey)
 	if x.Code != 409 {
 		t.Fatalf("preview must refuse mutations, got %d", x.Code)
+	}
+}
+
+func TestAuthenticatedLXCPlanReturnsBlockedReadOnlyEvidence(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lxcBridges = func(context.Context) ([]string, error) { return []string{"ovs-test"}, nil }
+	calls := 0
+	s.lxcPreview = func(_ context.Context, bridge string, net guest.Network) (lxcprobe.Plan, error) {
+		calls++
+		if bridge != "ovs-test" || net.Address != "192.168.54.8/24" || net.MAC != "02:00:00:01:02:03" {
+			t.Fatalf("wrong candidate: %s %+v", bridge, net)
+		}
+		return lxcprobe.Plan{Bridge: bridge, Isolated: true, Unprivileged: true, Rollback: []string{"仅撤回来宾网卡"},
+			Network: &lxcprobe.NetworkEvidence{Verdict: "blocked", HostIP: "conflict"}}, nil
+	}
+	body := `{"name":"测试","bridge":"ovs-test","mac":"02:00:00:01:02:03","addressMode":"static","address":"192.168.54.8/24","gateway":"192.168.54.1","dns":["192.168.54.1"],"memoryMiB":512,"vcpus":1}`
+	path := "/api/v1/lxc/plan"
+	for _, c := range []struct {
+		name, key, payload string
+		status, wantCalls  int
+	}{
+		{"not authorized", "", body, 401, 0},
+		{"unknown bridge", testKey, strings.ReplaceAll(body, "ovs-test", "not-listed"), 400, 0},
+		{"existing bridge", testKey, body, 200, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := runRequest(t, s, http.MethodPost, path, c.payload, c.key)
+			if r.Code != c.status || calls != c.wantCalls {
+				t.Fatalf("unexpected response %d calls %d: %s", r.Code, calls, r.Body)
+			}
+			if r.Code == 200 {
+				var plan lxcprobe.Plan
+				if err := json.Unmarshal(r.Body.Bytes(), &plan); err != nil || plan.Network == nil ||
+					plan.Network.Verdict != "blocked" || plan.Network.HostIP != "conflict" || len(plan.Rollback) != 1 {
+					t.Fatalf("missing blocked evidence or rollback guidance: %s", r.Body)
+				}
+			}
+			if len(s.entries()) != 0 {
+				t.Fatal("the preview persisted or provisioned an instance")
+			}
+		})
 	}
 }
 

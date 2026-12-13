@@ -46,6 +46,8 @@ go test -race -v ./internal/backup ./internal/lxcmigrate
 go vet ./internal/backup ./internal/lxcmigrate
 ```
 
+要走完整的管理器 HTTP 路径，可按[演示回归步骤](development.zh-CN.md#一条命令回归演示流程)运行 `python3 tools/check-preview.py dist/router-manager`。它在同一台电脑上验证 KVM 合成盘的停机导出、截断文件拒收、导入新 ID、内容一致及重启后保留网络复核要求。它不调用真实 Incus、libvirt 或飞牛，也没有迁移 OpenClash 数据。
+
 本轮已验证固定样本的参数和拒绝条件、临时目录的多盘与 EFI 回环、损坏/重复/异常路径归档拒绝、取消与并发导入、GNU tar 与 sha256sum 互通。测试只用合成文件；本次环境没有系统 qemu-img，真实差分盘转换测试跳过，模拟转换已通过。
 
 **尚未验证**：实际 Incus/LXC 操作、含真实 OpenClash 的备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。
