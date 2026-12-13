@@ -97,3 +97,27 @@ ISTOREOS_25_FIXTURE="$image" ISTOREOS_25_RAW_TAR="$work/raw.tar" \
 - [Jeafly 的 Unraid 模板](https://github.com/Jeafly/unraid_lxc_iStoreOS/blob/05cb8c0f1f0c6b95e22bc6c8782cacffdc161a6e/lxc_container_template.xml#L1-L10)标注的是 `openwrt` 24。关闭实例自启不等于断网或停用来宾服务。
 - [tonc 的 25.12.6 版本](https://github.com/tonc/istoreos/blob/0f0be9cc48366de86c4f95b1d7cc201ca27a582b/README.md#L5-L21)标注可用于 PVE LXC，但其 [rootfs 来自 EFI 整盘的分区再打包](https://github.com/tonc/istoreos/blob/0f0be9cc48366de86c4f95b1d7cc201ca27a582b/process_image.sh#L96-L134)，不能据此认定是已验签的非特权镜像。
 - **优先复用上游构建能力。** iStoreOS 源码中已有 [ImageBuilder 包清单和服务控制](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/target/imagebuilder/files/Makefile#L44-L64)及 [rootfs.tar.gz 目标](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/include/image.mk#L372-L377)。[发布目录](https://fw.koolcenter.com/iStoreOS/ib/x86_64/)列有 SHA-256 清单，不能代替签名。适用版本、发行签名和实际启动行为仍须独立验证。
+
+## x86-64 ImageBuilder：构建前先验什么
+
+**目前停在来源核验。** 下面是 [25.12.6 的 20261127 发布记录](https://github.com/istoreos/istoreos/discussions/3094)对应的通用包单与本地固件对照，不是精简版的构建报告。未下载或执行构建器，未启动 iStoreOS。
+
+### 已核对的两份小文件
+
+2026-12-13（UTC）读取[官方滚动目录](https://fw.koolcenter.com/iStoreOS/ib/x86_64/)；以下摘要固定当时的内容。文件名不带版本，不能拿日后同名文件替换。
+
+| 文件 | 字节数 | SHA-256 | 含义 |
+| --- | ---: | --- | --- |
+| [sha256sums](https://fw.koolcenter.com/iStoreOS/ib/x86_64/sha256sums) | 215 | `9bdca44678a6697bddd403c50abeb74c74a5c1fac63eba456e8cf3ac4c921a15` | 实测；两行，每行是 64 个十六进制字符、一个空格、星号和精确文件名 |
+| [istoreos-x86-64-generic.manifest](https://fw.koolcenter.com/iStoreOS/ib/x86_64/istoreos-x86-64-generic.manifest) | 32408 | `a6f432dbd331d88b35bc2b348cc11346fd505416eb34d4cb812420c56a68eaa2` | 实测，与第一份清单中的对应项一致 |
+| `istoreos-imagebuilder-x86-64.Linux-x86_64.tar.zst` | 未测 | `aba79d516e3f5a0f59e328e502fb6a893b23a460b9cbc61b2c1652d39c81a010` | 仅转录清单值，未核对构建器本体 |
+
+从上文核对过摘要的 25.12.6 派生归档读取 `/etc/openwrt_release`（修订号 `2026112721`）与 `/lib/apk/db/installed`。按包名排序，将每条记录的 `P:`、`V:` 写成 `包名 - 版本` 加 LF，1,065 条无重名，重建结果与上述 manifest 长度和摘要相同。**这只说明包名和版本一致**，不认证包内容、构建器或签名者。
+
+### 后续验收清单（待验证）
+
+- [ ] **来源。** 目录未见可独立复核的发行签名。须从独立可信渠道确认 iStoreOS 签名者和公钥指纹，按上游指定格式验原始清单签名，再逐一核对唯一同名项、大小、摘要、目标架构和版本。包索引及依赖也要单独验签并固定版本。有未确认项就不运行构建器。[OpenWrt 同版目录](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/)中的 OpenPGP `.asc`、usign `.sig` 不能替 iStoreOS 作证。
+- [ ] **包与依赖。** 保留配置、预期清单与实际输出包库，逐项比对差异。原厂依赖链包括 `luci-app-dockerman → dockerd → containerd → runc`、`luci-app-linkease → linkease`、`luci-app-quickstart → quickstart`。核对语言包和依赖是否将它们带回，另验 iStore 软件中心所需依赖仍完整。
+- [ ] **服务。** [禁用参数只处理符合条件的初始化脚本](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/include/rootfs.mk#L104-L113)。Docker、LinkEase、QuickStart 应移除或证明持续停用。除自启链接外，原厂 `quickstart` 包还提供 `S93startdhns` 的目标脚本，`09-quickstart` 升级分支会尝试重新启用服务；`istoreos-files` 另带 `99_docker_nat_fw4` 和 `41_uhttpd_proxy_linkease`。核查首次启动、重启及升级后的进程、监听、网络规则与代理残留，不能只看包名。
+- [ ] **隔离。** 仅在另行批准的[离线测试环境](offline-incus.zh-CN.md)验证。非特权、禁止嵌套、仅受管根盘与 `lo`，不透传设备，不挂载宿主目录，不装卸内核模块。核对共享内核能力、初始化完成及正常关机；多出内部网桥或需要增权就停止，不据此宣称 OVS、OpenClash 或 fnOS 可用。
+- [ ] **迁移。** 构建包不含个人数据。按[实例迁移验收](migration.md)，用合成配置与测试文件做冷备、验签，再以新身份断网恢复，逐项比对内容摘要、权限和持久化结果，确认原实例不变。缺少受限恢复能力时保持未通过。
