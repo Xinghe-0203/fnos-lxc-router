@@ -1,12 +1,12 @@
 # iStoreOS / OpenClash 备份、迁移与回退
 
-**当前 FPK 是 LXC 验证预览，不会在飞牛上执行容器导出、导入或接网。** 下文区分已实现的规划检查、可在实验环境验证的虚拟机归档，以及需要在隔离 fnOS 上继续验收的操作。不要仅凭此预览删除原实例或唯一一份数据。
+**当前 FPK 是 LXC 验证预览，不会在飞牛上执行容器导出、导入或接网。** 下文区分 Incus 组件的合成归档测试、KVM 实验和未来的跨设备验收。不要仅凭此预览删除原实例或唯一一份数据。
 
 ## 1. 识别备份类型
 
 | 来源 | 可以复用的能力 | 本项目当前边界 |
 | --- | --- | --- |
-| Incus 管理的 LXC 系统容器 | [Incus 原生 export/import](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/) | 生成命令参数和复核元数据，不运行命令。容器需要目标端提供内核功能。 |
+| Incus 管理的 LXC 系统容器 | [Incus 原生 export/import](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/) | 已实现参数规划、签名封装、验签及单次离线恢复流程的库接口，未接入面板或真实守护进程。容器仍需目标内核支持。 |
 | 原生 LXC，未由 Incus 托管 | [lxc-to-incus 预检](https://linuxcontainers.org/incus/docs/main/howto/migrate_from_lxc/) | 只规划指定单个已关机实例的 dry-run。不直接转换，不提供跨主机恢复。 |
 | KVM 实验分支的 x86_64 虚拟机 | [.fnrb 整机冷备份](../internal/backup/README.md) | 可在文件夹内导出、校验及恢复磁盘，不适用于容器。默认 FPK 不启用 KVM 实验操作。 |
 
@@ -26,10 +26,19 @@
 - **两个路径都没有内置加密。** 归档可能含订阅链接、密码、私钥和旧快照。只经已认证的加密通道传输，存放在权限受限的加密卷。单独记录最终文件长度及 SHA-256，并通过可信渠道核对文件和元数据。散列不能证明来源，不能信任陌生包中自带的校验文件或来源声明。
 - 导出中断时丢弃不完整文件。不要解压再重打包 Incus 归档：普通复制或非特权 tar 解压可能改变 UID/GID、扩展属性（xattr）、文件能力、ACL、链接和设备节点。虚拟机 raw 盘保存的是文件系统字节，不能用它替代容器的 UID 映射和设备授权。
 
+### Incus 实验格式能保证什么
+
+这一节描述[迁移库](../internal/lxcmigrate/README.md)的约定，不是已在应用中心开放的功能。需要独立可信的执行器提供实际的导出、导入和复核结果。
+
+1. **来源与完整性。** 外层是标准 tar，按顺序存放 `manifest.json`、`manifest.ed25519`、`incus.tar.gz`。清单记录原生数据流的字节数和 SHA-256；Ed25519 签名覆盖清单。目标端用独立渠道预先核实的公钥验签，不采信上传者随包附送的公钥。验签不等于加密，也不等于来宾软件可信。
+2. **内容与空间。** 原生流保留原字节，不在宿主解包安装。检查是否包含登记的根文件系统、受管依赖卷和已复核的快照。压缩流和展开流各有大小上限；预检还要预留暂存及恢复空间。通过检查不代表每项数据都能使用，实际内容、文件权限和插件仍应在目标机复测。
+3. **一次性复核。** 目标必须同架构、使用新身份且不能覆盖已有卷。有网卡时还须绑定目标 OVS 桥名称和 UUID 并保持断网。重新预检后旧确认作废；导入前再次核对。尝试导入后若结果不确定，应保持离线，核对实例和卷，不能自动重试或清理。
+4. **实际限制。** [本机离线生命周期库](../internal/incuslocal/README.md)目前只接受无网卡的受管根盘实例。迁移格式能描述网卡、额外卷或 TUN，**不代表该执行器已经允许带这些设备恢复**。禁止通过放宽项目限制来跳过这一步。
+
 ## 4. 恢复与验收
 
 1. 只考虑同架构的恢复。Incus 规划器区分 `x86_64` 和 `aarch64`，并要求两端一致；这不代表已在 ARM 飞牛验证。核对配置集、存储池、文件系统对 xattr/ACL 的支持、UID/GID 范围、TUN 和 nftables/TPROXY、已有 OVS 网桥。缺项时停在预检，不自动装模块或切换成特权容器。
-2. 使用全新实例名，核实没有同名卷，不覆盖源实例。Incus 规划强制 `--copy` 和 `boot.autostart=false`；带网卡时要求能设置 [`connected=false`](https://linuxcontainers.org/incus/docs/main/reference/devices_nic/)，不支持就拒绝规划。不得直接把归档元数据作为宿主指令执行。KVM 原型在私有临时目录校验清单、磁盘和压缩流后，才原子发布到新目录。
+2. 使用全新实例名，核实没有同名卷，不覆盖源实例。Incus 规划强制 `--copy` 和 `boot.autostart=false`；带桥接网卡的恢复演练还须同时核实 [`attached=false` 与 `connected=false`](https://linuxcontainers.org/incus/docs/main/reference/devices_nic/)：前者表示未插入网卡，后者表示未连接宿主网络。两者含义不同，无法独立复核时保持停机。不得直接把归档元数据作为宿主指令执行。KVM 原型在私有临时目录校验清单、磁盘和压缩流后，才原子发布到新目录。
 3. 先保持网卡断开，逐项比对磁盘或卷、OpenClash 插件与核心版本、配置文件散列、自定义脚本和运行权限。容器额外检查典型文件的 UID/GID、xattr、ACL 与设备权限。严禁直接在 NAS 根目录解压容器归档。
 4. 首次联网前核实来宾静态地址、MAC、DHCP、IPv6 RA 和 DNS。**生成新身份不会重写来宾静态 IP**。沿用旧地址时，原机必须继续离线。仅在隔离网段使用一个测试终端，确认访问 NAS、主路由和来宾管理页正常，再验证 DNS、转发与订阅更新。验收前不要更改整个局域网的默认网关。
 
@@ -42,12 +51,13 @@
 在仓库根目录运行：
 
 ```sh
-go test -race -v ./internal/backup ./internal/lxcmigrate
-go vet ./internal/backup ./internal/lxcmigrate
+go test -race -count=1 -v ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
+go vet ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
 ```
 
 要走完整的管理器 HTTP 路径，可按[演示回归步骤](development.zh-CN.md#一条命令回归演示流程)运行 `python3 tools/check-preview.py dist/router-manager`。它在同一台电脑上验证 KVM 合成盘的停机导出、截断文件拒收、导入新 ID、内容一致及重启后保留网络复核要求。它不调用真实 Incus、libvirt 或飞牛，也没有迁移 OpenClash 数据。
 
-本轮已验证固定样本的参数和拒绝条件、临时目录的多盘与 EFI 回环、损坏/重复/异常路径归档拒绝、取消与并发导入、GNU tar 与 sha256sum 互通。测试只用合成文件；本次环境没有系统 qemu-img，真实差分盘转换测试跳过，模拟转换已通过。
+- **Incus 模拟验证**：测试覆盖原生流字节保持、独立公钥验签、坏包及错配卷拒绝、并发时同一确认只消费一次、导入回应缺失后要求人工核对。生命周期测试使用模拟本地 API，不连接真实守护进程。
+- **KVM 文件验证**：用合成盘测试多盘与 EFI 回环、损坏归档拒收、取消、并发导入，以及 GNU tar 和 sha256sum 互通。系统没有受信的 `/usr/bin/qemu-img` 时，真实差分盘转换测试显示 `SKIP`，模拟转换通过不能替代它。
 
 **尚未验证**：实际 Incus/LXC 操作、含真实 OpenClash 的备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。

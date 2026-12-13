@@ -1,7 +1,7 @@
-// Package lxcmigrate plans Incus native backup operations. It never executes
-// commands, unpacks rootfs entries, edits LXC configs, starts or connects guests.
-// Inputs are local runtime observations, NOT an HTTP request or an uploaded
-// manifest. See README.md for the controller's required trust checks.
+// Package lxcmigrate plans Incus backups and verifies portable signed bundles.
+// It never shells out, extracts rootfs entries, or starts or connects guests.
+// Native operations require local controller adapters; all observations and
+// pairing keys must come from trusted sources. See README.md for the contract.
 package lxcmigrate
 
 import (
@@ -230,15 +230,15 @@ func PlanImport(m Metadata, t Target, caps Capabilities) (Plan, error) {
 	}
 	args := append(local(t.Project), "import", "-", t.Name, "--copy", "--storage", t.Pool, "--config", "boot.autostart=false")
 	if m.NIC != "" {
-		// Keep the link down even if an operator starts the clone before
-		// completing the independent guest-side DHCP/RA/IP review.
+		// A down link alone still leaves a NIC plugged in. Keep both the
+		// attachment and link off pending independent DHCP/RA/IP review.
 		if !caps.NICDisconnect {
 			return Plan{}, errCapability
 		}
 		if !validBridge(t.Bridge) {
 			return Plan{}, errMeta
 		}
-		for _, kv := range []string{"parent=" + t.Bridge, "connected=false", "hwaddr=", "ipv4.address=", "ipv6.address="} {
+		for _, kv := range []string{"parent=" + t.Bridge, "attached=false", "connected=false", "hwaddr=", "ipv4.address=", "ipv6.address="} {
 			args = append(args, "--device", m.NIC+","+kv)
 		}
 	} else if t.Bridge != "" {

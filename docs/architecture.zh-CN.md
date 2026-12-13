@@ -40,7 +40,13 @@
 
 [下载模块](../internal/downloads/README.md)只允许清单内固定发布物或指定的离线导入位置。官方条目的大小与摘要不由请求覆盖。自备文件必须从可信渠道独立取得摘要；对来源不明的文件自算 SHA-256 只能识别相同字节，不能证明来源安全。插件文件不包含可直接运行的完整代理环境。
 
+## 尚未接入面板的 Incus 模块
+
+[incuslocal](../internal/incuslocal/README.md) 是受限的本机生命周期库。它针对预先准备的独立项目、受信的本地 Incus 镜像和根盘，提供创建关机实例、核查、离线启动和正常关机。它**不提供网卡、额外卷、TUN、来宾命令或删除入口**。当前用模拟 REST 应答验证，不构成飞牛上的真实启动记录。
+
+普通 FPK 不调用该库来控制实例，也不应获授 Incus 管理套接字。后续接入前，还需要独立的受限执行器持久记录授权与实例身份，在跨进程锁内核对实际状态。写入超时后可能已经生效，应先核对原操作和资源，不自动重发。
+
 ## 两种迁移方案不可混用
 
-- [lxcmigrate](../internal/lxcmigrate/plan.go) 仅根据能力和本地实例信息生成 [Incus 原生备份](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/)方案，不执行导入导出。独立 LXC 没有因此获得 Incus 功能。要迁移完整数据，还须核对附加卷、外部挂载、目标内核、ID 映射和网络冲突。
+- [lxcmigrate](../internal/lxcmigrate/README.md) 可规划 [Incus 原生备份](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/)，并用外部提供的受信适配器封装、验签和预检离线恢复。当前用合成归档和模拟适配器验证，不是面板或 CLI 的恢复入口。迁移模块能表示的网卡、额外卷等设备，不代表本机离线执行器允许它们。独立 LXC 也没有因此获得 Incus 备份能力。
 - [runtimevm](../internal/runtimevm/host.go) 和 [backup](../internal/backup/manifest.go) 是分离的 KVM 实验路径，面向受管虚拟机磁盘。它们不为 LXC 提供后备执行器。缺少 LXC 时不会自动改用 KVM。详见[迁移说明](migration.md)。

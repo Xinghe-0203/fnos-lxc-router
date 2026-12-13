@@ -14,6 +14,12 @@
 
 目前核对的 [iStoreOS 固件目录](https://fw.koolcenter.com/iStoreOS/x86_64/)提供磁盘镜像；[ImageBuilder 摘要清单](https://fw.koolcenter.com/iStoreOS/ib/x86_64/sha256sums)中的构建工具不是可直接导入的运行时 rootfs。没有将第三方容器包标记为官方 iStoreOS。LXC 共享 NAS 内核；即使文件校验通过，也仍需独立验证容器权限、OVS、TUN、nftables 和透明代理能力。
 
+### 易混淆的三种文件
+
+- **容器根文件系统**：例如 [OpenWrt 官方 x86-64 目录](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/)中的 `rootfs.tar.gz`。同目录的 `generic-targz-rootfs.tar.gz` 是另一份文件，摘要不能通用。安装 [iStore 软件中心](https://github.com/istoreos/istore)也不等于换成 iStoreOS 发行版。
+- **Incus 镜像**：[上游定义](https://linuxcontainers.org/incus/docs/main/reference/image_format/)要求镜像元数据。统一镜像里含 `metadata.yaml` 和 `rootfs/`；拆分镜像则把元数据和根文件系统分开提供。只有根文件系统不等于已有完整镜像，更不证明来宾可以启动。
+- **已用实例的备份**：应覆盖安装后的持久数据及必要配置，参见[恢复清单](../../docs/migration.md)。不能把下载缓存当成运行实例的备份，也不能把备份塞进“离线导入镜像”来恢复设置。
+
 ## 固定版本及校验依据
 
 下表为文件本身的字节数与 SHA-256（压缩文件不先解压）。[catalog.go](catalog.go) 中的 `releases()` 是运行时唯一来源。上游的滚动版本说明可能已经指向别的版本，应用不会在安装或下载时读取它来替换摘要。

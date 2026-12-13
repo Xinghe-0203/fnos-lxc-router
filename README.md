@@ -19,7 +19,7 @@
 | 检查运行环境 | 只读检查原生 LXC 或已有的本机 Incus、命名空间、cgroup、OVS、TUN 和透明代理相关内核能力。权限不足时可能只得到“待确认”。 |
 | 准备依赖 | 非演示模式可下载固定版本的 OpenWrt x86-64 rootfs、OpenClash 插件包，或导入自备的 rootfs。会写入应用私有缓存，不会安装。 |
 | 预览网络 | 选择已存在的网桥，填写独立 MAC、静态 IPv4 或上游 DHCP 客户端参数，查看隔离步骤与缺项。不会修改宿主路由、DNS、DHCP 或网桥。 |
-| 评估换机 | 有 Incus 原生备份的规划代码和独立 KVM 实验模块。**没有**可以跨飞牛设备恢复 iStoreOS 和 OpenClash 的 LXC 迁移包。 |
+| 评估换机 | [Incus 迁移库](docs/migration.md)以合成数据验证了签名、完整性和离线恢复条件。面板**不能**跨设备恢复 iStoreOS 或 OpenClash。KVM 实验归档不适用于 LXC。 |
 
 FPK 只带管理器、内嵌网页及飞牛集成文件，不带系统镜像、插件、代理核心、LXC 或 Incus。选用 **OpenWrt 并不会得到 iStoreOS**。当前没有内置可信的 iStoreOS 容器下载源；iStoreOS 的 `.img.gz` 是虚拟机磁盘，不能作为容器根文件系统使用。
 

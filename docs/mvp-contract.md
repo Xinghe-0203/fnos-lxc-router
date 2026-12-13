@@ -1,6 +1,8 @@
-# 首版模块约定
-- Go module: `fnos-router`; use standard library. Each agent edits only their assigned directory. Test files belong with modules. Do not write to a real NAS or execute host-network mutations.
-- Local persisted data directory passed by root manager, containing instances, disks, dependency downloads and backups. FPK package contains only app binary, UI, app metadata and lifecycle scripts. System QEMU/libvirt/OVS are reused and considered host prerequisites; do not blindly apt-install or execute downloaded scripts.
-- Web API (JSON, UI relative URLs): GET /api/v1/status, GET /api/v1/bridges, GET /api/v1/dependencies, POST /api/v1/dependencies/{id}/download, GET /api/v1/jobs/{id}, GET /api/v1/instances, POST /api/v1/instances, POST /api/v1/instances/{id}/start|stop, POST /api/v1/instances/{id}/export, POST /api/v1/import. Mutations require locally issued control token; root handles authentication. No live operation when in demo mode.
-- Instance request fields: name, bridge, mac (optional), addressMode (dhcp or static), address (IPv4 CIDR), gateway, dns (list), memoryMiB, vcpus, imageId. No changes to underlying host net config. Do not connect a new default-configured guest to real OVS until its guest LAN DHCP and conflict risks are mitigated; unknown image layout fails closed.
-- Backup eligibility: fully stopped; include all tracked disks, firmware state when used, instance metadata and hashes; no original overwrite; import requires manual new network/MAC confirmation before start. Optional settings-only is future.
+# 早期 KVM 原型：模块约定（归档）
+
+> 本页记录最初的虚拟机方案，不是当前 FPK 的功能清单。现行接口见[开发手册](development.zh-CN.md)，实际测试结果见[验收记录](validation.zh-CN.md)。
+
+- **程序与包。** Go 模块名为 `fnos-router`。管理器提供私有数据目录，分别存放实例、磁盘、下载缓存和备份。FPK 只装程序、网页、应用元数据与生命周期脚本，不捆绑 QEMU、libvirt 或 OVS，不在安装时改宿主网络。
+- **接口。** 浏览器使用相对路径，管理器统一鉴权。早期 `/api/v1` 约定包括状态、网桥、依赖下载、任务、实例创建与启停、导入和导出。模拟模式不操作真实来宾。
+- **实例。** 配置包含名称、网桥、可选 MAC、地址模式、静态 IPv4 CIDR、上游网关和 DNS、内存、虚拟 CPU 与镜像标识。未验证来宾 DHCP、地址冲突或镜像布局前保持断网。
+- **冷备份。** 仅在完全关机后导出受管磁盘、必要的固件状态、实例元数据和校验信息。恢复使用新身份，不覆盖原件；启动前人工复核网桥和 MAC。仅导出设置是当时的设想，不属于已验证能力。

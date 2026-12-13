@@ -66,6 +66,19 @@ python3 tools/check-preview.py dist/router-manager
 
 默认 `bash packaging/fpk/check.sh` 会运行以上两项，`--offline` 跳过管理器的回环及 Unix 套接字检查。Go 单元测试仍可能使用本地模拟服务。脚本没有启动真实 LXC 或 KVM，不能证明 LXC 迁移、飞牛网关、实际流量或 OpenClash 可用。实测范围见[分层验收记录](validation.zh-CN.md)。
 
+### 可选：浏览器交互与响应式布局
+
+在**授权的隔离开发机**上按 [Playwright for Python 官方说明](https://playwright.dev/python/docs/library)准备 Python 包和 Chromium，编译管理器后运行：
+
+```sh
+python3 tests/panel_browser.py dist/router-manager
+# 若已有受信的系统 Chromium，可加 --chromium /实际路径/chromium
+```
+
+[浏览器脚本](../tests/panel_browser.py)使用临时目录与本机回环端口。与上面的纯演示脚本不同，它还会开启非演示 LXC / KVM **只读探测**，可能查询开发机已有的 OVS、Incus 或 libvirt。不要在生产 NAS 上运行，也不要为通过检测增加系统权限。Playwright 和浏览器不随 FPK 分发，不属于默认构建依赖。
+
+检查覆盖四个页面、320 至 1440 像素的多个视口、明暗主题与无障碍显示、计划地址和实际地址分离、模拟任务中断与重新查询、锁定及密钥不落浏览器存储。请勿以 `python -O` 禁用该脚本的断言。可选的 `--screenshots` 会写入包括宿主探测结果在内的截图，分享前必须检查并脱敏。
+
 ### 手动查看预览返回值
 
 在终端 A 启动，记下输出的目录名，保留进程：

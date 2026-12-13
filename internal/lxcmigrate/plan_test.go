@@ -50,7 +50,7 @@ func TestNativeIncusRoundTripPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(to.Argv, []string{"incus", "--force-local", "--project", "fnos-router", "import", "-", "router-new", "--copy", "--storage", "nas", "--config", "boot.autostart=false", "--device", "eth0,parent=ovs-2", "--device", "eth0,connected=false", "--device", "eth0,hwaddr=", "--device", "eth0,ipv4.address=", "--device", "eth0,ipv6.address="}) {
+	if !slices.Equal(to.Argv, []string{"incus", "--force-local", "--project", "fnos-router", "import", "-", "router-new", "--copy", "--storage", "nas", "--config", "boot.autostart=false", "--device", "eth0,parent=ovs-2", "--device", "eth0,attached=false", "--device", "eth0,connected=false", "--device", "eth0,hwaddr=", "--device", "eth0,ipv4.address=", "--device", "eth0,ipv6.address="}) {
 		t.Fatal("expected offline copy, not activation", to.Argv)
 	}
 }
