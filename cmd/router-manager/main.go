@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -108,21 +109,10 @@ func run() error {
 }
 
 func managementKey(path string) (string, error) {
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 256 {
-			return "", errors.New("management key file must be a small regular mode-0600 file")
-		}
-		b, err := os.ReadFile(path)
-		key := strings.TrimSpace(string(b))
-		if err != nil {
-			return "", err
-		}
-		if len(key) < 32 || strings.ContainsAny(key, "\r\n\t") {
-			return "", errors.New("invalid management key file")
-		}
-		return key, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+	// Inspect the same opened inode we read. In particular, never follow a
+	// replaced leaf symlink or block waiting for a FIFO in the data directory.
+	if key, err := readManagementKey(path); !errors.Is(err, os.ErrNotExist) {
+		return key, err
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -140,6 +130,33 @@ func managementKey(path string) (string, error) {
 	if werr != nil {
 		_ = os.Remove(path)
 		return "", werr
+	}
+	return key, nil
+}
+
+func readManagementKey(path string) (string, error) {
+	const maxSize = 256
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || !info.Mode().IsRegular() ||
+		info.Mode().Perm()&0077 != 0 || info.Size() > maxSize {
+		return "", errors.New("management key must be a small private regular file owned by the app user")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(b))
+	if len(b) > maxSize || len(key) < 32 || strings.ContainsFunc(key, func(r rune) bool { return r < '!' || r > '~' }) {
+		return "", errors.New("invalid management key file")
 	}
 	return key, nil
 }

@@ -56,7 +56,7 @@ setup() {
 # Store the Linux process start time as well as the pid; a recycled pid is not ours.
 birth() {
     local fields
-    IFS= read -r fields < "/proc/$1/stat" || return 1
+    IFS= read -r fields 2>/dev/null < "/proc/$1/stat" || return 1
     fields=${fields##*) }
     read -ra fields <<< "$fields"
     printf '%s' "${fields[19]:-}"
