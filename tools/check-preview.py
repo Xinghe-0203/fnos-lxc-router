@@ -130,10 +130,26 @@ def sample(app):
             "addressMode": "dhcp", "vcpus": 1, "memoryMiB": 512}
 
 
+def check_pins(catalog):
+    # Compare release IDs, versions, byte counts and digests, not upstream availability.
+    root = Path(__file__).resolve().parents[1]
+    doc = root / "internal/downloads/README.md"
+    check(doc.resolve() == doc and doc.is_file(), "missing or linked release documentation")
+    table = doc.read_text(encoding="utf-8")
+    rows = re.findall(
+        r"^\| [^|]+ \| `([a-z0-9-]+)` \| ([^| ]+) \| ([0-9]+) \| `([0-9a-f]{64})` \|$",
+        table, re.MULTILINE)
+    expected = [(row["id"], row["version"], str(row["size"]), row["sha256"])
+                for row in catalog if row["url"]]
+    check(expected and sorted(rows) == sorted(expected),
+          "release pins differ from internal/downloads/README.md")
+
+
 def check_lxc(app):
     for path in ["/", "/style.css", "/app.js"]:
         app.request(path, 200)
     catalog = app.api("dependencies")
+    check_pins(catalog)
     image = next(row["id"] for row in catalog if row["kind"] == "rootfs")
     request = dict(sample(app), imageId=image)
     static = dict(request, addressMode="static", address="192.168.7.10/24",
@@ -219,7 +235,7 @@ def main():
                 with demo(binary, root, runtime) as restarted:
                     check(restarted.key == app.key, "key changed after manager restart")
                     check_restart(restarted, restored)
-        detail = "access, assets, plans, blocked writes" if runtime == "lxc" else (
+        detail = "access, assets, documented release pins, plans, blocked writes" if runtime == "lxc" else (
             "trial link, damaged backup rejection, restored bytes, restart")
         print(f"PASS: {runtime} demo only (loopback, temporary data): {detail}")
 

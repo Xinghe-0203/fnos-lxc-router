@@ -41,6 +41,7 @@ let info = {}
 let bridges = []
 let entries = []
 const jobs = new Map()
+const network = networkView(node)
 const stateLabel = {
   running: '运行中',
   stopped: '已关机',
@@ -399,7 +400,9 @@ function overview() {
   if (!bridgeError) $('#bridge-count').append(node('small', ' 个可见'))
   metric(
     '#bridge-names',
-    bridgeError ? '请核对 OVS 服务' : bridges.length ? bridges.join(' · ') : '没有可见网桥'
+    bridgeError ? '请核对 OVS 服务' : bridges.length
+      ? bridges.slice(0, 2).join(' · ') + (bridges.length > 2 ? ' 等' : '')
+      : '没有可见网桥'
   )
   metric('#guest', isLxc() ? '仅规划' : instanceError ? '待确认' : String(entries.length))
   if (!isLxc() && !instanceError) $('#guest').append(node('small', ' 个已配置'))
@@ -487,6 +490,8 @@ function renderStatus() {
   $('#artifact-title').textContent = isLxc() ? '导入已下载的 rootfs' : '导入已下载的镜像'
   $('#network-link span').textContent = isLxc() ? '网络规划' : '查看实例'
   $('#artifact-note').hidden = !info.demo
+  $('#cache-note').hidden = !isLxc() || info.demo
+  $('#artifactImport [name=file]').accept = isLxc() ? '.tar.gz,.tgz' : '.img,.img.gz'
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
   $('#export-note').textContent = isLxc()
     ? '不支持导出 LXC 迁移包。'
@@ -523,6 +528,11 @@ function renderStatus() {
   $('#import button').disabled = isLxc() || !active() || $('#import button').hasAttribute('aria-busy')
 }
 function chooseBridges() {
+  const signals = info.report?.bridgeLinks
+  const links = isLxc() && Array.isArray(signals)
+    ? signals.filter((link) => link && bridges.includes(link.bridge))
+    : []
+  network.links($('#links'), links, info.demo)
   setChoices(
     $('#create [name=bridge]'),
     bridges.map((v) => [v, v]),
@@ -548,7 +558,7 @@ function renderArtifacts(all) {
       .map((a) =>
         item(
           a.name,
-          [a.version, a.format, a.cached ? '已入库' : a.url ? '尚未下载' : '本地导入']
+          [a.version, a.format, a.cached ? '已缓存' : a.url ? '尚未下载' : '本地导入']
             .filter(Boolean)
             .join(' · '),
           a.url && !a.cached && !info.demo
@@ -614,11 +624,20 @@ function modal(title, content) {
   $('#modalNotice').hidden = true
   $('#modalBody').replaceChildren(...content)
   if (!$('#modal').open) $('#modal').showModal()
-  $('#modal').scrollTop = 0
+  $('#modal').scrollTop = $('#modalBody').scrollTop = 0
+}
+function showLastPlan() {
+  if (lastPlan) modal('LXC 网络计划（不执行）', network.preview(lastPlan))
 }
 function renderInstances(rows) {
   entries = rows
   const el = $('#instances')
+  if (isLxc() && lastPlan && !snapshot.instanceError) {
+    el.replaceChildren(item(lastPlan.name, '上次预览 ' + lastPlan.recorded + ' · 未创建或接入容器', [
+      button('查看上次计划', showLastPlan)
+    ]))
+    return
+  }
   if (!rows.length || isLxc()) {
     el.replaceChildren(
       node('p', snapshot.instanceError || (isLxc() ? 'LXC 预览：未管理实际容器。' : '尚无实例。'), 'muted')
@@ -909,12 +928,13 @@ onForm('#create', async (d) => {
     })
   if (isLxc()) {
     const plan = await post('lxc/plan', data)
-    lastPlan = { name: data.name, addressMode: data.addressMode, address: data.address, bridge: plan.bridge }
+    lastPlan = {
+      name: data.name, addressMode: data.addressMode, address: data.address,
+      bridge: plan.bridge, plan, recorded: timeFormat.format(new Date()), demo: info.demo
+    }
     renderAddresses()
-    modal('LXC 网络计划（不执行）', [
-      node('p', '现有网桥：' + plan.bridge + ' · 初始断网 · 不修改飞牛网口'),
-      ...[...(plan.steps || []), ...(plan.warnings || [])].map((t) => node('p', t, 'caption'))
-    ])
+    renderInstances(entries)
+    showLastPlan()
     return
   }
   track(await post('instances', data), data.name)
@@ -922,12 +942,15 @@ onForm('#create', async (d) => {
 onForm('#artifactImport', async (d) => {
   const kind = d.get('kind'),
     path = isLxc() ? 'local-rootfs-x86-64' : kind
-  await api('dependencies/' + path + '/import', {
+  const result = await api('dependencies/' + path + '/import', {
     method: 'POST',
     body: d.get('file'),
     headers: { 'X-Artifact-SHA256': d.get('digest') }
   })
-  notice('镜像校验通过，已入库。')
+  if (!result?.imported) throw new Error('未收到入库确认，请刷新核实。')
+  $('#artifactImport').reset()
+  notice(isLxc() ? '摘要与结构检查通过，尚未验证启动。' : '镜像摘要核对通过，尚未验证启动。')
+  $('#notice').scrollIntoView({ block: 'nearest' })
   await load()
 })
 onForm('#import', async (d) => {
@@ -953,7 +976,7 @@ function lock() {
   $$('#workspace form').forEach((form) => form.reset())
   $$('[data-static]').forEach((el) => { el.hidden = false })
   $$('#modalBody, #jobs, #exports, #addresses, #instances, #checks, #issues, #artifacts, #host, ' +
-     '#file-state, #bridge-names, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
+     '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
   )
   $('#key').value = ''

@@ -6,6 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <title>飞牛旁路由</title>
     <link rel="stylesheet" href="./style.css" />
+    <script defer src="./network.js"></script>
     <script defer src="./app.js"></script>
   </head>
   <body>
@@ -208,6 +209,11 @@
             <article class="pane">
               <div class="row"><h2>旁路由实例</h2></div>
               <div id="instances" class="list"></div>
+              <details id="links" hidden>
+                <summary>宿主网桥信号</summary>
+                <p class="caption">只显示采集时本地接口的状态，不代表来宾已接入或能正常转发。</p>
+                <div class="link-list"></div>
+              </details>
             </article>
             <article class="pane below">
               <h2 id="create-title">创建独立实例</h2>
@@ -269,6 +275,7 @@
               </div>
               <p>镜像和插件按需下载，校验后存入本地。入库不会安装插件，也不会在宿主机运行它们。</p>
               <p id="artifact-note" hidden>模拟模式不下载或导入真实文件。</p>
+              <p id="cache-note" class="caption" hidden>“已缓存”仅表示文件存在。旧版缓存仍需核对摘要与结构，不能据此启动容器。</p>
               <div id="artifacts" class="list"></div>
               <details>
                 <summary id="artifact-title">导入已下载的镜像</summary>

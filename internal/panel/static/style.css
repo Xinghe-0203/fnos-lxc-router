@@ -693,6 +693,82 @@ pre {
   font-size: 0.93rem;
   overflow: auto;
 }
+#modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+#modalBody {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  margin: -5px;
+}
+#modalNotice {
+  max-height: 28vh;
+  overflow: auto;
+}
+#modalBody .facts, .link-card {
+  margin: 10px 0 18px;
+  padding: 12px 15px;
+  background: var(--inset);
+  border-radius: 15px;
+  font-size: 0.97rem;
+}
+#links, .instructions {
+  border-top: 1px solid var(--hair);
+  margin-top: 12px;
+}
+#links summary, .instructions summary {
+  font-size: 1rem;
+}
+#links p {
+  margin-top: 0;
+}
+.link-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 10px;
+}
+.link-card {
+  margin: 0;
+}
+.link-card .caption {
+  margin-top: 6px;
+}
+.preview-link {
+  margin-top: 12px;
+}
+.comparison {
+  width: 100%;
+  margin: 10px 0 8px;
+  border-collapse: collapse;
+  font-size: 0.96rem;
+}
+.comparison th, .comparison td {
+  text-align: right;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--hair);
+}
+.comparison th:first-child {
+  text-align: left;
+}
+.comparison th {
+  color: var(--muted);
+  font-weight: 550;
+}
+.instructions + .instructions {
+  margin-top: 0;
+}
+.instructions ul, .instructions ol {
+  margin: 0 0 12px;
+  padding-left: 1.5em;
+}
+.instructions li + li {
+  margin-top: 7px;
+}
+.instructions ul ::marker {
+  color: var(--wait);
+}
 #appearance {
   max-width: min(390px, calc(100% - 28px));
 }

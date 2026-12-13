@@ -4,11 +4,16 @@ Run from the repository root:
   go build -o /tmp/router-manager ./cmd/router-manager
   python3 tests/panel_browser.py /tmp/router-manager
 
-Only ephemeral loopback listeners and fresh data directories are used. All writes
-run in demo mode. The two non-demo modes read ordinary host-probe results only.
+Only ephemeral loopback listeners and fresh data directories are used. Guest operations
+run in demo mode. Non-demo modes read ordinary host-probe results; --cache-fixture
+also exercises a synthetic tar.gz import in the temporary, isolated cache.
 """
 
 import argparse
+import gzip
+import hashlib
+import io
+import tarfile
 import re
 import subprocess
 from contextlib import contextmanager
@@ -217,6 +222,105 @@ def check_plan(page, output, secret):
     assert sum(url.endswith("/lxc/plan") for url in posted) == 1
 
 
+def check_network(page, output):
+    # Synthetic observations exercise the UI contract without creating bridges,
+    # touching a NAS or mixing fixture data into the read-only probe captures.
+    up = {"bridge": "ovs-demo-lan", "status": "up", "carrier": "on", "operState": "up", "mtu": 1500}
+    down = {"bridge": "ovs-demo-test", "status": "down", "carrier": "off", "operState": "down"}
+    scope = "只比对本机接口和所选桥的 ARP 缓存，未见匹配不代表地址可用。"
+
+    def status(route):
+        data = route.fetch().json()
+        data["report"]["bridgeLinks"] = [up, down, {"bridge": "removed"}]
+        route.fulfill(json=data)
+
+    def plan(route):
+        data = route.fetch().json()
+        dhcp = route.request.post_data_json["addressMode"] == "dhcp"
+        data.update({
+            "network": {"link": up, "addressMode": "dhcp" if dhcp else "static",
+                        "mac": "02:ab:cd:44:55:66", "scope": scope,
+                        "hostIP": "not_applicable" if dhcp else "conflict", "hostMAC": "not_seen",
+                        "arpIP": "not_applicable" if dhcp else "unknown", "arpMAC": "not_seen",
+                        "verdict": "review" if dhcp else "blocked"},
+            "rollback": ["发生异常时断开本实例网卡，不移除已有网桥。"],
+            "warnings": [scope, "模拟数据，不执行实际操作。"]
+        })
+        route.fulfill(json=data)
+
+    page.route("**/api/v1/status", status, times=1)
+    page.route("**/api/v1/lxc/plan", plan, times=2)
+    refresh(page)
+    navigate(page, "network")
+    expect(page.locator("#links .link-card")).to_have_count(2)
+    expect(page.locator("#links")).to_contain_text("MTU 1500")
+    expect(page.locator("#links")).to_contain_text("无载波")
+    page.select_option("#create [name=bridge]", "ovs-demo-lan")
+    page.select_option("#create [name=imageId]", "openwrt-rootfs-x86-64")
+    page.fill("#create [name=address]", "192.168.15.8/24")
+    page.fill("#create [name=gateway]", "192.168.15.1")
+    page.fill("#create [name=dns]", "192.168.15.1")
+    page.locator("#create button").click()
+    body = page.locator("#modalBody")
+    for value in ("02:ab:cd:44:55:66", "保持断网", "有冲突", "待核实", "未见匹配", "回退预案"):
+        expect(body).to_contain_text(value)
+    assert body.text_content().count(scope) == 1
+    capture(page, output, "fixture-network-blocked", full=False)
+    page.locator("#close").click()
+    page.get_by_role("button", name="查看上次计划").click()
+    expect(body).to_contain_text("保持断网")
+    body.get_by_text("回退预案", exact=True).click()
+    expect(body.get_by_text("发生异常时", exact=False)).to_be_visible()
+    for width, height in [(320, 568), (680, 360), (1440, 900)]:
+        page.set_viewport_size({"width": width, "height": height})
+        assert body.evaluate("el => el.scrollWidth <= el.clientWidth")
+        body.evaluate("el => { el.scrollTop = el.scrollHeight }")
+        expect(page.locator("#close")).to_be_in_viewport()
+    page.locator("#close").click()
+    page.select_option("#create [name=addressMode]", "dhcp")
+    page.locator("#create button").click()
+    expect(body).to_contain_text("仍需人工复核")
+    expect(body).to_contain_text("不适用")
+    expect(body).not_to_contain_text("有冲突")
+    page.locator("#close").click()
+    refresh(page)
+    expect(page.locator("#links")).to_be_hidden()
+
+
+def check_cache(page):
+    # Same inert shape as the Go importer tests. No executable payload.
+    archive = io.BytesIO()
+    marker = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00" + bytes(44)
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name, data in [
+            ("etc/openwrt_release", b"DISTRIB_ID='OpenWrt'\nDISTRIB_ARCH='x86_64'\nDISTRIB_TARGET='x86/64'\n"),
+            ("sbin/init", marker), ("bin/sh", marker)
+        ]:
+            entry = tarfile.TarInfo(name)
+            entry.mode = 0o644 if name.startswith("etc/") else 0o755
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+
+    def submit(data):
+        page.set_input_files("#artifactImport [name=file]", {
+            "name": "fixture.tar.gz", "mimeType": "application/gzip", "buffer": data
+        })
+        page.fill("#artifactImport [name=digest]", hashlib.sha256(data).hexdigest())
+        page.locator("#artifactImport button").click()
+        expect(page.locator("#artifactImport button")).to_be_enabled()
+
+    navigate(page, "dependencies")
+    expect(page.locator("#cache-note")).to_contain_text("不能据此启动容器")
+    page.locator("#artifact-title").click()
+    submit(archive.getvalue())
+    expect(page.locator("#notice")).to_contain_text("摘要与结构检查通过，尚未验证启动")
+    expect(page.locator("#artifacts")).to_contain_text("已缓存")
+    submit(gzip.compress(b"not a root filesystem"))
+    expect(page.locator("#notice.error")).to_be_visible()
+    refresh(page)
+    expect(page.locator("#artifacts")).to_contain_text("已缓存")
+
+
 def check_jobs(page, output):
     def action(label):
         return page.get_by_role("button", name=label, exact=True)
@@ -260,7 +364,7 @@ def check_jobs(page, output):
     expect(action("保存到电脑")).to_be_visible()
 
 
-def run(binary, chromium, output):
+def run(binary, chromium, output, cache_fixture=False):
     errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=chromium)
@@ -309,6 +413,10 @@ def run(binary, chromium, output):
                     if mode == "lxc":
                         check_display(page, output)
                         check_gateway(page, secret)
+                        if cache_fixture:
+                            check_cache(page)
+                    if mode == "lxc-demo":
+                        check_network(page, output)
                     if mode == "kvm-demo":
                         check_download(page, secret)
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
@@ -328,5 +436,6 @@ if __name__ == "__main__":
     parser.add_argument("manager", type=Path)
     parser.add_argument("--chromium", help="Optional system Chromium executable")
     parser.add_argument("--screenshots", type=Path, help="Optional output folder; includes host-probe results")
+    parser.add_argument("--cache-fixture", action="store_true", help="Test an inert rootfs in temporary storage")
     args = parser.parse_args()
-    run(args.manager.resolve(strict=True), args.chromium, args.screenshots)
+    run(args.manager.resolve(strict=True), args.chromium, args.screenshots, args.cache_fixture)

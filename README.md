@@ -8,7 +8,7 @@
 
 *真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
 
-**在飞牛里实际跑过吗？** 0.1.2 已在隔离的 fnOS 1.2.1202 虚拟机安装并通过统一网关打开。该机 13 项必查中 5 项通过，未找到原生 LXC 工具，网桥也未能读取。[查看飞牛实测截图与复测步骤](docs/validation.zh-CN.md)
+**在飞牛里实际跑过吗？** 已在隔离的 fnOS 1.2.1202 虚拟机安装 0.1.2，并经应用中心[原位更新到 0.1.4](docs/upgrade.zh-CN.md)，原管理密钥和缓存记录保留。该机 13 项必查中 5 项通过，未找到原生 LXC 工具，网桥也未能读取。[查看飞牛实测截图与复测步骤](docs/validation.zh-CN.md)
 
 ## 现在能做什么
 
