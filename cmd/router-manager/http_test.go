@@ -6,9 +6,32 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testKey = "test-only-management-key-at-least-32-characters"
+
+func TestStatusReportsManagerClockNotGuestUptime(t *testing.T) {
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "lxc", Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.startedAt = time.Now().Add(-10 * time.Minute)
+	before := time.Now()
+	r := runRequest(t, s, http.MethodGet, "/api/v1/status", "", testKey)
+	var result struct {
+		ObservedAt time.Time `json:"observedAt"`
+		Uptime     int64     `json:"managerUptimeSeconds"`
+		Demo       bool      `json:"demo"`
+		Live       bool      `json:"live"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &result); r.Code != http.StatusOK || err != nil {
+		t.Fatalf("could not parse status: %d %s", r.Code, r.Body)
+	}
+	if result.ObservedAt.Before(before) || result.ObservedAt.After(time.Now()) || result.Uptime < 600 || result.Uptime > 605 || !result.Demo || result.Live {
+		t.Fatalf("bad manager status: %+v", result)
+	}
+}
 
 func runRequest(t *testing.T, s *Server, method, path, body, key string) *httptest.ResponseRecorder {
 	t.Helper()

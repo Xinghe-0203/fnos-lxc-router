@@ -63,6 +63,7 @@ type Job struct {
 
 type Server struct {
 	cfg        Config
+	startedAt  time.Time
 	vm         *runtimevm.Manager
 	dl         *downloads.Manager
 	mux        *http.ServeMux
@@ -91,7 +92,7 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	s := &Server{cfg: cfg, vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
+	s := &Server{cfg: cfg, startedAt: time.Now(), vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
 		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{}}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
@@ -202,7 +203,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	} else {
 		report = s.vm.Preflight(r.Context())
 	}
-	jsonOut(w, 200, map[string]any{"demo": s.cfg.Demo, "live": s.cfg.Live, "runtime": s.cfg.Runtime, "report": report})
+	observedAt := time.Now()
+	jsonOut(w, 200, map[string]any{
+		"demo": s.cfg.Demo, "live": s.cfg.Live, "runtime": s.cfg.Runtime, "report": report,
+		"observedAt": observedAt.UTC(), "managerUptimeSeconds": int64(observedAt.Sub(s.startedAt) / time.Second),
+	})
 }
 func (s *Server) bridges(w http.ResponseWriter, r *http.Request) {
 	b, err := s.bridgesFor(r.Context())

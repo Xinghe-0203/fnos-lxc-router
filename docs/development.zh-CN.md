@@ -96,7 +96,7 @@ PY
 
 | 方法和路径 | 作用与限制 |
 | --- | --- |
-| `GET /status` | 先读 `runtime`、`demo`、`live` 和 `report`，勿把模拟结果当实机能力。 |
+| `GET /status` | 包含 `runtime`、`demo`、`live`、`report`、服务端探测完成时刻 `observedAt`（UTC）以及管理器进程在线时长 `managerUptimeSeconds`。两项时间均不代表旁路由或 OpenClash 的运行时长。 |
 | `GET /bridges` | 当前能核实的网桥名。读取失败时不要退回任意手填桥名。 |
 | `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。缓存存在不表示已安装。 |
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |

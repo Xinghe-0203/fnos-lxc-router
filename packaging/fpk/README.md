@@ -40,8 +40,8 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 用非 root 用户，只对自己刚构建的可信包运行：
 
 ```sh
-packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.1*.fpk --offline
-packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.1*.fpk --socket
+packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.2*.fpk --offline
+packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.2*.fpk --socket
 ```
 
 前者在临时目录检查向导输入、密钥权限、重复安装、路径归属、失效 PID、升级及卸载确认。后者额外启动真实管理器，检查本地 Unix 套接字、模拟网关请求、静态资源、密钥和重复启停。两者都不在 NAS 上安装，也不操作任何虚拟机。云端若禁用 Unix 套接字，第二步会失败，不能算作通过。
