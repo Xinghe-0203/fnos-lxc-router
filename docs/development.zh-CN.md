@@ -46,7 +46,7 @@ bash packaging/fpk/build.sh dist/router-manager
 
 `--demo` 和 `--enable-live` 互斥；LXC 拒绝 `--enable-live`。KVM 实验依赖主机自身的 KVM、libvirt（`qemu:///system`）、`virsh` 和 OVS 等能力，需要在主机上单独准备。不要把该模式加进飞牛启动脚本。
 
-- `--data-dir` 默认 `./router-data`，`--token-file` 默认其下的 `management.key`。首次启动可自动生成；现有密钥应为仅当前用户可读写的普通文件。
+- `--data-dir` 默认 `./router-data`，`--token-file` 默认其下的 `management.key`。首次启动可自动生成；现有密钥文件须由当前用户持有，使用独立、非链接的普通文件（建议 0600）。不要用符号链接或硬链接。
 - `--listen` 默认 `127.0.0.1:8975`，必须填写回环 IP 和端口，不能使用通配地址。`--socket` 改用绝对路径的 Unix 套接字，替代 TCP。非空 `--gateway-prefix` 只允许配合套接字使用 `/app/fnos-router`。
 
 ## 3. 最小可复现的预览
@@ -121,6 +121,12 @@ PY
 | `POST /lxc/plan` | 预览，不保存实例。非演示环境先准备可信的 rootfs 并选择实际可见的 OVS 网桥。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 
+非演示 LXC 的 `status.report.bridgeLinks` 描述网桥**本地接口**：`bridge`、`operState`、`carrier`、`status` 及可选的 `mtu`。查询桥名成功不等于接口已启用，更不证明上联正常。网络预览返回的 `network.verdict` 与 `report.ready` 是两个独立判断：
+
+- `blocked`：有冲突、信息不完整，或链路尚未确认可用。即便 HTTP 返回 200，也不能继续接入。
+- `review`：在本次读取范围内没有命中冲突，仍需人工核对租约、VLAN 与离线设备。`rollback` 是文字建议，不会触发自动回退。
+- 老版本、演示或无证据时可能没有这些字段。不要把缺失值、未分配的 DHCP 地址或 `not_seen` 渲染成“安全可用”。[字段语义与观测范围](../internal/lxcprobe/README.md#如何读候选地址检查)
+
 网络请求参数：`name` 为非空名称，最长 60 个字符；`memoryMiB` 为 128–8192，`vcpus` 为 1–8。`addressMode=dhcp` 时不提交静态字段；`static` 时提供 `address`（私网 CIDR）、`gateway` 和 `dns`（字符串数组）。MAC 可省略。数值是输入上限，不是已为容器分配的资源。
 
 **以下是 KVM 实验接口，不是 LXC 迁移接口。** 实例相关写操作限于模拟或显式开放的实机模式：
@@ -132,4 +138,4 @@ PY
 | `GET /exports/{id}` | 使用完成的**导出任务 ID** 下载归档，不是实例 ID。 |
 | `POST /import` | 上传受支持的整机归档，导入为新实例，不能直接作为 LXC 恢复。 |
 
-常见响应：`400` 输入或校验错误，`401` 密钥错误，`403` 飞牛身份不符合要求，`409` 当前模式或状态不允许，`429` 任务队列已满，`503` 无法查询网桥。失败时先读服务返回的 `error`，再结合[排障表](README.md)判断。接口定义以 [HTTP 路由与处理器](../cmd/router-manager/http.go) 为准。
+常见响应：`400` 输入或校验错误，`401` 密钥错误，`403` 飞牛身份不符合要求，`409` 当前模式或状态不允许，`429` 任务队列已满，`503` 无法查询网桥。先区分是网关还是应用在应答：未登录时，某些 fnOS 版本会以 HTTP 200 返回纯文本 `invalid token`。状态接口必须同时核对 JSON 类型和预期字段，不能只看响应码。应用返回失败时先读 `error`，再结合[排障表](README.md)判断。接口定义以 [HTTP 路由与处理器](../cmd/router-manager/http.go) 为准。

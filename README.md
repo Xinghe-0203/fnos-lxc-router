@@ -6,7 +6,7 @@
 
 ![飞牛旁路由运行仪表盘：LXC 环境预检](docs/images/manager-preview.webp)
 
-*真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
+*真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
 
 **在飞牛里实际跑过吗？** 0.1.2 已在隔离的 fnOS 1.2.1202 虚拟机安装并通过统一网关打开。该机 13 项必查中 5 项通过，未找到原生 LXC 工具，网桥也未能读取。[查看飞牛实测截图与复测步骤](docs/validation.zh-CN.md)
 
@@ -15,6 +15,7 @@
 | 操作 | 实际效果 |
 | --- | --- |
 | 查看运行仪表盘 | 显示管理器在线时长、最近探测时间、宿主能力和可读的 OVS 网桥。计划 IP 不等于已分配地址；LXC 预览不报告来宾运行、OpenClash 流量或备份历史。 |
+| 调整显示 | 默认玻璃质感与大圆角，可跟随系统或手动选亮色、深色，并可降低透明度。显示偏好只存在浏览器中，管理密钥不会保存。 |
 | 检查运行环境 | 只读检查原生 LXC 或已有的本机 Incus、命名空间、cgroup、OVS、TUN 和透明代理相关内核能力。权限不足时可能只得到“待确认”。 |
 | 准备依赖 | 非演示模式可下载固定版本的 OpenWrt x86-64 rootfs、OpenClash 插件包，或导入自备的 rootfs。会写入应用私有缓存，不会安装。 |
 | 预览网络 | 选择已存在的网桥，填写独立 MAC、静态 IPv4 或上游 DHCP 客户端参数，查看隔离步骤与缺项。不会修改宿主路由、DNS、DHCP 或网桥。 |

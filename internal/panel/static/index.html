@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>飞牛旁路由</title>
     <link rel="stylesheet" href="./style.css" />
@@ -44,6 +44,25 @@
         <path d="M10 5h10M10 12h10M10 19h10M3 5l1.5 1.5L7 3.5M3 12l1.5 1.5L7 10.5M3 19l1.5 1.5L7 17.5" />
       </symbol>
       <symbol id="arrow" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+      <symbol id="contrast" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 5.5a6.5 6.5 0 0 0 0 13Z" fill="currentColor" stroke="none" />
+      </symbol>
+      <symbol id="monitor" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="13" rx="3" />
+        <path d="M12 17v3m-4 0h8" />
+      </symbol>
+      <symbol id="sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5" />
+      </symbol>
+      <symbol id="moon" viewBox="0 0 24 24">
+        <path d="M20.5 14a9 9 0 0 1-10.4-10.4A9 9 0 1 0 20.5 14Z" />
+      </symbol>
+      <symbol id="alert" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7.5v5.2m0 3.5v.1" />
+      </symbol>
     </svg>
     <div class="canvas">
       <header class="top">
@@ -71,16 +90,21 @@
             迁移
           </button>
         </nav>
+        <button id="display" class="tab" aria-label="显示设置" aria-haspopup="dialog" title="显示设置" hidden>
+          <svg aria-hidden="true"><use href="#contrast" /></svg>
+          <span>显示设置</span>
+        </button>
         <button id="signout" class="tab" hidden>
           <svg aria-hidden="true"><use href="#lock" /></svg>
           锁定
         </button>
       </header>
       <main>
+        <noscript>管理面板需要 JavaScript。请打开浏览器的 JavaScript 支持后重试。</noscript>
         <div class="notice" id="notice" role="status" hidden></div>
         <section class="pane login" id="login">
           <h1>打开管理面板</h1>
-          <p>输入安装向导设置的管理密钥。离开或刷新页面即锁定。</p>
+          <p>请输入安装向导中设置的管理密钥。离开或刷新页面后需要重新解锁。</p>
           <form id="loginform">
             <label>
               管理密钥
@@ -119,6 +143,10 @@
                   宿主预检
                 </h2>
                 <strong id="readiness"></strong>
+                <svg class="gauge" viewBox="0 0 48 48" aria-hidden="true" hidden>
+                  <circle cx="24" cy="24" r="20" />
+                  <circle cx="24" cy="24" r="20" pathLength="100" id="passed-arc" />
+                </svg>
                 <div id="summary"></div>
               </article>
               <article class="pane">
@@ -141,7 +169,7 @@
             <div class="dashboard">
               <article class="pane network-card">
                 <div class="row">
-                  <h2>网络与地址</h2>
+                  <h2><svg aria-hidden="true"><use href="#lan" /></svg>网络与地址</h2>
                   <button class="link" id="network-link" data-target="network">
                     <span>查看实例</span>
                     <svg aria-hidden="true"><use href="#arrow" /></svg>
@@ -150,23 +178,23 @@
                 <div id="addresses"></div>
               </article>
               <article class="pane environment">
-                <h2>宿主信息</h2>
+                <h2><svg aria-hidden="true"><use href="#server" /></svg>宿主信息</h2>
                 <dl class="facts" id="host"></dl>
               </article>
               <article class="pane capabilities">
                 <div class="row">
-                  <h2>能力检查</h2>
+                  <h2><svg aria-hidden="true"><use href="#checklist" /></svg>能力检查</h2>
                   <span class="badge" id="verdict"></span>
                 </div>
                 <div id="checks"></div>
               </article>
               <article class="pane next">
-                <h2 id="next-title">待处理</h2>
+                <h2><svg aria-hidden="true"><use href="#alert" /></svg><span id="next-title">待处理</span></h2>
                 <div id="issues"></div>
               </article>
               <article class="pane files">
                 <div class="row">
-                  <h2>文件与迁移</h2>
+                  <h2><svg aria-hidden="true"><use href="#transfer" /></svg>文件与迁移</h2>
                   <button class="link" data-target="dependencies">
                     管理依赖
                     <svg aria-hidden="true"><use href="#arrow" /></svg>
@@ -239,11 +267,11 @@
                 <h2>按需依赖</h2>
                 <span class="badge">不随 FPK 打包</span>
               </div>
-              <p>优先复用飞牛已有的虚拟化能力。下载并校验镜像或包，不会在宿主机执行它们。</p>
+              <p>镜像和插件按需下载，校验后存入本地。入库不会安装插件，也不会在宿主机运行它们。</p>
               <p id="artifact-note" hidden>模拟模式不下载或导入真实文件。</p>
               <div id="artifacts" class="list"></div>
               <details>
-                <summary>导入已下载的镜像</summary>
+                <summary id="artifact-title">导入已下载的镜像</summary>
                 <form id="artifactImport" class="fields">
                   <label>
                     格式
@@ -295,11 +323,38 @@
       </main>
     </div>
     <dialog id="modal" aria-labelledby="modalTitle">
-      <div class="row">
+      <div class="row dialog-header">
         <h2 id="modalTitle">实例操作</h2>
         <button type="button" class="quiet" id="close">关闭</button>
       </div>
+      <div class="notice" id="modalNotice" role="alert" hidden></div>
       <div id="modalBody"></div>
+    </dialog>
+    <dialog id="appearance" aria-labelledby="display-title">
+      <div class="row dialog-header">
+        <h2 id="display-title">显示设置</h2>
+        <form method="dialog"><button class="quiet">完成</button></form>
+      </div>
+      <fieldset class="choices">
+        <legend>外观</legend>
+        <label>
+          <input type="radio" name="theme" value="auto" checked />
+          <svg aria-hidden="true"><use href="#monitor" /></svg>跟随系统
+        </label>
+        <label>
+          <input type="radio" name="theme" value="light" />
+          <svg aria-hidden="true"><use href="#sun" /></svg>浅色
+        </label>
+        <label>
+          <input type="radio" name="theme" value="dark" />
+          <svg aria-hidden="true"><use href="#moon" /></svg>深色
+        </label>
+      </fieldset>
+      <label class="row material" for="opaque">
+        减少透明度
+        <input type="checkbox" id="opaque" role="switch" aria-describedby="material-note" />
+      </label>
+      <p class="caption" id="material-note">关闭玻璃效果，使用纯色面板。系统的辅助功能设置优先。</p>
     </dialog>
   </body>
 </html>

@@ -1,6 +1,40 @@
 'use strict'
 const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
+// Store only display choices. The panel still works if embedded storage is disabled.
+function setupDisplay() {
+  const themes = $$('#appearance [name=theme]')
+  const opaque = $('#opaque')
+  const dark = matchMedia('(prefers-color-scheme: dark)')
+  const solid = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)')
+  const storageKey = 'fnos-router.display'
+  let choice = 'auto', reduce = false
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey))
+    if (themes.some((el) => el.value === saved?.theme)) choice = saved.theme
+    reduce = saved?.opaque === true
+  } catch {}
+  const apply = () => {
+    document.documentElement.dataset.theme = choice === 'auto' ? (dark.matches ? 'dark' : 'light') : choice
+    document.documentElement.toggleAttribute('data-opaque', reduce)
+    themes.forEach((el) => { el.checked = el.value === choice })
+    opaque.checked = solid.matches || reduce
+    opaque.disabled = solid.matches
+  }
+  apply()
+  dark.addEventListener('change', apply)
+  solid.addEventListener('change', apply)
+  $('#display').addEventListener('click', () => $('#appearance').showModal())
+  $('#appearance').addEventListener('change', ({ target }) => {
+    if (target === opaque) reduce = opaque.checked
+    else if (themes.includes(target)) choice = target.value
+    apply()
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ theme: choice, opaque: reduce }))
+    } catch {}
+  })
+}
+setupDisplay()
 let key = ''
 let info = {}
 let bridges = []
@@ -21,15 +55,26 @@ function node(tag, text, className) {
   return el
 }
 function notice(message, bad = false) {
-  const el = $('#notice')
+  const el = $('#modal').open ? $('#modalNotice') : $('#notice')
   el.textContent = message
   el.hidden = !message
   el.classList.toggle('error', bad)
+  if (message && bad) el.scrollIntoView({ block: 'nearest' })
 }
 function button(text, listener, style = 'quiet') {
   const el = node('button', text, style)
   el.type = 'button'
-  el.addEventListener('click', () => Promise.resolve(listener()).catch((e) => notice(e.message, true)))
+  el.addEventListener('click', async () => {
+    if (el.hasAttribute('aria-busy')) return
+    el.setAttribute('aria-busy', 'true')
+    try {
+      await listener()
+    } catch (e) {
+      notice(e.message, true)
+    } finally {
+      el.removeAttribute('aria-busy')
+    }
+  })
   return el
 }
 function item(title, detail, actions = []) {
@@ -77,6 +122,19 @@ async function fetchAuth(path, options = {}) {
 }
 async function api(path, options = {}) {
   return (await fetchAuth(path, options)).json()
+}
+// Bound read-only probes. Never replay a mutation when a response is lost.
+async function query(path, timeout = 20000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
+  try {
+    return await api(path, { signal: controller.signal })
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error('查询超时，请刷新重试。')
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
 }
 function post(path, value = {}) {
   return api(path, {
@@ -149,6 +207,9 @@ function readiness(checks, ready) {
   const passed = required.filter((c) => c.ok)
   const missing = required.filter((c) => !c.ok && c.status !== 'unknown')
   const pending = required.length - missing.length - passed.length
+  $('.gauge').toggleAttribute('hidden', info.demo || !required.length)
+  $('#passed-arc').setAttribute('stroke-dasharray', (required.length ? 100 * passed.length / required.length : 0) + ' 100')
+  $('#passed-arc').setAttribute('stroke-linecap', !passed.length ? 'butt' : 'round')
   if (info.demo) {
     metric('#readiness', '模拟数据', 'info')
     metric('#summary', '未检查真实宿主')
@@ -163,7 +224,7 @@ function readiness(checks, ready) {
     $('#readiness').append(node('small', ' / ' + required.length + ' 项通过'))
     metric(
       '#summary',
-      [missing.length && missing.length + ' 项未通过', pending && pending + ' 项待核实']
+      [missing.length && '未通过 ' + missing.length, pending && '待核实 ' + pending]
         .filter(Boolean)
         .join(' · ') || '仅检查必要条件'
     )
@@ -200,7 +261,12 @@ function readiness(checks, ready) {
     details.dataset.group = title
     details.dataset.ids = group.map((c) => c.id).join(' ')
     details.open = open.has(title) || info.demo
-    text.append(node('div', group.map((c) => c.id).join(' · '), 'caption'))
+    const caption = node('div', null, 'caption ids')
+    group.forEach((c, index) => {
+      if (index) caption.append(' · ')
+      caption.append(node('span', c.id))
+    })
+    text.append(caption)
     summary.append(text, node('span', (optional ? '可选 · ' : '') + label, 'result ' + tone))
     const evidence = node('div', null, 'evidence')
     for (const c of group) {
@@ -370,8 +436,11 @@ function overview() {
 }
 
 function renderStatus() {
-  $('#mode').textContent = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '只读预览'
+  const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '只读预览'
+  $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').dataset.context = info.demo ? 'demo' : info.live ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '预览 LXC 网络计划' : '创建独立实例'
+  $('#artifact-title').textContent = isLxc() ? '导入已下载的 rootfs' : '导入已下载的镜像'
   $('#network-link span').textContent = isLxc() ? '网络规划' : '查看实例'
   $('#artifact-note').hidden = !info.demo
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
@@ -385,8 +454,9 @@ function renderStatus() {
   $('#migration-note').textContent = isLxc()
     ? 'LXC 迁移执行暂未开放；不会导入或启动真实容器。'
     : '导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
+  const format = $('#artifactImport [name=kind]')
   setChoices(
-    $('#artifactImport [name=kind]'),
+    format,
     isLxc()
       ? [['local-rootfs-x86-64', 'x86-64 rootfs .tar.gz']]
       : [
@@ -395,6 +465,7 @@ function renderStatus() {
         ],
     '选择本地镜像格式'
   )
+  if (isLxc()) format.value = 'local-rootfs-x86-64'
   form.querySelector('button').textContent = isLxc() ? '预览 LXC 网络计划' : '创建实例'
   const blockers = [
     !isLxc() && !active() && '只读模式不创建实例',
@@ -437,7 +508,7 @@ function renderArtifacts(all) {
             .filter(Boolean)
             .join(' · '),
           a.url && !a.cached && !info.demo
-            ? [button('下载', async () => track(await post('dependencies/' + a.id + '/download')))]
+            ? [button('下载', async () => track(await post('dependencies/' + a.id + '/download'), a.name))]
             : []
         )
       )
@@ -450,7 +521,7 @@ async function load() {
   $('#workspace').setAttribute('aria-busy', 'true')
   metric('#observed', '正在刷新…')
   try {
-    const status = await api('status')
+    const status = await query('status')
     if (
       !['lxc', 'kvm'].includes(status.runtime) ||
       typeof status.demo !== 'boolean' ||
@@ -458,7 +529,7 @@ async function load() {
     )
       throw new Error('管理器状态不完整，请刷新重试')
     if (ticket !== generation) return
-    const [b, a, i] = await Promise.allSettled([api('bridges'), api('dependencies'), api('instances')])
+    const [b, a, i] = await Promise.allSettled([query('bridges'), query('dependencies'), query('instances')])
     if (ticket !== generation) return
     if (info.runtime !== status.runtime || info.demo !== status.demo) lastPlan = undefined
     info = status
@@ -475,13 +546,14 @@ async function load() {
     renderArtifacts(artifacts)
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
     overview()
+    renderExports()
   } catch (err) {
     if (ticket !== generation) return
     if (snapshot) {
       snapshot.stale = true
       metric('#observed', '刷新失败 · 以下为上次结果', 'wait')
       metric('#service', '未确认', 'wait dot')
-      $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button').forEach(
+      $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button,#exports button,#modalBody button').forEach(
         (el) => (el.disabled = true)
       )
     }
@@ -495,8 +567,10 @@ async function load() {
 }
 function modal(title, content) {
   $('#modalTitle').textContent = title
+  $('#modalNotice').hidden = true
   $('#modalBody').replaceChildren(...content)
   if (!$('#modal').open) $('#modal').showModal()
+  $('#modal').scrollTop = 0
 }
 function renderInstances(rows) {
   entries = rows
@@ -530,7 +604,7 @@ function renderInstances(rows) {
         else actions.push(button('试接 OVS', () => connect(c)))
       }
       if (state === 'stopped' && !c.hold)
-        actions.push(button('整机导出', async () => track(await post('instances/' + c.id + '/export'))))
+        actions.push(button('整机导出', async () => track(await post('instances/' + c.id + '/export'), c.name)))
       return item(
         c.name,
         [
@@ -545,6 +619,7 @@ function renderInstances(rows) {
   )
 }
 async function act(c, action, value) {
+  if (snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
   await post('instances/' + c.id + '/' + action, value)
   $('#modal').close()
   await load()
@@ -573,9 +648,17 @@ function networkReview(c) {
   const submit = node('button', '保存映射', 'primary')
   submit.type = 'submit'
   form.append(field, macLabel, submit)
-  form.addEventListener('submit', (e) => {
+  form.addEventListener('submit', async (e) => {
     e.preventDefault()
-    act(c, 'review', { bridge: input.value, mac: macField.value }).catch((err) => notice(err.message, true))
+    if (submit.disabled) return
+    submit.disabled = true
+    try {
+      await act(c, 'review', { bridge: input.value, mac: macField.value })
+    } catch (err) {
+      notice(err.message, true)
+    } finally {
+      submit.disabled = snapshot.stale === true
+    }
   })
   modal('确认目标网桥', [
     node('p', '复用旧 MAC 前先停止旧机器。导入后仍需到来宾核对 DHCP 和 IP。', 'muted'),
@@ -602,30 +685,84 @@ function connect(c) {
   wrap.append(one, two, next)
   modal('试接已有 OVS 网桥', [wrap])
 }
-function track(j) {
-  jobs.set(j.id, j)
+const jobNames = { create: '创建实例', download: '下载依赖', export: '导出整机' }
+let pollTimer, polling = false
+const canPoll = (j) => j.status === 'running' && j.misses < 3
+function track(j, subject) {
+  jobs.set(j.id, { ...j, subject, misses: 0 })
   renderJobs()
+  schedulePoll()
+}
+function schedulePoll() {
+  if (!key || polling || pollTimer || ![...jobs.values()].some(canPoll)) return
+  pollTimer = setTimeout(pollJobs, 1500)
+}
+async function pollJobs() {
+  pollTimer = null
+  polling = true
+  let ended = false
+  try {
+    await Promise.all([...jobs.values()].filter(canPoll).map(async (job) => {
+      try {
+        const next = await query('jobs/' + job.id, 10000)
+        if (next.id !== job.id || !['running', 'done', 'failed'].includes(next.status))
+          throw new Error('任务状态不完整')
+        jobs.set(job.id, { ...next, subject: job.subject, misses: 0 })
+        ended ||= next.status !== 'running'
+      } catch (err) {
+        // A failed status lookup does not mean the server stopped its work.
+        job.misses++
+        job.readError = err.message
+      }
+    }))
+    if (!key) return
+    renderJobs()
+    if (ended) {
+      renderExports()
+      await load().catch((e) => notice(e.message, true))
+    }
+  } finally {
+    polling = false
+    schedulePoll()
+  }
 }
 function renderJobs() {
   fileState()
   $('#jobsWrap').hidden = !jobs.size
   $('#jobs').replaceChildren(
-    ...[...jobs.values()].map((j) =>
-      item(
-        j.kind,
-        j.error ||
-          (j.status === 'done'
-            ? '已完成'
-            : j.total > 0
-              ? Math.round((j.done / j.total) * 100) + '%'
-              : '处理中…')
-      )
-    )
+    ...[...jobs.values()].reverse().map((j) => {
+      const label = [jobNames[j.kind] || j.kind, j.subject].filter(Boolean).join(' · ')
+      if (j.status === 'failed') return item(label, '失败：' + (j.error || '未提供原因'))
+      if (j.status === 'done') return item(label, '已完成')
+      if (j.misses) {
+        const retry = button('重新查询', () => {
+          j.misses = 0
+          renderJobs()
+          schedulePoll()
+        })
+        return item(label, '状态未确认：' + j.readError + (canPoll(j) ? ' · 正在重试' : ''), canPoll(j) ? [] : [retry])
+      }
+      if (!(j.total > 0 && j.done >= 0)) return item(label, '处理中…')
+      const percent = Math.min(100, Math.floor(100 * j.done / j.total))
+      const row = item(label, percent === 100 ? '已传输，正在处理…' : '已传输 ' + percent + '%')
+      const progress = node('progress')
+      progress.max = 100
+      progress.value = percent
+      progress.setAttribute('aria-label', label)
+      row.firstChild.append(progress)
+      return row
+    })
   )
+}
+function renderExports() {
   $('#exports').replaceChildren(
     ...[...jobs.values()]
       .filter((j) => j.kind === 'export' && j.status === 'done')
-      .map((j) => item('整机迁移包', j.id, [button('保存到电脑', () => downloadExport(j))]))
+      .map((j) => {
+        const save = button('保存到电脑', () => downloadExport(j))
+        save.disabled = snapshot.stale === true
+        return item('整机迁移包 · ' + j.subject, j.id, [save])
+      })
   )
 }
 async function downloadExport(j) {
@@ -652,9 +789,11 @@ onForm('#loginform', async () => {
   key = $('#key').value.trim()
   try {
     await load()
+    if (!key) return
     $('#login').hidden = true
     $('.top nav').hidden = false
     $('#workspace').hidden = false
+    $('#display').hidden = false
     $('#signout').hidden = false
     $('#key').value = ''
     go('overview')
@@ -694,7 +833,7 @@ onForm('#create', async (d) => {
     ])
     return
   }
-  track(await post('instances', data))
+  track(await post('instances', data), data.name)
 })
 onForm('#artifactImport', async (d) => {
   const kind = d.get('kind'),
@@ -714,7 +853,23 @@ onForm('#import', async (d) => {
   go('network')
 })
 $$('[data-target]').forEach((el) => el.addEventListener('click', () => go(el.dataset.target)))
-$('#signout').addEventListener('click', () => location.reload())
+function lock() {
+  key = ''
+  generation++
+  clearTimeout(pollTimer)
+  $('#key').value = ''
+  $$('dialog[open]').forEach((el) => el.close())
+  $('#workspace').hidden = true
+  $('.top nav').hidden = $('#display').hidden = $('#signout').hidden = true
+}
+$('#signout').addEventListener('click', () => {
+  lock()
+  location.reload()
+})
+window.addEventListener('pagehide', lock)
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) location.reload()
+})
 $('#close').addEventListener('click', () => $('#modal').close())
 $('#refresh').addEventListener('click', () => {
   notice('')
@@ -723,19 +878,3 @@ $('#refresh').addEventListener('click', () => {
 $('#create [name=addressMode]').addEventListener('change', (e) =>
   $$('[data-static]').forEach((el) => (el.hidden = e.target.value === 'dhcp'))
 )
-setInterval(async () => {
-  if (!key || !jobs.size) return
-  let ended = false
-  for (const [id, job] of jobs)
-    if (job.status === 'running') {
-      try {
-        const next = await api('jobs/' + id)
-        jobs.set(id, next)
-        ended ||= next.status !== 'running'
-      } catch (e) {
-        jobs.set(id, { ...job, status: 'failed', error: e.message })
-      }
-    }
-  renderJobs()
-  if (ended) await load().catch((e) => notice(e.message, true))
-}, 1500)

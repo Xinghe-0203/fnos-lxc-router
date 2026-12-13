@@ -22,7 +22,7 @@
 
 1. [lxcprobe](../internal/lxcprobe/README.md) 先收集当前账户可见的证据。优先核实已有 Incus 的本地接口，否则评估原生 LXC。检查系统工具、命名空间、cgroup v2、已有 OVS 网桥、TUN 设备和内核特性，不加载模块或创建网桥。Incus 只读查询也可能触发系统套接字激活。
 2. [guest](../internal/guest/network.go) 校验参数。上游 DHCP 客户端不应填写静态字段；静态模式要求私有 IPv4 CIDR、同网段的另一可用网关和 1–3 个有效 IPv4 DNS。MAC 可留空或使用本地管理的单播地址。**语法校验无法发现其他设备占用同一地址。**
-3. [预览器](../internal/lxcprobe/preview_linux.go) 核对网桥，给出非特权、先隔离的计划和警告。程序不为实例预留 UID/GID 范围，也不保证候选范围尚未被占用。`ready` 只表示必查项有正向证据，不代表来宾能启动、网络能接入或 OpenClash 能转发。
+3. [预览器](../internal/lxcprobe/preview_linux.go) 核对网桥，并在非演示 LXC 模式下只读比对[本地链路和候选地址](../internal/lxcprobe/network_linux.go)。不发送网络探测包、不保留地址。结果仅用于人工决策。程序不为实例预留 UID/GID 范围，也不保证候选范围尚未被占用。`ready` 只表示必查项有正向证据，不代表来宾能启动、网络能接入或 OpenClash 能转发。
 4. 后续接入需要在隔离环境验证：独立用户与网络命名空间、关停来宾 DHCP 服务与 IPv6 RA、单个 veth 接已有 OVS、单终端试用与撤回。准备复用 [LXC 的网络配置能力](https://github.com/lxc/lxc/blob/main/doc/lxc.container.conf.sgml.in)，不是让面板直接编辑飞牛管理网口。详见[验收清单](network-and-acceptance.zh-CN.md)。
 
 ## 文件与信任边界
