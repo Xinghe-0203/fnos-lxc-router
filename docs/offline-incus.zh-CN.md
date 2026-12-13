@@ -6,7 +6,9 @@
 
 ## 首次实测：Debian 上离线启动 OpenWrt
 
-**创建和启动通过，关机确认未通过。** 2026-12-14（UTC+8），用本地管理员命令连接真实 Incus。测试在另一台断网的 Debian 13.8 amd64 虚拟机内完成，不是飞牛应用中心，也没有使用 FPK。
+**首轮创建和启动通过，关机确认未通过。** 后续在独立副本完成了[启停复测](#复测确认正常关机)。
+
+2026-12-14（UTC+8），用本地管理员命令连接真实 Incus。测试在另一台断网的 Debian 13.8 amd64 虚拟机内完成，不是飞牛应用中心，也没有使用 FPK。
 
 - **环境**：内核 `6.12.117+deb13-amd64`，`incus-base`、`incus-client` 均为 `6.0.4-2+deb13u12`，`liblxc1t64` 为 `1:6.0.4-4+deb13u4`。使用受限项目，只提供受管根盘，不加网卡。
 - **镜像**：核对[OpenWrt 25.12.6 x86-64 官方清单签名及 rootfs 摘要](validation.zh-CN.md#独立-linux-验证来源和大文件缓存)，原始归档字节不变。另制[可离线复现的 Incus 元数据](openwrt-incus-metadata.zh-CN.md)，仅在创建时补上原本缺失的网络配置，只有 `127.0.0.1/8` 回环，不配置 LAN、WAN 或 DHCP。元数据不含脚本，也不是官方签发的完整 Incus 镜像。
@@ -19,6 +21,39 @@
 | 仅请求关机一次 | 约 7 秒后，工具报告结果不确定。再过约 10 秒，只读查询看到同一 UUID 已停止，仍保留 `pending=stop`。独立查询 Incus 确认 PID 和进程数均为 0。**实际已停，不等于工具已确认完成。** |
 
 未重发关机、未强停、未清除待处理记录。随后正常关闭 Debian 虚拟机，离线磁盘检查通过。未在 fnOS 中启动容器，未测试 iStoreOS、OVS 接桥、独立局域网地址、OpenClash 转发或跨机恢复。
+
+## 复测：确认正常关机
+
+**修订后的工具在断网 Debian 虚拟机上完成了一轮非特权 OpenWrt 启停。** 2026-12-14（UTC+8），沿用首轮的 Debian 内核与软件版本、OpenWrt 25.12.6 rootfs 和 444 字节元数据。用尚未创建专用项目的基线镜像另建测试盘，`reserve`、`create`、`start`、`stop` 各调用一次。首轮测试盘未挂载，校验值未变；没有重放旧操作或清除原记录。
+
+| 阶段 | 实际观察 |
+| --- | --- |
+| 创建和启动 | 创建后先确认处于关机状态，再启动。启动后两次检查相隔约 41 秒，容器 UUID 不变，均为运行中。 |
+| 隔离检查 | 两次运行复查均确认 PID 1 为 `procd`，UID、GID 各映射 65,536 个，AppArmor 强制执行、seccomp 处于过滤模式，容器只有 `lo`。 |
+| 正常关机 | 只调用一次 `stop`，工具返回 `stopped`，退出码 0。按 Debian 内的 `/proc/uptime` 计，整条命令耗时约 8.31 秒。 |
+| 关机后复核 | 约 23 秒后再次只读查询，同一 UUID 的实例仍处于关机状态，未留下待处理标记。另查 Incus，PID 和进程数均为 0，`network=null`，`procd` 已退出。 |
+
+冷启动外层 Debian 虚拟机后，仅调用一次 `inspect`。容器没有自启动，UUID 不变，仍是 `stopped`，无待处理标记。Incus 报告 PID 和进程数为 0，`network=null`。两次正常关闭 Debian，QEMU 均以 0 退出。离线检查基础盘、已装包基线、首轮测试盘与本轮测试盘，四盘均无错误，前三者的 SHA-256 不变。
+
+**为什么不能只看 HTTP 200？** [Incus 6.0.4 的等待接口](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/operations.go#L897-L929)可先发出 200 响应头，再等待操作结束。超时后正文仍可能报告错误。现在，[客户端](../internal/incuslocal/transport_linux.go)在识别到特定超时响应或明确的等待中断时，只在该次读取的原时限内补查一次同一操作，不重发写请求。操作结果或目标身份无法确认时，仍保留待处理标记。
+
+[模拟测试](../internal/incuslocal/transport_linux_test.go)覆盖上述响应。两轮实测都没有抓取原始 HTTP 交换，不能从耗时断言首轮原因或复测是否用到补查。
+
+### 这一轮实际用了多少内存？
+
+下面是同一个无网卡 OpenWrt 容器的四次取样。**运行时两次读数约为 1.83 和 4.58 MiB，只指容器所在的控制组。** 两次之间进程数从 7 变为 11，不能把任一值当作稳定占用或峰值。
+
+| 取样项 | 创建未启 | 启动后首查 | 约 41 秒后 | 停止后复查 |
+| --- | ---: | ---: | ---: | ---: |
+| 容器 `memory.usage`（字节） | 0 | 1,916,928 | 4,800,512 | 0 |
+| 容器进程数 | 0 | 7 | 11 | 0 |
+| Debian `MemAvailable`（KiB） | 1,216,496 | 1,185,816 | 1,188,024 | 1,202,952 |
+| `incus.service` 进程 `VmRSS`（KiB） | 68,736 | 69,480 | 69,260 | 70,008 |
+| `lxcfs.service` 进程 `VmRSS`（KiB） | 2,464 | 2,472 | 2,540 | 2,540 |
+
+[Incus 的用量字段](https://github.com/lxc/incus/blob/v6.0.4/internal/server/instance/drivers/driver_lxc.go#L6998-L7002)在 [cgroup v2 下读取 `memory.current`](https://github.com/lxc/incus/blob/v6.0.4/internal/server/cgroup/abstraction.go#L156-L180)，不是配置的 512 MiB 上限。[Debian 的可用内存估算与单进程驻留内存](https://docs.kernel.org/filesystems/proc.html)口径不同，**不能将各行相加或将可用内存之差视作容器成本**。
+
+这组数不含 iStoreOS、OpenClash 或转发负载，不能据此预估飞牛设备所需内存或判断[比虚拟机省多少](network-and-acceptance.zh-CN.md#7-后续实验如何比较资源占用)。[面板管理器的进程取样](validation.zh-CN.md#演示管理器的进程开销样本)来自另一个环境。
 
 ## 普通用户可以验证什么
 

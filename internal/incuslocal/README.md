@@ -25,7 +25,7 @@ Incus 的状态更新按实例名寻址，不能把先读后写视为原子比�
 
 ## 本地验收入口（不随 FPK 安装）
 
-可用 `go build -o router-offline ./cmd/router-offline` 构建实验性命令，并用 `./router-offline --help` 查看命令。真正操作只能由隔离 Linux 测试机的本地管理员执行。命令把私有身份记录和待处理动作分别同步写入专属目录；重启或超时后如仍有待处理记录，只允许只读检查，不会猜测上一个动作结果或自动清除标记。不能把此命令放进网页、给普通用户授权或设为 setuid。[独立 Debian 实测](../../docs/offline-incus.zh-CN.md#首次实测debian-上离线启动-openwrt)已在真实 Incus 启动 OpenWrt；来宾停止后仍有待复核标记，关机确认未通过。
+可用 `go build -o router-offline ./cmd/router-offline` 构建实验性命令，并用 `./router-offline --help` 查看命令。真正操作只能由隔离 Linux 测试机的本地管理员执行。命令把私有身份记录和待处理动作分别同步写入专属目录；重启或超时后如仍有待处理记录，只允许只读检查，不会猜测上一个动作结果或自动清除标记。不能把此命令放进网页、给普通用户授权或设为 setuid。[独立 Debian 实测](../../docs/offline-incus.zh-CN.md#复测确认正常关机)中，首轮工具没能确认 OpenWrt 已关机；修订后在独立副本完成启停，未清除或重放首轮的待处理动作。
 
 ## 回归与依据
 

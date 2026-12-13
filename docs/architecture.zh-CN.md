@@ -42,7 +42,7 @@
 
 ## 尚未接入面板的 Incus 模块
 
-[incuslocal](../internal/incuslocal/README.md) 是受限的本机生命周期库。它针对预先准备的独立项目、受信的本地 Incus 镜像和根盘，提供创建关机实例、核查、离线启动和正常关机。它**不提供网卡、额外卷、TUN、来宾命令或删除入口**。除模拟 REST 回归外，[独立 Debian 测试](offline-incus.zh-CN.md#首次实测debian-上离线启动-openwrt)已启动 OpenWrt，但未完成关机确认；这不是飞牛上的真实启动记录。
+[incuslocal](../internal/incuslocal/README.md) 是受限的本机生命周期库。它针对预先准备的独立项目、受信的本地 Incus 镜像和根盘，提供创建关机实例、核查、离线启动和正常关机。它**不提供网卡、额外卷、TUN、来宾命令或删除入口**。除模拟 REST 回归外，[独立 Debian 复测](offline-incus.zh-CN.md#复测确认正常关机)已完成 OpenWrt 的离线启停与状态复查；这不是飞牛上的启动记录。
 
 普通 FPK 不调用该库来控制实例，也不应获授 Incus 管理套接字。[独立验收命令](offline-incus.zh-CN.md)使用私有操作记录和排他锁，将身份与待处理动作跨进程保留。写入超时后可能已经生效，应先核对原操作和资源，不自动重发。
 
