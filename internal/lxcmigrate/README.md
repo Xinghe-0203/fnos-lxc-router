@@ -28,6 +28,7 @@
 ### 1. 来源核实与导出
 
 - 在应用锁内读取 `fnos-router` 专用项目的受管实例：名称为 `fnos-router-<32 位小写十六进制 ID>`。控制器从私有记录提供 `Identity`，只传 ID、池、UUID、完整镜像指纹和派生的 `Marker`；**绝不传 Record.Secret**。核对实例完全关机、非 stateful、非 ephemeral、无配置集、展开配置、设备和隔离 UID/GID 映射。确认之前不要设置 `PolicyVerified`。
+- 在同一锁内核对本机受限项目明确允许备份后，控制器才可设置 `Capture.BackupAllowed`。项目策略缺失、禁止或无法读取时不执行导出；API 或 CLI 存在不能代替权限，工具不会替你修改项目权限。
 - `Profiles` 和 `ReviewedSnapshots` 均须显式提供；没有配置集或快照时用空切片，不能用 nil 表示“已检查”。历史快照须由控制器逐一审查状态、权限、设备和卷清单。导出期间禁止重启、改配置、重挂卷。先在来宾核对持久化位置，不要只看某个固定目录。
 - 只支持受管根盘以及同池、独占且已登记的 `dependent=true` 文件系统卷。绑定目录、共享盘、任意宿主设备和未纳管卷会阻止完整导出。普通卷另行使用[上游卷备份](https://linuxcontainers.org/incus/docs/main/howto/storage_backup_volume/)，**不要为通过检查修改 dependent**，它会影响[卷随实例删除的行为](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/)。
 - 使用已有的、本用户所有的私有绝对目录（建议 0700），禁用符号链接或共享目录。临时文件 0600 排他创建，写入前即解除目录链接，关闭文件描述符后释放。调用 `store.Export(ctx, capture, signingKey, exportAdapter, dst)`；适配器只能执行给定本机参数并写入 stdout，必须等待命令成功结束。仅在返回成功且输出已同步后无覆盖地发布文件；失败丢弃部分输出。签名密钥由本地密钥管理负责，不可复用实例所有权密钥。

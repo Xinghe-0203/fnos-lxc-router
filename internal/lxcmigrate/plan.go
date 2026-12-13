@@ -130,8 +130,9 @@ func local(project string) []string {
 	return []string{"incus", "--force-local", "--project", project}
 }
 
-// PlanExport returns argv for streaming the native backup to stdout, including
-// snapshots and dependent volumes. Incus does NOT archive external host mounts.
+// PlanExport returns a dry-run argument list for streaming the native backup,
+// including snapshots and dependent volumes. It does not authorize the project
+// or execute the command. Incus does NOT archive external host mounts.
 func PlanExport(src Source, caps Capabilities) (Plan, error) {
 	if !caps.Export {
 		return Plan{}, errCapability

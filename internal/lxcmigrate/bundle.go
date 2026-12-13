@@ -135,6 +135,9 @@ func (s Store) Export(ctx context.Context, c Capture, key ed25519.PrivateKey, ru
 	if len(key) != ed25519.PrivateKeySize || !ed25519.NewKeyFromSeed(key.Seed()).Equal(key) || run == nil || dst == nil {
 		return Manifest{}, errOwner
 	}
+	if !c.BackupAllowed {
+		return Manifest{}, errBackupPolicy
+	}
 	plan, m, err := observe(c.Instance, c.Identity, c.Caps)
 	if err != nil {
 		return Manifest{}, err

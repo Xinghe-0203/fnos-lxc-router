@@ -34,7 +34,7 @@ func capture() Capture {
 		"security.guestapi": "false", "security.idmap.isolated": "true", "security.protection.delete": "true",
 		"limits.cpu": "1", "limits.memory": "512MiB", "limits.processes": "256",
 	}
-	return Capture{Identity: id, Instance: Instance{Source: src, PolicyVerified: true, Profiles: []string{}, ReviewedSnapshots: []string{"snap0"}}, Caps: capabilities()}
+	return Capture{Identity: id, Instance: Instance{Source: src, PolicyVerified: true, Profiles: []string{}, ReviewedSnapshots: []string{"snap0"}}, Caps: capabilities(), BackupAllowed: true}
 }
 
 func receiver() Receiver {

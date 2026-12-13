@@ -12,6 +12,19 @@
 
 用于**初装**的 rootfs 下载包不包含你后来安装的软件、订阅或规则。即使文件扩展名都是 tar.gz，也不代表三种来源可以互相导入。
 
+### 为什么能启停 OpenWrt，却不能直接恢复副本？
+
+[Debian 上的启停实测](offline-incus.zh-CN.md#复测确认正常关机)使用本地镜像创建新容器。迁移还要分别核对源项目能否生成备份、目标能否以新身份离线恢复。
+
+**源端的原始限制。** 两次只读查看该测试项目，均为 `restricted=true`，未显式设置 `restricted.backups`。按 Incus 6.0.4 的[默认值](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/api_project.go#L1401-L1407)与[备份权限检查](https://github.com/lxc/incus/blob/v6.0.4/internal/server/project/permissions.go#L1517-L1519)，这种配置默认阻止创建备份。原项目核对到这里即止，未发送导出请求，不是观察到了运行时拒绝。[签名导出层](../internal/lxcmigrate/README.md#1-来源核实与导出)也要求单独确认项目允许备份，不会替你放宽权限。
+
+**目标端的版本限制（源码核对）。** 2026-12-14（UTC+8），核对已验签的 Debian Incus `6.0.4-2+deb13u12` 对应源码。与[上游 6.0.4 的扩展表](https://github.com/lxc/incus/blob/v6.0.4/internal/version/api.go)和[导入选项](https://github.com/lxc/incus/blob/v6.0.4/cmd/incus/import.go#L22-L35)一致：没有以下两项必要的 [API 扩展](https://linuxcontainers.org/incus/docs/main/api-extensions/)，`incus import` 也未定义 `--copy`、`--config`、`--device`。
+
+- `backup_import_copy`：按副本导入，重置原实例 UUID、MAC 等标识。这不会改写来宾文件中的静态 IP。
+- `backup_override_config`：在导入时覆盖配置和设备，用于禁止自动启动、写入新归属标记，并在有网卡时保持网卡断开。
+
+[规划器](../internal/lxcmigrate/plan.go)同时要求目标服务端扩展和本机 CLI 选项；缺项就不生成导入命令。**以上是版本判断，不是目标守护进程的完整扩展实测，也没有实际尝试恢复。** 不要删除 `--copy` 或设备约束强行导入。
+
 ## 2. 停机前列清单
 
 1. 记录设备架构、原实例名称和身份、系统版本、存储池、网络配置集、网桥、VLAN、MAC、网段、网关和 DNS。另记主路由的管理地址，以及测试客户端原来的网关和 DNS。
@@ -82,4 +95,4 @@ go vet ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
 - **Incus 模拟验证**：测试覆盖原生流字节保持、独立公钥验签、坏包及错配卷拒绝、并发时同一确认只消费一次、导入回应缺失后要求人工核对。生命周期测试使用模拟本地 API，不连接真实守护进程。
 - **KVM 文件验证**：用合成盘测试多盘与 EFI 回环、损坏归档拒收、取消、并发导入，以及 GNU tar 和 sha256sum 互通。系统没有受信的 `/usr/bin/qemu-img` 时，真实差分盘转换测试显示 `SKIP`，模拟转换通过不能替代它。
 
-**尚未验证**：实际 Incus/LXC 操作、含真实 OpenClash 的备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。
+**尚未验证**：真实 Incus/LXC 备份的导出和恢复、含真实 OpenClash 的备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。

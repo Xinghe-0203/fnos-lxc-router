@@ -23,13 +23,14 @@ const (
 )
 
 var (
-	idPattern   = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	errOwner    = errors.New("实例不属于本应用，身份、存储或隔离策略不匹配")
-	errBundle   = errors.New("迁移包结构、签名或校验不匹配")
-	errLimit    = errors.New("超出迁移包限额")
-	errNative   = errors.New("不是受支持的完整 Incus 容器冷备份")
+	idPattern       = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	hashPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	uuidPattern     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	errOwner        = errors.New("实例不属于本应用，身份、存储或隔离策略不匹配")
+	errBundle       = errors.New("迁移包结构、签名或校验不匹配")
+	errLimit        = errors.New("超出迁移包限额")
+	errNative       = errors.New("不是受支持的完整 Incus 容器冷备份")
+	errBackupPolicy = errors.New("本机受限项目未明确允许备份，未执行导出")
 )
 
 // Identity contains only locally verified fields of the controller's record.
@@ -54,6 +55,9 @@ type Capture struct {
 	Identity Identity
 	Instance Instance
 	Caps     Capabilities
+	// BackupAllowed must come from the same fresh, locked project observation
+	// as Instance. API/CLI capabilities are not a project authorization.
+	BackupAllowed bool
 }
 
 // Mount associates an Incus device (archive prefix) with a managed volume.

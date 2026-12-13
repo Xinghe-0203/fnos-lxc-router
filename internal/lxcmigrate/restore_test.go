@@ -23,6 +23,7 @@ func TestOwnerAndCapabilityChecksBeforeExport(t *testing.T) {
 		"foreignName":      func(c *Capture) { c.Instance.Name = "router" },
 		"foreignProject":   func(c *Capture) { c.Instance.Project = "default" },
 		"unverified":       func(c *Capture) { c.Instance.PolicyVerified = false },
+		"backupNotAllowed": func(c *Capture) { c.BackupAllowed = false },
 		"stolenName":       func(c *Capture) { c.Instance.ExpandedConfig[ownerKey] = strings.Repeat("f", 64) },
 		"wrongPool":        func(c *Capture) { c.Identity.Pool = "elsewhere" },
 		"staleUUID":        func(c *Capture) { c.Identity.UUID = newUUID },

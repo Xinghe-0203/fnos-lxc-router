@@ -76,7 +76,7 @@ func sampleInstance() lxcmigrate.Capture {
 	}
 	return lxcmigrate.Capture{
 		Identity: id, Instance: lxcmigrate.Instance{Source: src, PolicyVerified: true, Profiles: []string{}, ReviewedSnapshots: []string{testSnapshot}},
-		Caps: lxcmigrate.Capabilities{Export: true, Dependent: true},
+		Caps: lxcmigrate.Capabilities{Export: true, Dependent: true}, BackupAllowed: true,
 	}
 }
 
