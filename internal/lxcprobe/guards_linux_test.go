@@ -6,10 +6,13 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestSocketGuard(t *testing.T) {
@@ -76,6 +79,46 @@ func TestBoundedOVSAndUntrustedLocation(t *testing.T) {
 	}
 	if _, e := trustedOVS(path); !errors.Is(e, fs.ErrPermission) {
 		t.Fatal("non-system location", e)
+	}
+}
+
+func TestReadOnlyBridgeQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name, stdout string
+		err          error
+		want         []string
+	}{
+		{"empty", "", nil, nil},
+		{"visible", "lan0\n", nil, []string{"lan0"}},
+		{"unsupported option", "lan0\n", errors.New("unsupported option"), nil},
+		{"access denied", "lan0\n", fs.ErrPermission, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := fixture(t)
+			calls := 0
+			// Inspect the production command, without starting a process.
+			s.listOVS = func(ctx context.Context, path string) (string, error) {
+				return runBridgeQuery(ctx, path, func(cmd *exec.Cmd) error {
+					calls++
+					want := []string{"/usr/bin/ovs-vsctl", "--timeout=4", "--dry-run", "--no-wait", "--real", "list-br"}
+					if cmd.Path != want[0] || !slices.Equal(cmd.Args, want) {
+						t.Fatalf("unexpected command: %q %q", cmd.Path, cmd.Args)
+					}
+					if !slices.Equal(cmd.Env, []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}) ||
+						cmd.WaitDelay != 500*time.Millisecond {
+						t.Fatal("unexpected subprocess environment or wait limit")
+					}
+					if _, err := cmd.Stdout.Write([]byte(tc.stdout)); err != nil {
+						t.Fatal(err)
+					}
+					return tc.err
+				})
+			}
+			names, err := s.bridges(context.Background())
+			if calls != 1 || (err != nil) != (tc.err != nil) || !slices.Equal(names, tc.want) {
+				t.Fatalf("calls=%d names=%v err=%v", calls, names, err)
+			}
+		})
 	}
 }
 

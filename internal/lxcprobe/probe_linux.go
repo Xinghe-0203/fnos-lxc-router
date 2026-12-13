@@ -142,14 +142,20 @@ func listOVS(ctx context.Context, path string) (string, error) {
 	if e != nil {
 		return "", e
 	}
+	return runBridgeQuery(ctx, path, (*exec.Cmd).Run)
+}
+
+func runBridgeQuery(ctx context.Context, path string, run func(*exec.Cmd) error) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--timeout=4", "--real", "list-br")
+	// Even list-br can initialize an empty OVSDB. Abort any updates and
+	// never wait for ovs-vswitchd to apply a transaction we did not commit.
+	cmd := exec.CommandContext(ctx, path, "--timeout=4", "--dry-run", "--no-wait", "--real", "list-br")
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	cmd.WaitDelay = 500 * time.Millisecond
 	out := &commandOutput{cancel: cancel}
 	cmd.Stdout = out
-	if e := cmd.Run(); e != nil {
+	if e := run(cmd); e != nil {
 		return "", e
 	}
 	return string(out.buf), nil

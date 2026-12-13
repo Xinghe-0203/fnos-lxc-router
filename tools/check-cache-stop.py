@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check SIGTERM during a stalled upload to a disposable loopback-only manager.
+"""Check SIGTERM on a stalled upload, a browser preconnect and unfinished headers.
 
 Uses only inert fixtures and the local cache API, never a NAS or a user data
 directory. SIGKILL or power loss can leave partial files and are not graceful
@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 import runpy
+import select
 import signal
 import stat
 import subprocess
@@ -73,14 +74,31 @@ def stop_during_upload(app, originals):
         identity(partial, new[:MIB])
         # Keep the client open, with a matching declared digest but an unfinished
         # body. Closing it here would test ordinary client disconnect instead.
-        app.proc.send_signal(signal.SIGTERM)
-        try:
-            check(app.proc.wait(timeout=8) == 0, "SIGTERM did not exit cleanly")
-        except subprocess.TimeoutExpired:
-            app.proc.kill()  # Only this disposable child; timeout always fails.
-            app.proc.wait()
-            raise RuntimeError("manager did not stop within 8 seconds") from None
+        stop_once(app, "stalled upload")
         return set(app.cache.iterdir()) == originals
+
+
+def stop_once(app, phase):
+    app.proc.send_signal(signal.SIGTERM)
+    try:
+        check(app.proc.wait(timeout=8) == 0, f"{phase}: SIGTERM did not exit cleanly")
+    except subprocess.TimeoutExpired:
+        app.proc.kill()  # Only this disposable child; timeout always fails.
+        app.proc.wait()
+        raise RuntimeError(f"{phase}: manager did not stop within 8 seconds") from None
+
+
+def stop_before_handler(app, previous, partial):
+    phase = "partial header" if partial else "idle preconnect"
+    with app.connection() as pending:
+        pending.connect()
+        if partial:
+            pending.sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept:")
+        # Complete a later connection on the same loopback listener first.
+        # The original socket must still be open and waiting for headers.
+        check(app.record() == previous, f"{phase}: cache metadata changed across restart")
+        check(not select.select([pending.sock], [], [], 0)[0], f"{phase}: connection ended early")
+        stop_once(app, phase)
 
 
 def exercise(binary, root):
@@ -109,8 +127,11 @@ def exercise(binary, root):
         clean_exit = stop_during_upload(app, originals)
         check(before == {p: identity(p, data) for p, data in existing.items()},
               "SIGTERM replaced an existing file")
-    with manager(binary, root) as restarted:
-        check(restarted.record() == previous, "cache metadata changed across restart")
+    # A fresh manager for each case: the idle connection and the unfinished
+    # header must each drain correctly without an active upload to wake them.
+    for partial in (False, True):
+        with manager(binary, root) as restarted:
+            stop_before_handler(restarted, previous, partial)
         check(before == {p: identity(p, data) for p, data in existing.items()},
               "restart replaced an existing file")
         check(clean_exit, "SIGTERM left a new staging file before restart")
@@ -126,7 +147,8 @@ def main():
     check(binary.is_file() and os.access(binary, os.X_OK), "expected a trusted manager binary")
     with tempfile.TemporaryDirectory(prefix="router-cache-stop-") as directory:
         exercise(binary, Path(directory))
-    print("PASS: one SIGTERM during 1 MiB staged upload; original cache, key and unrelated partial retained")
+    print("PASS: one SIGTERM per manager during 1 MiB upload, idle preconnect and partial header;"
+          " original cache, key and unrelated partial retained")
 
 
 def stop(signum, _frame):

@@ -79,7 +79,7 @@ python3 tools/check-preview.py dist/router-manager
 
 默认 `bash packaging/fpk/check.sh` 会运行以上两项，`--offline` 跳过管理器的回环及 Unix 套接字检查。Go 单元测试仍可能使用本地模拟服务。脚本没有启动真实 LXC 或 KVM，不能证明 LXC 迁移、飞牛网关、实际流量或 OpenClash 可用。实测范围见[分层验收记录](validation.zh-CN.md)。
 
-默认检查也会运行[正常停止回归](../tools/check-cache-stop.py)：仅对测试创建的回环管理器发一次 SIGTERM，让仍在等待数据的合成缓存上传退出。重启前后核对原管理密钥、旧缓存和索引，保留原有的无关残留，只清理本次请求写入的半包。这不是断电、SIGKILL 或后台下载任务的清理保证。
+默认检查也会运行[正常停止回归](../tools/check-cache-stop.py)：分别模拟卡住的合成缓存上传、浏览器建立但未使用的连接，以及只发了一半请求头的连接。每种情况只向临时回环管理器发一次 SIGTERM。重启前后核对原管理密钥、旧缓存和索引，保留原有的无关残留，只清理本次请求写入的半包。这不是断电、SIGKILL 或后台下载任务的清理保证。
 
 需要复核 KVM 实验的保留上限与重启行为，可运行 [80 份合成归档回归](../tools/check-export-retention.py)：
 

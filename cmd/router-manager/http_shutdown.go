@@ -5,13 +5,16 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
 func serveManager(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	initial := newInitialConnections()
 	srv := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler:           deadlineOnShutdown(ctx, handler),
+		ConnState:         initial.observe,
 		ReadHeaderTimeout: 6 * time.Second,
 		IdleTimeout:       45 * time.Second,
 		MaxHeaderBytes:    16 << 10,
@@ -26,6 +29,7 @@ func serveManager(ctx context.Context, listener net.Listener, handler http.Handl
 		defer cancel()
 		// Serving can stop before individual handlers have released their
 		// temporary files. Wait for shutdown, not just listener closure.
+		initial.closeOnShutdown()
 		drainErr := srv.Shutdown(drain)
 		if drainErr != nil {
 			_ = srv.Close()
@@ -35,6 +39,46 @@ func serveManager(ctx context.Context, listener net.Listener, handler http.Handl
 			err = nil
 		}
 		return errors.Join(err, drainErr)
+	}
+}
+
+type initialConnections struct {
+	mu      sync.Mutex
+	waiting map[net.Conn]struct{}
+	closing bool
+}
+
+func newInitialConnections() *initialConnections {
+	return &initialConnections{waiting: make(map[net.Conn]struct{})}
+}
+
+func (s *initialConnections) observe(c net.Conn, state http.ConnState) {
+	s.mu.Lock()
+	if state != http.StateNew {
+		delete(s.waiting, c)
+		s.mu.Unlock()
+		return
+	}
+	closing := s.closing
+	if !closing {
+		s.waiting[c] = struct{}{}
+	}
+	s.mu.Unlock()
+	if closing {
+		_ = c.Close()
+	}
+}
+
+// Preconnected clients may not have sent a complete header yet. They never
+// reached the handler and cannot have a partial import to retain or clean up.
+func (s *initialConnections) closeOnShutdown() {
+	s.mu.Lock()
+	s.closing = true
+	waiting := s.waiting
+	s.waiting = nil
+	s.mu.Unlock()
+	for c := range waiting {
+		_ = c.Close()
 	}
 }
 

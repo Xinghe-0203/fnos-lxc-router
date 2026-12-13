@@ -27,9 +27,11 @@ ip -br address
 ip -4 route show
 ip -6 route show default
 sha256sum /etc/resolv.conf
-ovs-vsctl --timeout=4 --real list-br
-ovs-vsctl --timeout=4 --columns=name,tag,trunks,vlan_mode list Port
+ovs-vsctl --timeout=4 --dry-run --no-wait --real list-br
+ovs-vsctl --timeout=4 --dry-run --no-wait --columns=name,tag,trunks,vlan_mode list Port
 ```
+
+如果工具不支持上述参数，请停止核验。即使是查询，[ovs-vsctl 也可能自动初始化空数据库](https://manpages.debian.org/trixie/openvswitch-switch/ovs-vsctl.8.en.html)。不要去掉 `--dry-run`；`--no-wait` 只取消等待交换机应用配置，并不能阻止写入。
 
 1. 在飞牛“系统设置 → 网络管理”核对已有 OVS 的有线或聚合接口；无线口不适用。将界面与实际桥名、上联口、管理网段对照。没有合适的现成桥就停，不代替管理员创建或迁移网桥。[飞牛官方网络说明](https://help.fnnas.com/articles/v1/virtual-machine/install)描述的是虚拟机联网条件，不是对本应用或 LXC 的兼容性承诺。
 2. 只选经核实的**真实 OVS 桥**。桥名不是 VLAN ID。核对交换机上联、端口 tag、trunks、vlan_mode 与目标网段；空字段不代表已经隔离。当前预览不会下发 VLAN，也不保证自动限制 trunk。如果来宾可能收到多个 VLAN、目标网段需额外打标，或无法证明与生产网隔离，停止试接。参见 [OVS VLAN 说明](https://docs.openvswitch.org/en/latest/faq/vlan/)。

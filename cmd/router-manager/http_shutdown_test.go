@@ -19,7 +19,11 @@ func TestShutdownUnblocksStalledRequestAndWaitsForCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stalled, cleaned := make(chan struct{}), make(chan struct{})
-	handler := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		defer close(cleaned)
 		data := make([]byte, 2)
 		if _, err := io.ReadFull(r.Body, data); err != nil {
@@ -47,6 +51,26 @@ func TestShutdownUnblocksStalledRequestAndWaitsForCleanup(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("client upload never reached the handler")
 	}
+	var incomplete []net.Conn
+	for _, header := range []string{"", "GET / HTTP/1.1\r\nHost: loc"} {
+		peer, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		if _, err := io.WriteString(peer, header); err != nil {
+			t.Fatal(err)
+		}
+		incomplete = append(incomplete, peer)
+	}
+	// Complete a later request so the listener has accepted both earlier
+	// connections; neither earlier one has reached the handler.
+	client := &http.Client{Timeout: 2 * time.Second}
+	barrier, err := client.Get("http://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = barrier.Body.Close()
 	cancel()
 	select {
 	case err := <-server:
@@ -60,5 +84,14 @@ func TestShutdownUnblocksStalledRequestAndWaitsForCleanup(t *testing.T) {
 	case <-cleaned:
 	default:
 		t.Fatal("server returned before the handler cleaned up")
+	}
+	for _, peer := range incomplete {
+		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+		var b [1]byte
+		if _, err := peer.Read(b[:]); err == nil {
+			t.Fatal("incomplete connection remained open")
+		} else if e, ok := err.(net.Error); ok && e.Timeout() {
+			t.Fatal("incomplete connection was not closed promptly")
+		}
 	}
 }

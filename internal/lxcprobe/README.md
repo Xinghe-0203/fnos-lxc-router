@@ -20,7 +20,9 @@
 1. **Incus**：先检测标准目录下的 `incus` 客户端。未发现时不碰高权限套接字，API 一项记为未核实。只访问 `/var/lib/incus/unix.socket`，拒绝末端符号链接、非 root 所有或其他用户可写的套接字；建立连接后再用 Linux `SO_PEERCRED` 核对对端 UID 为 0。只向本机发送 `GET /1.0`，要求 HTTP 200、同步响应、`auth=trusted` 且 `environment.server=incus`。超时 3 秒，响应头 32 KiB、正文 1 MiB 上限。拒绝压缩和重定向，不访问用户套接字、不读取远端配置、不转发原始响应。只读连接仍可能触发系统的套接字激活。UID 和接口字段不是软件签名验证；定制安装、用户命名空间或非常规套接字可能无法核实。
 2. **原生 LXC**：在系统目录检查 `lxc-start`、`lxc-stop`、`lxc-info`、`lxc-attach` 的文件类型与可执行位，不启动它们。这不足以确认版本、所有动态链接库、执行权限或可用的安全策略。
 3. **共享内核**：检查用户与网络命名空间可见性，若相应的 `max_*_namespaces` 为 0 则标记缺项；非零也不保证还有剩余配额。检查 cgroup v2 的 memory 控制器和 TUN 设备号 10:200。对 veth、nf_tables、nft_tproxy、nft_socket，接受运行内核明确内置、`/proc/modules` 显示 Live 或 sysfs 的 `initstate=live`。仅有模块目录、`CONFIG_*=m`、磁盘配置或 modules.builtin 不能证明已启用。内核完全禁用的功能不能通过容器内的安装包补齐。
-4. **现有 OVS**：`Bridges(ctx)` 的唯一外部命令是 `ovs-vsctl --timeout=4 --real list-br`。只接受标准系统路径、root 所有、路径和文件均不可由组或其他用户写入的普通程序，拒绝 setuid/setgid。命令总时限 5 秒，退出后等待管道回收最多 500 毫秒，输出限 64 KiB。筛除 VLAN 假桥、回环、不合规名称、当前不可见的网卡和普通 Linux 网桥。严格筛选可能隐藏定制安装或自定义路径中的合法桥，不会自动改用其他设备。
+4. **现有 OVS**：`Bridges(ctx)` 的唯一外部命令是 `ovs-vsctl --timeout=4 --dry-run --no-wait --real list-br`。只接受标准系统路径、root 所有、路径和文件均不可由组或其他用户写入的普通程序，拒绝 setuid/setgid。命令总时限 5 秒，退出后等待管道回收最多 500 毫秒，输出限 64 KiB。筛除 VLAN 假桥、回环、不合规名称、当前不可见的网卡和普通 Linux 网桥。严格筛选可能隐藏定制安装或自定义路径中的合法桥，不会自动改用其他设备。
+
+旧查询即使只列桥，也可能[初始化空 OVSDB](https://manpages.debian.org/trixie/openvswitch-switch/ovs-vsctl.8.en.html)。没有 `Open_vSwitch` 记录与“已初始化但没有桥”不同。按上游 v3.5.0 的[事务逻辑](https://github.com/openvswitch/ovs/blob/v3.5.0/utilities/ovs-vsctl.c#L2771-L2793)，`--dry-run` 让含更新的事务以 [`abort` 结束](https://github.com/openvswitch/ovs/blob/v3.5.0/lib/ovsdb-idl.c#L3176-L3180)，不提交初始化或其他变更。`--no-wait` 不等 `ovs-vswitchd` 应用配置；它本身不阻止写入。`--real` 仍排除 VLAN 假桥。查询仍需访问本地数据库，选项不兼容或无访问权限时不去掉保护参数重试。
 
 ### 网桥可见不代表能转发
 
@@ -69,6 +71,6 @@ go test -race -count=1 ./internal/lxcprobe
 CGO_ENABLED=0 go test -count=1 ./internal/lxcprobe
 ```
 
-这些测试使用模拟文件系统、OVS、Incus、本机接口和 ARP 数据，覆盖同名桥更换、缓存过期风险、跨接口冲突、DHCP、超限、取消和返回数据脱敏。仅在管理员授权的隔离测试虚拟机中，才可额外使用 `LXC_PROBE_READONLY=1 go test -count=1 -run TestOptInReadOnlyHostReport -v ./internal/lxcprobe` 获取当前环境的只读报告。测试运行通过不等于 `ready=true`。
+这些测试使用模拟文件系统、OVS、Incus、本机接口和 ARP 数据，覆盖同名桥更换、缓存过期风险、跨接口冲突、DHCP、超限、取消和返回数据脱敏。`TestReadOnlyBridgeQuery` 在启动进程前替换执行器，核对完整参数、空结果、可见桥、参数不支持和权限不足；它不验证真实 OVSDB 的行为，也不代表 fnOS OVS 已通过实测。仅在管理员授权的隔离测试虚拟机中，才可额外使用 `LXC_PROBE_READONLY=1 go test -count=1 -run TestOptInReadOnlyHostReport -v ./internal/lxcprobe` 获取当前环境的只读报告。测试运行通过不等于 `ready=true`。
 
 开发云环境（Linux 6.18.64 / amd64）未就绪：命名空间可见，VETH 和 NF_TABLES 内置，NFT_TPROXY 与 NFT_SOCKET 在运行内核中明确禁用。标准目录看不到 LXC、Incus、ovs-vsctl，未发现 TUN 节点，无法核实 cgroup v2。没有连接实际 Incus 守护进程、运行实际 OVS 命令、启动来宾或测试流量。这不是飞牛真机结果，不能外推到用户设备。
