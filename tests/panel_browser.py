@@ -223,15 +223,97 @@ def check_login(page, output):
         expect(field).to_have_value("")
         expect(field).to_be_focused()
     assert not requests
-    page.route("**/api/v1/status", fail_read, times=1)
+    pending = []
+    title = page.locator("#login-title")
+    page.route("**/api/v1/status", lambda route: pending.append(route), times=1)
     field.fill("test-only-transient-disconnection" * 2)
-    field.press("Enter")
+    with page.expect_request("**/api/v1/status"):
+        field.press("Enter")
+    expect(title).to_have_attribute("aria-live", "polite")
+    expect(title).to_have_text("正在读取状态")
+    expect(page.locator("#workspace")).to_be_hidden()
+    expect(field).to_be_disabled()
+    fail_read(pending[0])
     expect(page.locator("#notice.error")).to_contain_text("模拟暂时离线")
+    expect(title).to_have_text("打开管理面板")
     expect(field).to_have_value("")
     expect(field).to_be_focused()
     assert requests == ["GET"]
     page.remove_listener("request", record)
     page.set_viewport_size({"width": 1440, "height": 900})
+
+
+def probe_label(page, report):
+    checks = [c for c in report["checks"] if not c.get("optional")]
+    bridges = page.locator("#create [name=bridge] option").count() > 1
+    passed = sum(c["ok"] and (c["id"] != "ovs" or bridges) for c in checks)
+    if passed:
+        return f"{passed} / {len(checks)} 项通过"
+    if any(not c["ok"] and c.get("status") != "unknown" for c in checks):
+        return "未通过"
+    return "待核实" if checks else "未上报"
+
+
+def check_readouts(page):
+    # Only the page shell is real. No request to the manager is needed here,
+    # including when exercising responses shaped like KVM live mode.
+    page.clock.install()
+    checks = [{"id": "tun", "ok": True}, {"id": "ovs", "ok": True}]
+    status = {"runtime": "lxc", "live": False, "demo": False, "managerUptimeSeconds": 0,
+              "report": {"ready": True, "checks": checks}}
+    data = {"status": status, "bridges": ["test-lan"], "instances": {"instances": []},
+            "dependencies": [], "exports": {"limit": 80, "truncated": False, "exports": []}}
+    calls = []
+
+    def reply(route):
+        req = route.request
+        calls.append(req.method)
+        if req.method != "GET":
+            return route.abort()
+        value = data[req.url.rsplit("/", 1)[1]]
+        if value == 503:
+            return fail_read(route)
+        route.fulfill(content_type="application/json", body=json.dumps(value))
+
+    page.route("**/api/v1/**", reply)
+    unlock(page, "synthetic-dashboard-fixture-only-123")
+    expect(page.locator("#uptime")).to_contain_text("不足 1 秒")
+    expect(page.locator("#verdict")).to_have_text("必要项通过")
+    expect(page.locator("#file-state")).to_contain_text("未上报")
+    page.clock.fast_forward(121000)
+    expect(page.locator("#freshness")).to_contain_text("超过 2 分钟")
+    expect(page.locator("#verdict")).to_have_text("待刷新")
+    expect(page.locator(".gauge")).to_be_hidden()
+    refresh(page)
+    expect(page.locator("#freshness")).to_be_hidden()
+    data["bridges"] = 503
+    refresh(page)
+    expect(page.locator("#bridge-count")).to_have_text("读取失败")
+    expect(page.locator("#verdict")).to_have_text("待核实")
+    expect(page.locator("#readiness")).to_have_text("1 / 2 项通过")
+    expect(page.locator("#passed-arc")).to_have_class("wait")
+    expect(page.locator("#move-host")).to_contain_text("1 / 2 项通过")
+    expect(page.locator("#checks")).to_contain_text("随后未能核实")
+    status["report"] = {"ready": False, "checks": [{"id": "ovs", "ok": False, "status": "unknown"}]}
+    data["bridges"] = []
+    refresh(page)
+    expect(page.locator("#readiness")).to_have_text("待核实")
+    expect(page.locator("#bridge-count")).to_have_text("未检出")
+    expect(page.locator(".gauge")).to_be_hidden()
+    status.update(runtime="kvm", live=True, report={"ready": True, "checks": checks})
+    data["bridges"] = ["test-lan"]
+    rows = data["instances"]["instances"]
+    rows.append({"config": {"id": "one", "name": "甲"}, "state": "unknown"})
+    refresh(page)
+    expect(page.locator("#guest-note")).to_have_text("待核实 1")
+    rows.append({"config": {"id": "two", "name": "乙"}, "state": "running"})
+    refresh(page)
+    expect(page.locator("#guest-note")).to_have_text("运行 1 · 待核实 1")
+    data["status"] = 503
+    refresh(page)
+    expect(page.locator("#freshness")).to_contain_text("当前状态未确认")
+    expect(page.locator("#verdict")).to_have_text("待刷新")
+    assert set(calls) == {"GET"}
 
 
 def check_gateway(page, secret):
@@ -305,9 +387,7 @@ def check_move(page, output, secret, demo, visited):
         with page.expect_response("**/api/v1/status") as response:
             refresh(page)
         status = response.value.json()
-        checks = [c for c in status["report"]["checks"] if not c.get("optional")]
-        passed = sum(bool(c["ok"]) for c in checks)
-        expect(host).to_contain_text(f"{passed} / {len(checks)} 项通过")
+        expect(host).to_contain_text(probe_label(page, status["report"]))
         restricted = {"arch": "amd64", "backend": "incus", "checks": [
             {"id": "incus-api", "ok": True}, {"id": "tun", "ok": False, "status": "unknown"},
             {"id": "lxc-info", "ok": False, "optional": True, "detail": "private-marker"}]}
@@ -1239,10 +1319,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     else:
                         expect(page.locator("#mode")).to_contain_text("只读")
                         report = response.value.json()["report"]
-                        required = [check for check in report["checks"] if not check.get("optional")]
-                        if required:
-                            passed = sum(bool(check.get("ok")) for check in required)
-                            expect(page.locator("#readiness")).to_have_text(f"{passed} / {len(required)} 项通过")
+                        expect(page.locator("#readiness")).to_have_text(probe_label(page, report))
                         if runtime == "lxc":
                             page.locator("#checks summary").first.click()
                             expect(page.locator("#checks .evidence").first).to_be_visible()
@@ -1256,6 +1333,13 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                         expect(page.locator("#lxc-migration")).to_be_hidden()
                     check_layout(page, mode, output)
                     if mode == "lxc":
+                        probe = browser.new_page(locale="zh-CN", reduced_motion="reduce")
+                        blocked = guard_docs(probe, origin)
+                        probe.on("pageerror", lambda err: errors.append(str(err)))
+                        probe.goto(origin)
+                        check_readouts(probe)
+                        probe.close()
+                        assert not blocked
                         check_display(page, output)
                         check_catalog(page, output)
                         check_gateway(page, secret)

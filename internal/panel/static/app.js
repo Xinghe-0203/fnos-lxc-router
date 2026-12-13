@@ -264,6 +264,15 @@ function metric(selector, text, tone = '') {
 function facts(selector, rows) {
   $(selector).replaceChildren(...rows.flatMap(([k, v]) => [node('dt', k), node('dd', v)]))
 }
+// The bridge list is read after the host probe. An earlier OVS success
+// cannot confirm that a bridge is still visible in this same refresh.
+function currentChecks(report) {
+  const checks = report?.checks || []
+  if (bridges.length) return checks
+  return checks.map((c) => c.id === 'ovs' && c.ok
+    ? { ...c, ok: false, status: 'unknown', detail: '预检时网桥可见，随后未能核实。请刷新后再检查 OVS。' }
+    : c)
+}
 function requiredChecks(checks) {
   const required = checks.filter((c) => !c.optional)
   const passed = required.filter((c) => c.ok)
@@ -273,7 +282,9 @@ function requiredChecks(checks) {
 }
 function readiness(checks, ready) {
   const { required, passed, missing, pending } = requiredChecks(checks)
-  $('.gauge').toggleAttribute('hidden', info.demo || !required.length)
+  const ok = ready === true && passed.length === required.length
+  $('.gauge').toggleAttribute('hidden', info.demo || !passed.length || (!ok && passed.length === required.length))
+  $('#passed-arc').setAttribute('class', ok ? 'good' : missing.length ? 'info' : 'wait')
   $('#passed-arc').setAttribute('stroke-dasharray', (required.length ? 100 * passed.length / required.length : 0) + ' 100')
   $('#passed-arc').setAttribute('stroke-linecap', !passed.length ? 'butt' : 'round')
   if (info.demo) {
@@ -285,14 +296,17 @@ function readiness(checks, ready) {
     metric('#summary', '没有必要项记录')
     metric('#verdict', '结果不完整', 'badge')
   } else {
-    const ok = ready && passed.length === required.length
-    metric('#readiness', passed.length)
-    $('#readiness').append(node('small', ' / ' + required.length + ' 项通过'))
+    if (!passed.length) metric('#readiness', missing.length ? '未通过' : '待核实', missing.length ? 'bad' : 'wait')
+    else {
+      metric('#readiness', passed.length)
+      $('#readiness').append(node('small', ' / ' + required.length + ' 项通过'))
+    }
     metric(
       '#summary',
+      pending === required.length ? pending + ' 项尚无结论' :
       [missing.length && '未通过 ' + missing.length, pending && '待核实 ' + pending]
         .filter(Boolean)
-        .join(' · ') || '仅检查必要条件'
+        .join(' · ') || (ok ? '仅检查必要条件' : '预检结果待核实')
     )
     metric(
       '#verdict',
@@ -408,7 +422,7 @@ function completedExports() {
 function fileState() {
   if (!snapshot) return
   const rows = [[isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
-    snapshot.dependencyError ? '读取失败' : snapshot.cached + ' 个']]
+    snapshot.dependencyError ? '读取失败' : snapshot.cached == null ? '未上报' : snapshot.cached + ' 个']]
   if (hasArchives()) {
     const count = completedExports().length, index = snapshot.archives
     rows.push(['本次会话', count ? (info.demo ? '模拟 · ' : '') + count + ' 个导出包' : '未记录导出包'],
@@ -418,6 +432,12 @@ function fileState() {
 }
 function lxcBackend(report) {
   return report?.backend === 'incus' ? 'Incus' : report?.backend === 'lxc' ? '原生 LXC' : '未核实'
+}
+function guestSummary() {
+  const running = entries.filter((e) => e.state === 'running').length
+  const unknown = entries.filter((e) => e.state === 'unknown' || !Object.hasOwn(stateLabel, e.state)).length
+  if (unknown) return (running ? '运行 ' + running + ' · ' : '') + '待核实 ' + unknown
+  return running + ' 个运行中'
 }
 function overview() {
   const { report, demo, runtime, observedAt, managerUptimeSeconds } = info
@@ -430,13 +450,13 @@ function overview() {
     '#uptime',
     managerUptimeSeconds == null ? '未上报运行时间' : '服务运行 ' + duration(managerUptimeSeconds)
   )
-  metric('#bridge-count', bridgeError ? '读取失败' : String(bridges.length), bridgeError ? 'wait' : '')
-  if (!bridgeError) $('#bridge-count').append(node('small', ' 个可见'))
+  metric('#bridge-count', bridgeError ? '读取失败' : bridges.length || '未检出', bridges.length ? '' : 'wait')
+  if (bridges.length) $('#bridge-count').append(node('small', ' 个可见'))
   metric(
     '#bridge-names',
     bridgeError ? '请核对 OVS 服务' : bridges.length
       ? bridges.slice(0, 2).join(' · ') + (bridges.length > 2 ? ' 等' : '')
-      : '没有可见网桥'
+      : '请核对网桥与权限'
   )
   metric('#guest', isLxc() ? '仅规划' : instanceError ? '待确认' : String(entries.length))
   if (!isLxc() && !instanceError) $('#guest').append(node('small', ' 个已配置'))
@@ -447,10 +467,10 @@ function overview() {
       : instanceError
         ? '实例状态不可用'
         : active()
-          ? (demo ? '模拟 · ' : '') + entries.filter((i) => i.state === 'running').length + ' 个运行中'
+          ? (demo ? '模拟 · ' : '') + guestSummary()
           : '未读取运行状态'
   )
-  const checks = report?.checks || []
+  const checks = currentChecks(report)
   readiness(checks, report?.ready)
   const kvmVisible = checks.some((c) => c.id === 'kvm' && c.ok)
   const backend = isLxc()
@@ -504,6 +524,7 @@ function overview() {
       )
   }
   if (dependencyError) issue('依赖读取失败', dependencyError)
+  else if (!demo && cached == null) issue('缓存状态未上报', '未收到镜像缓存记录，请刷新核对。')
   else if (!demo && !cached)
     issue(
       isLxc() ? '按需准备 rootfs' : '准备系统镜像',
@@ -523,11 +544,12 @@ function renderMoveChecklist(artifacts) {
   $('#lxc-migration').hidden = !isLxc()
   if (!isLxc()) return
   const { report, demo } = info
-  const { required, passed, missing, pending } = requiredChecks(report?.checks || [])
+  const { required, passed, missing, pending } = requiredChecks(currentChecks(report))
   const arch = typeof report?.arch === 'string' && /^[a-z0-9_-]{1,16}$/.test(report.arch)
     ? report.arch : '未上报'
-  const summary = required.length ? passed.length + ' / ' + required.length + ' 项通过' : '未上报'
-  const ovs = snapshot.bridgeError ? '读取失败' : bridges.length + ' 个可见'
+  const summary = passed.length ? passed.length + ' / ' + required.length + ' 项通过'
+    : missing.length ? '未通过' : pending ? '待核实' : '未上报'
+  const ovs = snapshot.bridgeError ? '读取失败' : bridges.length ? bridges.length + ' 个可见' : '未检出'
   $('#move-scope').textContent = (demo ? '演示模式，不核实真实设备。' : '这里只核对本机。') +
     '飞牛面板暂不支持上传、导出或恢复 LXC 迁移包，也不能执行离线迁移。'
   facts('#move-host', [
@@ -725,13 +747,22 @@ function canRefreshDashboard() {
     !transfers.busy && !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
     !entries.some((row) => row.config.trialUntil)
 }
+function markOutdated() {
+  $('#freshness').hidden = false
+  if ($('#verdict').classList.contains('good')) {
+    metric('#verdict', '待刷新', 'badge wait')
+    metric('#summary', '上次预检结果')
+    $('.gauge').setAttribute('hidden', '')
+  }
+}
 function scheduleDashboard() {
   clearTimeout(dashboardTimer)
   if (!key || !snapshot || snapshot.stale || document.hidden || $('#refresh').disabled) return
   const age = snapshotAge()
   if (age >= 2 * minute) {
     $('#freshness').textContent = '这份数据已超过 2 分钟。请先刷新，再核对网络或实例状态。'
-    $('#freshness').hidden = false
+    markOutdated()
+    metric('#service', '待刷新', 'wait dot')
   }
   if (automatic.checked && !$('#auto-label').hidden) {
     // While a modal, a job or a trial is active, only reconsider locally.
@@ -773,10 +804,12 @@ async function load(background = false) {
         (a.status === 'fulfilled' && !Array.isArray(a.value)) ||
         (i.status === 'fulfilled' && !Array.isArray(i.value?.instances)))
       throw new Error('管理器列表数据不完整，请刷新核实。')
+    const bridgeError = b.status === 'rejected' ? b.reason.message
+      : b.value == null ? '未收到 OVS 网桥列表，请刷新核实。' : ''
     // A transient failure should not erase previously available data. On a
     // manual refresh, unavailable probes are reported individually as usual.
     if (background && (
-      (!snapshot.bridgeError && b.status === 'rejected') ||
+      (!snapshot.bridgeError && bridgeError) ||
       (!snapshot.dependencyError && a.status === 'rejected') ||
       (!snapshot.instanceError && (i.status === 'rejected' || i.value.warning))
     )) throw new Error('部分数据未能重新读取。')
@@ -784,13 +817,15 @@ async function load(background = false) {
     info = status
     bridges = b.status === 'fulfilled' ? b.value || [] : []
     const artifacts = a.status === 'fulfilled' ? a.value || [] : []
+    const images = artifacts.filter((v) => v.kind === (isLxc() ? 'rootfs' : 'image'))
     snapshot = {
       sampled,
-      bridgeError: b.status === 'rejected' ? b.reason.message : '',
+      bridgeError,
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
       archives: transfers.readIndex(e.value),
-      cached: artifacts.filter((v) => v.cached && v.kind === (isLxc() ? 'rootfs' : 'image')).length
+      cached: images.length && images.every((v) => typeof v.cached === 'boolean')
+        ? images.filter((v) => v.cached).length : null
     }
     chooseBridges()
     renderStatus()
@@ -813,7 +848,7 @@ async function load(background = false) {
       const prior = Number.isFinite(stamp) ? timeFormat.format(stamp) + ' 采集的' : '上次的'
       $('#freshness').textContent = (paused ? '自动刷新已暂停。' : '') +
         '以下为' + prior + '数据，当前状态未确认。请手动刷新。'
-      $('#freshness').hidden = false
+      markOutdated()
       renderTrials()
       metric('#observed', '刷新失败', 'wait')
       metric('#service', '未确认', 'wait dot')
@@ -1144,6 +1179,9 @@ onForm('#loginform', async () => {
   }
   key = candidate
   field.disabled = true
+  const title = $('#login-title')
+  const prompt = title.textContent
+  title.textContent = '正在读取状态'
   try {
     await load()
     if (!key) return
@@ -1158,6 +1196,7 @@ onForm('#loginform', async () => {
     key = ''
     throw e
   } finally {
+    title.textContent = prompt
     field.disabled = false
     if (!key) field.focus({ preventScroll: true })
   }

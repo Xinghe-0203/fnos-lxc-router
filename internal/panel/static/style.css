@@ -403,7 +403,7 @@ main {
   transform: rotate(-90deg);
 }
 #passed-arc {
-  stroke: var(--good);
+  stroke: currentColor;
 }
 .good {
   color: var(--good);
