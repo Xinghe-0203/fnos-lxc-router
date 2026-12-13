@@ -254,6 +254,87 @@ def probe_label(page, report):
     return "待核实" if checks else "未上报"
 
 
+def check_package_cache(page, data):
+    # Reuse the entirely synthetic GET-only dashboard. A file on the host
+    # cannot prove guest installation, execution, or even current integrity.
+    ipk, apk = packages = [
+        {"id": "openclash-" + fmt, "kind": "package", "name": "OpenClash " + fmt,
+         "format": fmt, "version": "fixture", "url": "https://fixture.invalid/" + fmt,
+         "cached": fmt == "ipk", "size": 2048} for fmt in ("ipk", "apk")
+    ]
+    data["dependencies"] = packages
+    summary = page.locator("#file-state")
+    cache = page.locator("#move-cache")
+    package_state = summary.locator('dt:has-text("OpenClash 缓存") + dd')
+    labels = page.locator("#artifacts [data-cache-state]")
+    downloads = page.locator("#artifacts [data-download]")
+    refresh(page)
+    expect(package_state).to_have_text("仅 IPK")
+    expect(summary).to_contain_text("插件安装与运行未探测")
+    expect(page.locator("#verdict")).to_have_text("必要项通过")
+    expect(cache.locator("dd")).to_have_text(["未上报", "未上报", "已缓存 · 2,048 B", "未见缓存"])
+    page.locator(".files button").click()
+    expect(labels).to_have_text(["已缓存", "未见缓存"])
+    expect(page.locator("#artifacts .good")).to_have_count(0)
+    expect(downloads).to_have_count(1)
+    expect(downloads).to_have_attribute("data-download", "openclash-apk")
+    expect(downloads).to_be_enabled()
+    details = page.locator("#artifacts details").first
+    details.locator("summary").press("Enter")
+    page.clock.fast_forward(121000)
+    expect(details.locator("summary")).to_be_focused()
+    expect(details.locator("dl")).to_be_visible()
+    expect(labels).to_have_text(["待刷新", "待刷新"])
+    expect(package_state).to_have_text("待刷新")
+    expect(cache.locator("dd")).to_have_text(["待刷新"] * 4)
+    expect(downloads).to_be_disabled()
+    refresh(page)
+    expect(downloads).to_be_enabled()
+
+    apk["cached"] = True
+    refresh(page)
+    expect(package_state).to_have_text("IPK、APK")
+    expect(downloads).to_have_count(0)
+    expect(summary).to_contain_text("插件安装与运行未探测")
+    # Only an explicit false supports offering a download.
+    del apk["cached"]
+    refresh(page)
+    expect(package_state).to_have_text("部分未上报")
+    expect(labels).to_have_text(["已缓存", "未上报"])
+    expect(downloads).to_have_count(0)
+    ipk["cached"] = "false"
+    refresh(page)
+    expect(labels).to_have_text(["未上报", "未上报"])
+    expect(package_state).to_have_text("未上报")
+    expect(cache.locator("dd")).to_have_text(["未上报"] * 4)
+    expect(downloads).to_have_count(0)
+    data["dependencies"] = 503
+    refresh(page)
+    expect(package_state).to_have_text("读取失败")
+    expect(cache.locator("dd")).to_have_text(["读取失败"] * 4)
+    expect(downloads).to_have_count(0)
+
+    data["dependencies"] = packages
+    ipk["cached"], apk["cached"] = False, True
+    refresh(page)
+    expect(package_state).to_have_text("仅 APK")
+    page.route("**/api/v1/status", fail_read, times=1)
+    refresh(page)
+    expect(labels).to_have_text(["待刷新", "待刷新"])
+    expect(package_state).to_have_text("待刷新")
+    expect(downloads).to_be_disabled()
+    refresh(page)
+    expect(downloads).to_be_enabled()
+    page.route("**/api/v1/dependencies", lambda r: r.fulfill(status=403, body="fixture-only"), times=1)
+    page.locator("#refresh").click()
+    expect(page.locator("#notice.error")).to_contain_text("管理员权限")
+    expect(page.locator("#workspace")).to_be_hidden()
+    for el in (summary, cache, page.locator("#artifacts")):
+        expect(el).to_be_empty()
+    data["dependencies"] = []
+    unlock(page, "synthetic-dashboard-fixture-only-123")
+
+
 def check_readouts(page):
     # Only the page shell is real. No request to the manager is needed here,
     # including when exercising responses shaped like KVM live mode.
@@ -286,6 +367,7 @@ def check_readouts(page):
     expect(page.locator(".gauge")).to_be_hidden()
     refresh(page)
     expect(page.locator("#freshness")).to_be_hidden()
+    check_package_cache(page, data)
     data["bridges"] = 503
     refresh(page)
     expect(page.locator("#bridge-count")).to_have_text("读取失败")

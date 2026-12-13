@@ -39,8 +39,11 @@ go build -trimpath -o ./dist/openclash-check ./cmd/openclash-check
 
 ## 如何解读结果
 
+报告中的 `scope: offline-inventory-only` 表示只核对离线清单。面板的[“已缓存”](../../internal/downloads/README.md#故障与维护)只说明文件存在且大小符合要求；本工具另行核对插件包的摘要和声明。两者都不能证明插件已安装、核心已启动、订阅能更新或流量能转发。
+
 - `verifiedArtifact` 只说明缓存中的插件字节与固定摘要、名称、版本、格式、架构和依赖声明相符。IPK 从两层 gzip/tar 中读取 `control`；APK 从 `ADBd` 中读取 [ADB 元数据](https://github.com/alpinelinux/apk-tools/blob/master/src/apk_adb.h)。解析器只针对这两个已核对的文件。
-- `missingDeclared` 与 `missingFirewall4` 只按准确包名核对。读取 `/usr/lib/opkg/status` 或 `/lib/apk/db/installed`，不把文件名、依赖文本或虚拟提供项当作已装包。遇到双数据库、重复记录、异常状态或不匹配的架构会停止。
+- `missingDeclared` 列出插件直接声明的缺项，`missingFirewall4` 列出 Firewall4 清单的缺项。**统计时按包名去重，不要把两个数组的长度相加。** 对每份样本，两个数组都只有 `ruby` 和 `ruby-yaml`，合计缺 2 个包名。另有 9 个间接缺项来自[独立索引核对](ruby.zh-CN.md)，不在这两个数组中。
+- 工具从 `/usr/lib/opkg/status` 或 `/lib/apk/db/installed` 读取记录，按完整包名比对，不把文件名、依赖文本或虚拟提供项当作已装包。遇到双数据库、重复记录、异常状态或不匹配的架构会停止。
 - `openClashRecord`、`mihomoRecord` 均为 `false`，表示两份来宾数据库中没有相应包名。它们不是核心文件或进程探测。独立检查两个插件的文件清单，也未找到上游约定的 `/etc/openclash/core/clash_meta`。断网且未另外备好可信核心和依赖时，首次使用应停在核验阶段，不要将“已缓存”显示成“已启动”。
 - `guestKernelPackageVersion` 来自来宾的 `kernel` 包。LXC 共享 fnOS 内核，来宾中的 `kmod-tun`、`kmod-inet-diag`、`kmod-nft-tproxy` 记录无法证明宿主具备对应能力。勿将来宾模块加载到宿主。`notChecked` 列出本次没有验证的项目。
 

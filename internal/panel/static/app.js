@@ -419,10 +419,38 @@ function renderAddresses() {
 function completedExports() {
   return [...jobs.values()].filter((j) => j.kind === 'export' && j.status === 'done')
 }
+// The catalog only reports file presence. Neither the installer nor a
+// healthy manager tells us what is installed or running inside a guest.
+function cacheIssue() {
+  if (info.demo) return '未核实'
+  if (snapshot.outdated) return '待刷新'
+  return snapshot.dependencyError ? '读取失败' : ''
+}
+function cacheLabel(file, withSize = false) {
+  const issue = cacheIssue()
+  if (issue) return issue
+  if (file?.cached === false) return '未见缓存'
+  if (file?.cached !== true) return '未上报'
+  return ['已缓存', withSize && transfers.sizeLabel(file.size)].filter(Boolean).join(' · ')
+}
+function openClashCache() {
+  const ipk = snapshot.files.get('openclash-ipk')?.cached
+  const apk = snapshot.files.get('openclash-apk')?.cached
+  if (typeof ipk !== 'boolean' || typeof apk !== 'boolean')
+    return typeof ipk === 'boolean' || typeof apk === 'boolean' ? '部分未上报' : '未上报'
+  if (ipk && apk) return 'IPK、APK'
+  if (ipk || apk) return ipk ? '仅 IPK' : '仅 APK'
+  return '未见缓存'
+}
 function fileState() {
   if (!snapshot) return
-  const rows = [[isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
-    snapshot.dependencyError ? '读取失败' : snapshot.cached == null ? '未上报' : snapshot.cached + ' 个']]
+  const issue = cacheIssue()
+  const rows = [
+    [isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
+      issue || (snapshot.cached == null ? '未上报' : snapshot.cached + ' 个')],
+    ['OpenClash 缓存', issue || openClashCache()],
+    ['插件安装与运行', '未探测']
+  ]
   if (hasArchives()) {
     const count = completedExports().length, index = snapshot.archives
     rows.push(['本次会话', count ? (info.demo ? '模拟 · ' : '') + count + ' 个导出包' : '未记录导出包'],
@@ -539,7 +567,7 @@ function overview() {
 
 // Only the existing local snapshot is available. Do not infer portability
 // from a cached installer or include host details, addresses or file paths.
-function renderMoveChecklist(artifacts) {
+function renderMoveChecklist() {
   $('#kvm-migration').hidden = isLxc()
   $('#lxc-migration').hidden = !isLxc()
   if (!isLxc()) return
@@ -566,14 +594,11 @@ function renderMoveChecklist(artifacts) {
     demo ? '模拟结果不能代表本机或目标机的实际条件。' : (gaps ? gaps + '。' : '') + hint,
     !demo && (gaps || limited) ? 'caption wait' : 'caption')
 
-  function cached(id) {
-    if (demo) return '未核实'
-    if (snapshot.dependencyError) return '读取失败'
-    const file = artifacts.find((item) => item.id === id)
-    if (file?.cached === false) return '未见缓存'
-    if (file?.cached !== true) return '未上报'
-    return ['已缓存', transfers.sizeLabel(file.size)].filter(Boolean).join(' · ')
-  }
+  renderMoveCache()
+}
+function renderMoveCache() {
+  if (!isLxc()) return
+  const cached = (id) => cacheLabel(snapshot.files.get(id), true)
   facts('#move-cache', [
     ['OpenWrt rootfs', cached('openwrt-rootfs-x86-64')],
     ['自备 rootfs', cached('local-rootfs-x86-64')],
@@ -662,11 +687,13 @@ function updateDownloadButtons() {
     if (job.kind === 'download' && job.status === 'running') pending.add(job.artifact)
   for (const control of $$('#artifacts [data-download]')) {
     const busy = pending.has(control.dataset.download)
-    control.disabled = busy || snapshot.stale === true
+    control.disabled = busy || snapshot.stale === true || snapshot.outdated === true
     control.textContent = busy ? '处理中' : '下载'
   }
 }
 async function downloadArtifact(a) {
+  if (!snapshot || snapshot.outdated || snapshot.stale || snapshotAge() >= 2 * minute)
+    throw new Error('缓存状态待核实，请刷新后再下载。')
   const current = session
   queued.add(a.id)
   updateDownloadButtons()
@@ -682,7 +709,7 @@ async function downloadArtifact(a) {
 }
 function artifactRow(a, expanded) {
   const actions = []
-  if (a.url && !a.cached && !info.demo) {
+  if (a.url && a.cached === false && !info.demo) {
     const ctl = button('下载', () => downloadArtifact(a))
     ctl.dataset.download = a.id
     ctl.setAttribute('aria-label', '下载 ' + a.name + ' ' + a.version)
@@ -691,11 +718,17 @@ function artifactRow(a, expanded) {
   // These are catalog pins or previously recorded metadata, not a new
   // verification. Never follow a URL or fetch a digest from the browser.
   const size = transfers.sizeLabel(a.size)
-  const state = a.cached ? '已缓存' : a.url ? (info.demo ? '不下载' : '') : '本地导入'
   const row = item(a.name, null, actions)
   const caption = row.querySelector('.caption')
-  for (const value of [a.version, a.format, a.arch, size, state].filter(Boolean))
-    caption.append(node('span', value, a.cached && value === state ? 'good' : ''))
+  for (const value of [a.version, a.format, a.arch, size].filter(Boolean))
+    caption.append(node('span', value))
+  if (info.demo || (!a.url && a.cached === false)) {
+    caption.append(node('span', a.url ? '不下载' : '本地导入'))
+  } else {
+    const state = node('span', cacheLabel(a), a.cached === true ? 'info' : '')
+    state.dataset.cacheState = ''
+    caption.append(state)
+  }
   if (!a.url && !a.sha256) return row
   const detail = node('details')
   detail.dataset.artifact = a.id
@@ -714,7 +747,7 @@ function artifactRow(a, expanded) {
   return row
 }
 function renderArtifacts(all) {
-  const pick = all.filter((a) => a.cached && (isLxc() ? a.kind === 'rootfs' : a.kind === 'image'))
+  const pick = all.filter((a) => a.cached === true && (isLxc() ? a.kind === 'rootfs' : a.kind === 'image'))
   if (info.demo)
     pick.push({ id: isLxc() ? 'openwrt-rootfs-x86-64' : 'demo-image', name: '演示镜像（无实际下载）' })
   setChoices(
@@ -749,6 +782,18 @@ function canRefreshDashboard() {
 }
 function markOutdated() {
   $('#freshness').hidden = false
+  if (!snapshot.outdated) {
+    snapshot.outdated = true
+    fileState()
+    renderMoveCache()
+    // Keep focus and open digest disclosures intact while expiring the
+    // labels. A concurrent job update must not re-enable stale downloads.
+    for (const state of $$('#artifacts [data-cache-state]')) {
+      state.textContent = '待刷新'
+      state.className = 'wait'
+    }
+    updateDownloadButtons()
+  }
   if ($('#verdict').classList.contains('good')) {
     metric('#verdict', '待刷新', 'badge wait')
     metric('#summary', '上次预检结果')
@@ -760,7 +805,7 @@ function scheduleDashboard() {
   if (!key || !snapshot || snapshot.stale || document.hidden || $('#refresh').disabled) return
   const age = snapshotAge()
   if (age >= 2 * minute) {
-    $('#freshness').textContent = '这份数据已超过 2 分钟。请先刷新，再核对网络或实例状态。'
+    $('#freshness').textContent = '这份数据已超过 2 分钟。请先刷新，再核对缓存、网络或实例状态。'
     markOutdated()
     metric('#service', '待刷新', 'wait dot')
   }
@@ -820,6 +865,7 @@ async function load(background = false) {
     const images = artifacts.filter((v) => v.kind === (isLxc() ? 'rootfs' : 'image'))
     snapshot = {
       sampled,
+      files: new Map(artifacts.map((file) => [file.id, file])),
       bridgeError,
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
@@ -830,7 +876,7 @@ async function load(background = false) {
     chooseBridges()
     renderStatus()
     renderArtifacts(artifacts)
-    renderMoveChecklist(artifacts)
+    renderMoveChecklist()
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
     renderTrials()
     overview()
