@@ -211,6 +211,14 @@ def check_kvm(app):
     check(not app.api(f"instances/{new}/console-plan", {})["script"], "restore offered first-boot setup")
     check((instances / new / "disk0.raw").read_bytes() == disk.read_bytes() == marker,
           "demo disk bytes changed during export/import")
+    # Leave a second trial unconfirmed, then actually stop this manager process.
+    # The synthetic NIC disappears on exit, so no trial can survive in the next one.
+    app.api(action + "start", {})
+    app.api(action + "connect", {"dhcpDisabled": True, "addressChecked": True})
+    entries = app.api("instances")["instances"]
+    source = next(v for v in entries if v["config"]["id"] == old)
+    check(source["connected"] and source["config"].get("trialUntil"),
+          "expected an outstanding simulated trial before restart")
     return old, new
 
 
@@ -220,6 +228,17 @@ def check_restart(app, ids):
     check(all(v["state"] == "stopped" and not v["connected"] for v in views.values()),
           "unexpected state after restart")
     check(views[ids[1]]["config"]["hold"] == "network", "restore hold lost on restart")
+    check(not views[ids[0]]["config"].get("trialUntil"), "stale simulated trial after restart")
+    action = f"instances/{ids[0]}/"
+    app.api(action + "confirm", {}, 409)
+    app.api(action + "disconnect", {})  # must not invent a running state for a stopped demo
+    app.job(action + "export", {})
+    app.api(action + "start", {})
+    app.api(action + "connect", {"dhcpDisabled": True, "addressChecked": True})
+    app.api(action + "stop", {})  # pending trial is withdrawn before shutdown
+    for view in app.api("instances")["instances"]:
+        check(not view["connected"] and view["state"] == "stopped"
+              and not view["config"].get("trialUntil"), "trial left an inconsistent demo state")
 
 
 def main():
@@ -236,7 +255,7 @@ def main():
                     check(restarted.key == app.key, "key changed after manager restart")
                     check_restart(restarted, restored)
         detail = "access, assets, documented release pins, plans, blocked writes" if runtime == "lxc" else (
-            "trial link, damaged backup rejection, restored bytes, restart")
+            "trial link, damaged backup rejection, restored bytes, restart during trial")
         print(f"PASS: {runtime} demo only (loopback, temporary data): {detail}")
 
 

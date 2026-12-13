@@ -118,6 +118,16 @@ func NewServer(cfg Config) (*Server, error) {
 		s.write.Lock()
 		s.recoverTrials()
 		s.write.Unlock()
+	} else if cfg.Demo && cfg.Runtime == "kvm" {
+		// Demo connections exist only in memory. A persisted deadline after
+		// restart does not correspond to any link we can confirm or withdraw.
+		for _, x := range s.entries() {
+			if !x.TrialUntil.IsZero() {
+				if err := s.clearTrial(x); err != nil {
+					return nil, errors.New("无法清理上次模拟试接状态")
+				}
+			}
+		}
 	}
 	return s, nil
 }
@@ -590,6 +600,9 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 		defer s.mu.Unlock()
 		v := s.demoStates[x.ID]
 		v.ID, v.Bridge, v.MAC = x.ID, x.Bridge, x.MAC
+		if v.State == "" {
+			v.State = "stopped"
+		}
 		switch act {
 		case "start":
 			v.State, v.Connected = "running", false
@@ -751,27 +764,32 @@ func (s *Server) clearTrial(x Instance) error {
 	return s.save(x)
 }
 func (s *Server) arm(x Instance) {
-	s.watches[x.ID] = time.AfterFunc(time.Until(x.TrialUntil), func() {
-		s.write.Lock()
-		defer s.write.Unlock()
-		p, e := s.read(x.ID)
-		if e != nil || p.TrialUntil.IsZero() {
-			return
-		}
-		ctx, done := context.WithTimeout(context.Background(), 12*time.Second)
-		defer done()
-		if s.perform(ctx, p, "disconnect") == nil {
-			_ = s.clearTrial(p)
-		} else {
-			s.watches[p.ID] = time.AfterFunc(5*time.Second, func() {
-				s.write.Lock()
-				defer s.write.Unlock()
-				if q, e := s.read(p.ID); e == nil && !q.TrialUntil.IsZero() {
-					s.arm(q)
-				}
-			})
-		}
-	})
+	if old := s.watches[x.ID]; old != nil {
+		old.Stop()
+	}
+	s.watches[x.ID] = time.AfterFunc(time.Until(x.TrialUntil), func() { s.expireTrial(x) })
+}
+
+func (s *Server) expireTrial(x Instance) {
+	s.write.Lock()
+	defer s.write.Unlock()
+	p, e := s.read(x.ID)
+	if e != nil || p.TrialUntil.IsZero() || !p.TrialUntil.Equal(x.TrialUntil) {
+		return
+	}
+	ctx, done := context.WithTimeout(context.Background(), 12*time.Second)
+	defer done()
+	if s.perform(ctx, p, "disconnect") == nil {
+		_ = s.clearTrial(p)
+	} else {
+		s.watches[p.ID] = time.AfterFunc(5*time.Second, func() {
+			s.write.Lock()
+			defer s.write.Unlock()
+			if q, e := s.read(p.ID); e == nil && q.TrialUntil.Equal(p.TrialUntil) {
+				s.arm(q)
+			}
+		})
+	}
 }
 func (s *Server) recoverTrials() {
 	for _, x := range s.entries() {

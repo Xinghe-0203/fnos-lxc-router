@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,77 @@ func TestPreviewCannotCreateRealInstance(t *testing.T) {
 	x := runRequest(t, s, http.MethodPost, "/api/v1/instances", "{}", testKey)
 	if x.Code != 409 {
 		t.Fatalf("preview must refuse mutations, got %d", x.Code)
+	}
+}
+
+func demoTrialFixture(t *testing.T) (*Server, Instance) {
+	t.Helper()
+	s, err := NewServer(Config{Root: t.TempDir(), Key: testKey, Runtime: "kvm", Demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := Instance{ID: "router-demo", Name: "demo", Bridge: "ovs-demo-lan", TrialUntil: time.Now().Add(time.Minute)}
+	if err := os.Mkdir(s.instanceDir(x.ID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.save(x); err != nil {
+		t.Fatal(err)
+	}
+	return s, x
+}
+
+func TestDemoRestartClearsOnlySyntheticPendingTrial(t *testing.T) {
+	s, x := demoTrialFixture(t)
+	preview, err := NewServer(Config{Root: s.cfg.Root, Key: testKey, Runtime: "kvm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := preview.read(x.ID)
+	if err != nil || !old.TrialUntil.Equal(x.TrialUntil) {
+		t.Fatalf("non-demo preview changed the on-disk record: %v", err)
+	}
+	restarted, err := NewServer(s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean, err := restarted.read(x.ID)
+	if err != nil || !clean.TrialUntil.IsZero() || clean.Name != x.Name {
+		t.Fatalf("stale simulation was not cleared or config was lost: %v", err)
+	}
+	ctx := context.Background()
+	if err := restarted.perform(ctx, clean, "disconnect"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := restarted.current(ctx, x.ID)
+	if err != nil || state.State != "stopped" || state.Connected {
+		t.Fatalf("restart or uninitialized disconnect should leave it stopped, got %+v (%v)", state, err)
+	}
+}
+
+func TestStaleTrialCallbackCannotWithdrawNewTrial(t *testing.T) {
+	s, x := demoTrialFixture(t)
+	ctx := context.Background()
+	for _, action := range []string{"start", "connect"} {
+		if err := s.perform(ctx, x, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := x
+	next.TrialUntil = x.TrialUntil.Add(time.Minute)
+	if err := s.save(next); err != nil {
+		t.Fatal(err)
+	}
+	s.expireTrial(x)
+	current, err := s.current(ctx, x.ID)
+	record, readErr := s.read(x.ID)
+	if err != nil || readErr != nil || !current.Connected || !record.TrialUntil.Equal(next.TrialUntil) {
+		t.Fatalf("stale callback changed the newer trial: %+v", current)
+	}
+	s.expireTrial(next)
+	current, err = s.current(ctx, x.ID)
+	record, readErr = s.read(x.ID)
+	if err != nil || readErr != nil || current.Connected || !record.TrialUntil.IsZero() {
+		t.Fatalf("matching callback did not withdraw the trial: %+v", current)
 	}
 }
 
