@@ -49,6 +49,7 @@ type Instance struct {
 	Disks       int       `json:"disks"`
 	Hold        string    `json:"hold,omitempty"`
 	TrialUntil  time.Time `json:"trialUntil,omitzero"`
+	TrialID     string    `json:"trialId,omitempty"`
 }
 
 type Job struct {
@@ -127,7 +128,7 @@ func NewServer(cfg Config) (*Server, error) {
 		// Demo connections exist only in memory. A persisted deadline after
 		// restart does not correspond to any link we can confirm or withdraw.
 		for _, x := range s.entries() {
-			if !x.TrialUntil.IsZero() {
+			if !x.TrialUntil.IsZero() || x.TrialID != "" {
 				if err := s.clearTrial(x); err != nil {
 					return nil, errors.New("无法清理上次模拟试接状态")
 				}
@@ -519,6 +520,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 	x.Disks = 1
 	x.Hold = ""
 	x.TrialUntil = time.Time{}
+	x.TrialID = ""
 	if err := s.valid(r.Context(), x); err != nil {
 		failure(w, 400, err.Error())
 		return
@@ -647,8 +649,30 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 
 func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	id, act := r.PathValue("id"), r.PathValue("action")
+	var review struct{ Bridge, MAC string }
+	var preflight struct{ DHCPDisabled, AddressChecked bool }
+	var confirmation struct {
+		TrialID string `json:"trialId"`
+	}
+	var bodyErr error
+	// A slow request body must not hold the same lock as timed withdrawal.
+	// The authorization, fresh instance state and deadline still gate use.
+	if s.available() {
+		switch act {
+		case "review":
+			bodyErr = decode(w, r, &review)
+		case "connect":
+			bodyErr = decode(w, r, &preflight)
+		case "confirm":
+			bodyErr = decode(w, r, &confirmation)
+		}
+	}
 	s.write.Lock()
 	defer s.write.Unlock()
+	if r.Context().Err() != nil {
+		failure(w, 409, "请求已取消")
+		return
+	}
 	x, err := s.read(id)
 	if err != nil {
 		failure(w, 404, "实例不存在")
@@ -686,23 +710,20 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	case "review":
 		if !x.Imported || x.Hold != "network" {
 			err = errors.New("该实例无法在首版映射")
+		} else if bodyErr != nil {
+			err = bodyErr
 		} else {
-			var v struct{ Bridge, MAC string }
-			if e := decode(w, r, &v); e != nil {
+			x.Bridge = review.Bridge
+			if strings.TrimSpace(review.MAC) != "" {
+				x.MAC = strings.ToLower(strings.TrimSpace(review.MAC))
+			}
+			if e := s.valid(ctx, x); e != nil {
+				err = e
+			} else if e = s.define(ctx, x); e != nil {
 				err = e
 			} else {
-				x.Bridge = v.Bridge
-				if strings.TrimSpace(v.MAC) != "" {
-					x.MAC = strings.ToLower(strings.TrimSpace(v.MAC))
-				}
-				if e = s.valid(ctx, x); e != nil {
-					err = e
-				} else if e = s.define(ctx, x); e != nil {
-					err = e
-				} else {
-					x.Hold = ""
-					err = s.save(x)
-				}
+				x.Hold = ""
+				err = s.save(x)
 			}
 		}
 	case "start":
@@ -740,23 +761,26 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("仅可试接正在运行且当前断网的实例")
 			break
 		}
-		var v struct{ DHCPDisabled, AddressChecked bool }
-		if e := decode(w, r, &v); e != nil || !v.DHCPDisabled || !v.AddressChecked {
+		if bodyErr != nil || !preflight.DHCPDisabled || !preflight.AddressChecked {
 			err = errors.New("先在来宾控制台核对 DHCP 已停、地址无冲突")
 			break
 		}
 		x.TrialUntil = time.Now().Add(75 * time.Second)
+		x.TrialID = randID(12)
 		if err = s.save(x); err == nil {
 			s.arm(x)
 			err = s.perform(ctx, x, act)
 		}
 	case "confirm":
-		if x.TrialUntil.IsZero() || time.Now().After(x.TrialUntil) {
+		if !time.Now().Before(x.TrialUntil) {
 			err = errors.New("没有有效的网络试接")
-		} else if st, e := s.current(ctx, id); e != nil || !st.Connected {
-			err = errors.New("未检测到网卡接入，不可确认保留")
+		} else if bodyErr != nil || x.TrialID == "" || x.TrialID != confirmation.TrialID {
+			err = errors.New("试接记录已变化，请刷新后核对")
+		} else if st, e := s.current(ctx, id); e != nil || st.State != "running" ||
+			!st.Connected || st.Bridge != x.Bridge || !strings.EqualFold(st.MAC, x.MAC) {
+			err = errors.New("未能确认此实例的网卡已接入，不可保留")
 		} else {
-			err = s.clearTrial(x)
+			err = s.keepTrial(ctx, x)
 		}
 	default:
 		failure(w, 404, "未知操作")
@@ -768,42 +792,111 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, map[string]bool{"ok": true})
 }
-func (s *Server) clearTrial(x Instance) error {
-	if t := s.watches[x.ID]; t != nil {
-		t.Stop()
-		delete(s.watches, x.ID)
+
+// Status lookup may have spent the rest of the trial while holding write.
+// Do not cancel a queued withdrawal for a late or abandoned confirmation.
+func (s *Server) keepTrial(ctx context.Context, x Instance) error {
+	if ctx.Err() != nil || !time.Now().Before(x.TrialUntil) {
+		return errors.New("确认已失效，保留自动撤回")
 	}
-	x.TrialUntil = time.Time{}
-	return s.save(x)
-}
-func (s *Server) arm(x Instance) {
-	if old := s.watches[x.ID]; old != nil {
-		old.Stop()
-	}
-	s.watches[x.ID] = time.AfterFunc(time.Until(x.TrialUntil), func() { s.expireTrial(x) })
+	return s.clearTrial(x)
 }
 
-func (s *Server) expireTrial(x Instance) {
-	s.write.Lock()
-	defer s.write.Unlock()
-	p, e := s.read(x.ID)
-	if e != nil || p.TrialUntil.IsZero() || !p.TrialUntil.Equal(x.TrialUntil) {
+func (s *Server) stopTrialWatch(id string) {
+	if t := s.watches[id]; t != nil {
+		t.Stop()
+		delete(s.watches, id)
+	}
+}
+
+func (s *Server) clearTrial(x Instance) error {
+	x.TrialUntil = time.Time{}
+	x.TrialID = ""
+	// Keep the live watchdog until the replacement manifest was published.
+	if err := s.save(x); err != nil {
+		return err
+	}
+	s.stopTrialWatch(x.ID)
+	return nil
+}
+
+// arm and timer callbacks serialize on write, including timer publication
+// for deadlines that already expired while the manager was stopped.
+func (s *Server) arm(x Instance) {
+	s.stopTrialWatch(x.ID)
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(x.TrialUntil), func() {
+		s.write.Lock()
+		defer s.write.Unlock()
+		s.trialFired(x, timer, s.expireTrial)
+	})
+	s.watches[x.ID] = timer
+}
+
+// Stop cannot recall a callback already waiting for write. Check timer
+// identity before even reading the manifest: an unreadable new generation
+// must never get its watchdog replaced by an old retry.
+func (s *Server) trialFired(x Instance, timer *time.Timer, reconcile func(Instance) error) {
+	if timer == nil || s.watches[x.ID] != timer {
 		return
+	}
+	err := reconcile(x)
+	if s.watches[x.ID] != timer {
+		return
+	}
+	if err != nil {
+		// A single bounded-rate retry, not an immediate reset to a past time.
+		// Each attempt starts with a fresh manifest and ownership check.
+		timer.Reset(5 * time.Second)
+	} else {
+		s.stopTrialWatch(x.ID)
+	}
+}
+
+func sameTrial(a, b Instance) bool {
+	return a.ID == b.ID && a.TrialID == b.TrialID &&
+		!a.TrialUntil.IsZero() && a.TrialUntil.Equal(b.TrialUntil)
+}
+
+// Called under write. The timer snapshot is a comparison key only.
+func (s *Server) expireTrial(x Instance) error {
+	p, e := s.read(x.ID)
+	if e != nil || !sameTrial(p, x) {
+		return e
+	}
+	if p.Hold != "" || p.Bridge != x.Bridge || !strings.EqualFold(p.MAC, x.MAC) {
+		return errors.New("试接接口记录不匹配，等待复查")
 	}
 	ctx, done := context.WithTimeout(context.Background(), 12*time.Second)
 	defer done()
-	if s.perform(ctx, p, "disconnect") == nil {
-		_ = s.clearTrial(p)
-	} else {
-		s.watches[p.ID] = time.AfterFunc(5*time.Second, func() {
-			s.write.Lock()
-			defer s.write.Unlock()
-			if q, e := s.read(p.ID); e == nil && q.TrialUntil.Equal(p.TrialUntil) {
-				s.arm(q)
-			}
-		})
+	switch {
+	case s.cfg.Demo:
+		st, err := s.current(ctx, p.ID)
+		if err != nil || st.ID != p.ID || st.Bridge != p.Bridge || !strings.EqualFold(st.MAC, p.MAC) {
+			return errors.New("模拟接口归属不明")
+		}
+		if st.Connected {
+			e = s.perform(ctx, p, "disconnect")
+		}
+	case s.cfg.Live && s.cfg.Runtime == "kvm":
+		e = s.vm.WithdrawTrial(ctx, p.ID, p.Bridge, p.MAC)
+	default:
+		return errors.New("预览模式禁止调整网络")
 	}
+	if e != nil {
+		return e
+	}
+	// Even after a successful disconnect, never overwrite a different trial.
+	q, e := s.read(x.ID)
+	if e != nil || !sameTrial(q, x) {
+		return e
+	}
+	if q.Hold != "" || q.Bridge != p.Bridge || !strings.EqualFold(q.MAC, p.MAC) {
+		return errors.New("试接接口记录已变化，等待复查")
+	}
+	return s.clearTrial(q)
 }
+
 func (s *Server) recoverTrials() {
 	for _, x := range s.entries() {
 		if !x.TrialUntil.IsZero() {
@@ -922,6 +1015,7 @@ func (s *Server) importInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID, x.Imported, x.Hold, x.TrialUntil = id, true, "network", time.Time{}
+	x.TrialID = ""
 	x.Disks = 0
 	for _, f := range m.Files {
 		if strings.HasPrefix(f.Name, "disk") {

@@ -1116,9 +1116,24 @@ def check_jobs(page, output):
     assert not any(url.endswith("/connect") for url in posts)
     for check in page.locator("#modalBody input").all():
         check.check()
+
+    def legacy_view(route):
+        data = route.fetch().json()
+        for row in data["instances"]:
+            row["config"].pop("trialId", None)
+        route.fulfill(json=data)
+
+    page.route("**/api/v1/instances", legacy_view, times=1)
     action("试接 75 秒").click()
     expect(page.locator("#trial-banner")).to_contain_text("剩余约")
-    action("确认保留").click()
+    expect(page.locator("#trial-banner")).to_contain_text("旧试接不可确认")
+    expect(action("确认保留")).to_have_count(0)
+    assert not any(url.endswith("/confirm") for url in posts)
+    refresh(page)
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/confirm")) as confirmed:
+        action("确认保留").click()
+    payload = confirmed.value.post_data_json
+    assert set(payload) == {"trialId"} and re.fullmatch(r"[a-f0-9]{24}", payload["trialId"])
     expect(page.locator("#trial-banner")).to_be_hidden()
     action("断开网卡").click()
     action("关机").click()

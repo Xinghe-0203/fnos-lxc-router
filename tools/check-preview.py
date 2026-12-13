@@ -96,6 +96,9 @@ class Demo:
         one, = self.api("instances")["instances"]
         check(one["state"] == state and one["connected"] is connected
               and bool(one["config"].get("trialUntil")) is trial, "unexpected instance state")
+        trial_id = one["config"].get("trialId", "")
+        check(bool(re.fullmatch(r"[a-f0-9]{24}", trial_id)) if trial else not trial_id,
+              "invalid trial ID or ID left after trial")
         return one["config"]
 
     def job(self, path, body):
@@ -222,9 +225,19 @@ def check_kvm(app):
     app.only_instance("running")
     app.api(action + "export", {}, 409)
     app.api(action + "connect", {}, 409)
-    app.api(action + "connect", {"dhcpDisabled": True, "addressChecked": True})
+    checks = {"dhcpDisabled": True, "addressChecked": True}
+    app.api(action + "connect", checks)
+    first = app.only_instance("running", connected=True, trial=True)["trialId"]
+    app.api(action + "disconnect", {})
+    app.only_instance("running")
+    app.api(action + "connect", checks)
+    second = app.only_instance("running", connected=True, trial=True)["trialId"]
+    check(first != second, "trial ID was reused")
+    app.api(action + "confirm", {"trialId": first}, 409)
+    app.api(action + "confirm", {"trialId": "not-a-trial"}, 409)
+    app.api(action + "confirm", {}, 409)
     app.only_instance("running", connected=True, trial=True)
-    app.api(action + "confirm", {})
+    app.api(action + "confirm", {"trialId": second})
     app.only_instance("running", connected=True)
     app.api(action + "disconnect", {})
     app.only_instance("running")
@@ -268,7 +281,8 @@ def check_restart(app, ids):
     check(all(v["state"] == "stopped" and not v["connected"] for v in views.values()),
           "unexpected state after restart")
     check(views[ids[1]]["config"]["hold"] == "network", "restore hold lost on restart")
-    check(not views[ids[0]]["config"].get("trialUntil"), "stale simulated trial after restart")
+    check(not views[ids[0]]["config"].get("trialUntil")
+          and not views[ids[0]]["config"].get("trialId"), "stale simulated trial after restart")
     action = f"instances/{ids[0]}/"
     app.api(action + "confirm", {}, 409)
     app.api(action + "disconnect", {})  # must not invent a running state for a stopped demo
@@ -278,7 +292,8 @@ def check_restart(app, ids):
     app.api(action + "stop", {})  # pending trial is withdrawn before shutdown
     for view in app.api("instances")["instances"]:
         check(not view["connected"] and view["state"] == "stopped"
-              and not view["config"].get("trialUntil"), "trial left an inconsistent demo state")
+              and not view["config"].get("trialUntil") and not view["config"].get("trialId"),
+              "trial left an inconsistent demo state")
 
 
 def manager_sample(app):

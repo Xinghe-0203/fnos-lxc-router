@@ -875,7 +875,7 @@ function renderInstances(rows) {
           button('关机', () => act(c, 'stop')),
           button('控制台说明', () => consolePlan(c))
         )
-        if (connected && c.trialUntil && trialSeconds(c) > 0) {
+        if (connected && validTrialId(c) && trialSeconds(c) > 0) {
           const confirm = button('确认保留', () => act(c, 'confirm'), 'primary')
           confirm.dataset.confirm = c.id
           actions.push(confirm)
@@ -900,6 +900,9 @@ function renderInstances(rows) {
 // Show a countdown against the manager's clock, not the user's local time.
 // Only the server can withdraw the NIC. Expiry here triggers a read, not a POST.
 let trialTimer
+function validTrialId(config) {
+  return typeof config.trialId === 'string' && /^[a-f0-9]{24}$/.test(config.trialId)
+}
 function trialSeconds(config) {
   const remaining = Date.parse(config.trialUntil) - snapshot.sampled.server - snapshotAge()
   return Number.isFinite(remaining) ? Math.max(0, Math.ceil(remaining / 1000)) : null
@@ -930,7 +933,8 @@ function renderTrials() {
       } else if (seconds > 0) {
         counting.add(config.id)
         text.textContent = (connected ? '' : '网卡未接入，仍有试接记录。') +
-          '剩余约 ' + seconds + ' 秒，未确认将尝试断开网卡。'
+          '剩余约 ' + seconds + ' 秒，未确认将尝试断开网卡。' +
+          (validTrialId(config) ? '' : '旧试接不可确认，请先断开或等待撤回。')
       } else {
         if (counting.delete(config.id)) expired = true
         if (confirm) confirm.disabled = true
@@ -948,8 +952,13 @@ function renderTrials() {
 }
 async function act(c, action, value) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
-  if (action === 'confirm' && !(trialSeconds(c) > 0))
-    throw new Error('试接时间已过或无法核实，请先刷新。')
+  if (action === 'confirm') {
+    const current = entries.find((e) => e.config.id === c.id)
+    if (!validTrialId(c) || !(trialSeconds(c) > 0) || snapshot.instanceError ||
+        !current?.connected || current.config.trialId !== c.trialId)
+      throw new Error('这次试接已到期或状态已变化，请刷新后核对。')
+    value = { trialId: c.trialId }
+  }
   const result = await post('instances/' + c.id + '/' + action, value)
   if (result?.ok !== true) throw new Error('操作结果未确认，请刷新核对，不要直接重复操作。')
   $('#modal').close()

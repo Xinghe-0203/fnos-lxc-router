@@ -257,6 +257,38 @@ func (m *Manager) link(ctx context.Context, id string, up bool) error {
 	if e != nil {
 		return e
 	}
+	return m.linkRecord(ctx, r, up)
+}
+
+// WithdrawTrial checks only the trial's owned NIC. A failed command or an
+// unverified result must leave the watchdog armed. No fallback to persistent
+// updates, global enumeration, or the name of some other interface.
+func (m *Manager) WithdrawTrial(ctx context.Context, id, bridge, mac string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, err := m.load(id)
+	if err != nil {
+		return err
+	}
+	if bridge == "" || r.Bridge != bridge || !strings.EqualFold(r.MAC, mac) {
+		return errOwnership
+	}
+	if err = m.linkRecord(ctx, r, false); err != nil {
+		return err
+	}
+	after, err := m.status(ctx, r)
+	if err != nil {
+		return err
+	}
+	if after.Connected || after.State == "unknown" || after.State == "saved" {
+		return errors.New("未能确认试接网卡已断开")
+	}
+	return nil
+}
+
+// Caller holds m.mu, and r was read from the local owner record under it.
+func (m *Manager) linkRecord(ctx context.Context, r record, up bool) error {
+	var e error
 	state := "down"
 	if up {
 		if e = m.checkBridge(ctx, r.Bridge); e != nil {
