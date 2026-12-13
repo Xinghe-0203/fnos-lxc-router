@@ -306,9 +306,34 @@ def check_readouts(page):
     rows.append({"config": {"id": "one", "name": "甲"}, "state": "unknown"})
     refresh(page)
     expect(page.locator("#guest-note")).to_have_text("待核实 1")
-    rows.append({"config": {"id": "two", "name": "乙"}, "state": "running"})
+    rows.append({"config": {"id": "two", "name": "乙", "bridge": "test-lan"}, "state": "running"})
     refresh(page)
     expect(page.locator("#guest-note")).to_have_text("运行 1 · 待核实 1")
+
+    # A modal opened against a fresh observation must not submit it after
+    # expiry. A subsequent partial refresh must not make an unknown bridge usable.
+    navigate(page, "network")
+    def try_connect():
+        page.get_by_role("button", name="试接 OVS", exact=True).click()
+        for field in page.locator("#modalBody input").all():
+            field.check()
+
+    def blocked_connect():
+        page.get_by_role("button", name="试接 75 秒", exact=True).click()
+        expect(page.locator("#modalNotice")).to_contain_text("网桥或实例状态待核实")
+        assert set(calls) == {"GET"}
+        page.keyboard.press("Escape")
+        expect(page.locator("#modal")).to_be_hidden()
+
+    try_connect()
+    page.clock.fast_forward(121000)
+    blocked_connect()
+    data["bridges"] = 503
+    refresh(page)
+    try_connect()
+    blocked_connect()
+    data["bridges"] = ["test-lan"]
+    refresh(page)
     data["status"] = 503
     refresh(page)
     expect(page.locator("#freshness")).to_contain_text("当前状态未确认")

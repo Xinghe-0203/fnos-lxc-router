@@ -987,6 +987,13 @@ function renderTrials() {
 }
 async function act(c, action, value) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
+  if (action === 'connect' || action === 'review') {
+    const current = entries.find((e) => e.config.id === c.id)?.config
+    const target = action === 'review' ? value?.bridge : c.bridge
+    if (snapshotAge() >= 2 * minute || snapshot.bridgeError || snapshot.instanceError ||
+        !current || current.bridge !== c.bridge || current.mac !== c.mac || !bridges.includes(target))
+      throw new Error('网桥或实例状态待核实，请关闭弹窗并刷新后再操作。')
+  }
   if (action === 'confirm') {
     const current = entries.find((e) => e.config.id === c.id)
     if (!validTrialId(c) || !(trialSeconds(c) > 0) || snapshot.instanceError ||
