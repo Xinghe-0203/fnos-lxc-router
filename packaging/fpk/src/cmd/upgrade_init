@@ -1,7 +1,7 @@
 #!/bin/bash
 # Refuse a binary replacement while the manager is still running.
 if [[ ${wizard_confirm_backup:-} != BACKUP ||
-      ${wizard_confirm_upgrade_0_1_6:-} != UPDATE-0.1.6 ]]; then
+      ${wizard_confirm_upgrade_0_1_7:-} != UPDATE-0.1.7 ]]; then
     msg="请先备份并验证应用数据，在更新向导确认后再更新。"
     echo "$msg" >&2
     if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then

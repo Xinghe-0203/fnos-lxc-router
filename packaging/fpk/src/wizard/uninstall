@@ -8,11 +8,11 @@
       },
       {
         "type": "text",
-        "field": "wizard_confirm_remove_0_1_6",
-        "label": "确认无需保留数据或已独立备份，请输入 REMOVE-0.1.6",
+        "field": "wizard_confirm_remove_0_1_7",
+        "label": "确认无需保留数据或已独立备份，请输入 REMOVE-0.1.7",
         "rules": [
           { "required": true, "message": "未确认备份，请取消卸载。" },
-          { "pattern": "^REMOVE-0\\.1\\.6$", "message": "请输入本版本的卸载确认词。" }
+          { "pattern": "^REMOVE-0\\.1\\.7$", "message": "请输入本版本的卸载确认词。" }
         ]
       }
     ]
