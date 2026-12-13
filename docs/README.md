@@ -12,6 +12,7 @@
 | 选网桥、规划地址、判断哪些测试还没做 | [网络与验收](network-and-acceptance.zh-CN.md) |
 | 查看独立管理员命令、权限要求与操作结果不确定时的处置 | [Incus 离线验收工具](offline-incus.zh-CN.md) |
 | 了解尚未接到面板的 Incus 执行器与迁移库 | [离线生命周期](../internal/incuslocal/README.md) · [签名归档](../internal/lxcmigrate/README.md) |
+| 在 Linux 本地核对签名归档，不执行导入 | [router-verify 验包工具](../cmd/router-verify/README.md) |
 | 分清 rootfs、磁盘和迁移包，评估跨设备恢复 | [迁移说明](migration.md) |
 | 确认程序会读写什么、哪些权限不能下放 | [架构与数据范围](architecture.zh-CN.md) |
 | 从源码运行、验证接口或定位模块 | [开发、测试与 API](development.zh-CN.md) |

@@ -9,6 +9,8 @@
 | `Verified.Preflight`、`Verified.Restore` | 验证目标条件；明确同意后仅调用一次注入的离线导入适配器，复核返回的实例状态 | 不自动启动、联网、配置 NAS 或删除失败实例 |
 | `NativeCheck` | 为已关机、默认 lxcpath 下的单个受管独立 LXC 生成 `lxc-to-incus --dry-run` 参数 | 不实际转换。独立的 [lxc-copy](https://linuxcontainers.org/lxc/manpages/man1/lxc-copy.1.html) 本地克隆不是跨设备 Incus 备份 |
 
+只想在本地核验已收到的包：使用 [router-verify 只读验包工具](../../cmd/router-verify/README.md)，不需要 Incus、root 权限或目标宿主网络。
+
 ## 包里有哪些内容
 
 外层是**未加密的标准 tar**，格式标识 `fnos-router/incus-v1`，按顺序只允许三个普通文件：

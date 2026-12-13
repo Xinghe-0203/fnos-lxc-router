@@ -317,7 +317,11 @@ def check_cache(page):
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
     submit(gzip.compress(b"not a root filesystem"))
     expect(page.locator("#notice.error")).to_be_visible()
-    refresh(page)
+    with page.expect_response("**/api/v1/dependencies") as response:
+        refresh(page)
+    items = response.value.json()
+    original = next(item for item in items if item["id"] == "local-rootfs-x86-64")
+    assert original["cached"] and original["sha256"] == hashlib.sha256(archive.getvalue()).hexdigest()
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
 
 
@@ -346,7 +350,9 @@ def check_jobs(page, output):
     for check in page.locator("#modalBody input").all():
         check.check()
     action("试接 75 秒").click()
+    expect(page.locator("#trial-banner")).to_contain_text("剩余约")
     action("确认保留").click()
+    expect(page.locator("#trial-banner")).to_be_hidden()
     action("断开网卡").click()
     action("关机").click()
     # After repeated failures an explicit retry only re-reads the job.
@@ -364,7 +370,49 @@ def check_jobs(page, output):
     expect(action("保存到电脑")).to_be_visible()
 
 
-def run(binary, chromium, output, cache_fixture=False):
+def check_trials(page, output):
+    # Do not fast-forward the Go manager: its real 75-second watchdog must
+    # withdraw the simulated NIC even while the browser is on another tab.
+    def action(label):
+        return page.get_by_role("button", name=label, exact=True)
+
+    navigate(page, "network")
+    if not page.locator("#instances button").count():
+        page.select_option("#create [name=bridge]", "ovs-demo-test")
+        page.select_option("#create [name=imageId]", "demo-image")
+        page.select_option("#create [name=addressMode]", "dhcp")
+        page.locator("#create button").click()
+    posts = []
+    page.on("request", lambda req: posts.append(req.url) if req.method == "POST" else None)
+    # Simulate a client clock an hour ahead, leaving manager timestamps alone.
+    page.evaluate("() => { window.realNow = Date.now; Date.now = () => realNow() + 3600000 }")
+    try:
+        action("断网启动").click()
+        action("试接 OVS").click()
+        for check in page.locator("#modalBody input").all():
+            check.check()
+        action("试接 75 秒").click()
+        expect(action("确认保留")).to_be_visible()
+        navigate(page, "overview")
+        expect(page.locator("#trial-banner")).to_contain_text("剩余约")
+        capture(page, output, "kvm-demo-trial")
+        page.set_viewport_size({"width": 320, "height": 640})
+        assert page.evaluate("document.documentElement.scrollWidth") == 320
+        expect(page.locator("#trial-banner")).to_be_hidden(timeout=88000)
+        expect(page.locator("#addresses")).to_contain_text("网卡未接入")
+        assert sum(url.endswith("/connect") for url in posts) == 1
+        assert not any(url.endswith(("/disconnect", "/confirm")) for url in posts)
+        navigate(page, "network")
+        expect(action("试接 OVS")).to_be_visible()
+        expect(action("确认保留")).to_have_count(0)
+        action("关机").click()
+        expect(action("断网启动")).to_be_visible()
+    finally:
+        page.evaluate("() => { Date.now = window.realNow }")
+        page.set_viewport_size({"width": 1440, "height": 900})
+
+
+def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
     errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=chromium)
@@ -418,6 +466,8 @@ def run(binary, chromium, output, cache_fixture=False):
                     if mode == "lxc-demo":
                         check_network(page, output)
                     if mode == "kvm-demo":
+                        if trial_expiry:
+                            check_trials(page, output)
                         check_download(page, secret)
                     assert secret not in page.evaluate("JSON.stringify([localStorage, sessionStorage])")
                     page.locator("#signout").click()
@@ -437,5 +487,6 @@ if __name__ == "__main__":
     parser.add_argument("--chromium", help="Optional system Chromium executable")
     parser.add_argument("--screenshots", type=Path, help="Optional output folder; includes host-probe results")
     parser.add_argument("--cache-fixture", action="store_true", help="Test an inert rootfs in temporary storage")
+    parser.add_argument("--trial-expiry", action="store_true", help="Wait for the real 75s simulated NIC timeout")
     args = parser.parse_args()
-    run(args.manager.resolve(strict=True), args.chromium, args.screenshots, args.cache_fixture)
+    run(args.manager.resolve(strict=True), args.chromium, args.screenshots, args.cache_fixture, args.trial_expiry)

@@ -88,7 +88,7 @@ func files() []member {
 	}
 }
 
-func tarData(t *testing.T, items []member) []byte {
+func tarData(t testing.TB, items []member) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	tw := tar.NewWriter(&b)

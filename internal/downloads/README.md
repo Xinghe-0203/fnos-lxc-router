@@ -24,13 +24,13 @@
 
 下表为文件本身的字节数与 SHA-256（压缩文件不先解压）。[catalog.go](catalog.go) 中的 `releases()` 是运行时唯一来源。上游的滚动版本说明可能已经指向别的版本，应用不会在安装或下载时读取它来替换摘要。
 
-| 条目与发布依据 | 版本 | 字节数 | SHA-256 |
-| --- | --- | ---: | --- |
-| [OpenWrt x86-64 rootfs](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums) | 25.12.6 | 4828527 | `55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d1930456da4` |
-| [iStoreOS 25 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest.v2) | 25.12.6-2026112721 | 234296378 | `da562d907bd3fbbece1a9dc54eccec74031f81a3ce7ee73ac588f8223bfda32f` |
-| [iStoreOS 24 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | 24.10.8-2026073111 | 241428616 | `2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c` |
-| [OpenClash IPK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | 0.48.002 | 10710754 | `f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e` |
-| [OpenClash APK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | 0.48.002 | 10702048 | `f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b` |
+| 发布依据 | 条目 ID | 版本 | 字节数 | SHA-256 |
+| --- | --- | --- | ---: | --- |
+| [OpenWrt x86-64 rootfs](https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums) | `openwrt-rootfs-x86-64` | 25.12.6 | 4828527 | `55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d1930456da4` |
+| [iStoreOS 25 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest.v2) | `istoreos-x86-64` | 25.12.6-2026112721 | 234296378 | `da562d907bd3fbbece1a9dc54eccec74031f81a3ce7ee73ac588f8223bfda32f` |
+| [iStoreOS 24 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | `istoreos-24-x86-64` | 24.10.8-2026073111 | 241428616 | `2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c` |
+| [OpenClash IPK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | `openclash-ipk` | 0.48.002 | 10710754 | `f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e` |
+| [OpenClash APK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | `openclash-apk` | 0.48.002 | 10702048 | `f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b` |
 
 [OpenWrt](https://github.com/openwrt/openwrt/blob/v25.12.6/COPYING) 与 [iStoreOS](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING) 的主仓库 COPYING 标注 GPL-2.0-only，其他组件可能使用不同许可证；[OpenClash v0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE) 主仓库为 MIT。不要据此推断第三方包、代理内核或数据文件的许可范围。
 

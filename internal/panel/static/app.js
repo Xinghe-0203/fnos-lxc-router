@@ -91,6 +91,7 @@ function item(title, detail, actions = []) {
 function go(section) {
   if (!key) return
   $('#title').textContent = sections[section]
+  $('#trial-link').hidden = section === 'network'
   $('#title').focus({ preventScroll: true })
   window.scrollTo(0, 0)
   $$('[data-section]').forEach((el) => {
@@ -576,6 +577,7 @@ async function load() {
   metric('#observed', '正在刷新…')
   try {
     const status = await query('status')
+    const sampled = { clock: performance.now(), wall: Date.now(), server: Date.parse(status.observedAt) }
     if (
       !['lxc', 'kvm'].includes(status.runtime) ||
       typeof status.demo !== 'boolean' ||
@@ -590,6 +592,7 @@ async function load() {
     bridges = b.status === 'fulfilled' ? b.value || [] : []
     const artifacts = a.status === 'fulfilled' ? a.value || [] : []
     snapshot = {
+      sampled,
       bridgeError: b.status === 'rejected' ? b.reason.message : '',
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
@@ -599,12 +602,14 @@ async function load() {
     renderStatus()
     renderArtifacts(artifacts)
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
+    renderTrials()
     overview()
     renderExports()
   } catch (err) {
     if (ticket !== generation) return
     if (snapshot) {
       snapshot.stale = true
+      renderTrials()
       metric('#observed', '刷新失败 · 以下为上次结果', 'wait')
       metric('#service', '未确认', 'wait dot')
       $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button,#exports button,#modalBody button').forEach(
@@ -661,10 +666,13 @@ function renderInstances(rows) {
           button('关机', () => act(c, 'stop')),
           button('控制台说明', () => consolePlan(c))
         )
-        if (c.trialUntil && Date.parse(c.trialUntil) > Date.now())
-          actions.push(button('确认保留', () => act(c, 'confirm'), 'primary'))
+        if (connected && c.trialUntil && trialSeconds(c) > 0) {
+          const confirm = button('确认保留', () => act(c, 'confirm'), 'primary')
+          confirm.dataset.confirm = c.id
+          actions.push(confirm)
+        }
         if (connected) actions.push(button('断开网卡', () => act(c, 'disconnect')))
-        else actions.push(button('试接 OVS', () => connect(c)))
+        else if (!c.trialUntil) actions.push(button('试接 OVS', () => connect(c)))
       }
       if (state === 'stopped' && !c.hold)
         actions.push(button('整机导出', async () => track(await post('instances/' + c.id + '/export'), c.name)))
@@ -681,8 +689,61 @@ function renderInstances(rows) {
     })
   )
 }
+// Show a countdown against the manager's clock, not the user's local time.
+// Only the server can withdraw the NIC. Expiry here triggers a read, not a POST.
+let trialTimer
+function trialSeconds(config) {
+  const { wall, clock, server } = snapshot.sampled
+  const elapsed = Math.max(performance.now() - clock, Date.now() - wall)
+  const remaining = Date.parse(config.trialUntil) - server - elapsed
+  return Number.isFinite(remaining) ? Math.max(0, Math.ceil(remaining / 1000)) : null
+}
+function renderTrials() {
+  clearTimeout(trialTimer)
+  const list = $('#trial-list')
+  const rows = !isLxc() && active() ? entries.filter((e) => e.config.trialUntil) : []
+  $('#trial-banner').hidden = !rows.length
+  list.replaceChildren()
+  if (!rows.length) return
+  const buttons = new Map($$('#instances [data-confirm]').map((el) => [el.dataset.confirm, el]))
+  const slots = rows.map(({ config, connected }) => {
+    const line = node('div')
+    const text = node('span')
+    line.append(node('strong', config.name + '：'), text)
+    list.append(line)
+    return { config, connected, text, confirm: buttons.get(config.id) }
+  })
+  const counting = new Set()
+  function update() {
+    let expired = false
+    for (const { config, connected, text, confirm } of slots) {
+      const seconds = trialSeconds(config)
+      if (snapshot.stale || snapshot.instanceError || seconds == null) {
+        text.textContent = '状态未核实，请刷新。'
+        if (confirm) confirm.disabled = true
+      } else if (seconds > 0) {
+        counting.add(config.id)
+        text.textContent = (connected ? '' : '网卡未接入，仍有试接记录。') +
+          '剩余约 ' + seconds + ' 秒，未确认将尝试断开网卡。'
+      } else {
+        if (counting.delete(config.id)) expired = true
+        if (confirm) confirm.disabled = true
+        text.textContent = '试接已到期，撤回结果待核实。'
+      }
+    }
+    if (expired) {
+      trialTimer = setTimeout(() => {
+        if (key && !snapshot.stale && !$('#refresh').disabled)
+          load().catch((e) => notice(e.message, true))
+      }, 250)
+    } else if (counting.size) trialTimer = setTimeout(update, 1000)
+  }
+  update()
+}
 async function act(c, action, value) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请关闭弹窗并刷新。')
+  if (action === 'confirm' && !(trialSeconds(c) > 0))
+    throw new Error('试接时间已过或无法核实，请先刷新。')
   await post('instances/' + c.id + '/' + action, value)
   $('#modal').close()
   await load()
@@ -965,6 +1026,9 @@ function lock() {
   session++
   generation++
   clearTimeout(pollTimer)
+  clearTimeout(trialTimer)
+  $('#trial-list').replaceChildren()
+  $('#trial-banner').hidden = true
   pollTimer = null
   jobs.clear()
   info = {}

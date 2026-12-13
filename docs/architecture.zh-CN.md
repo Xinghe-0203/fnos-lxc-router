@@ -48,5 +48,5 @@
 
 ## 两种迁移方案不可混用
 
-- [lxcmigrate](../internal/lxcmigrate/README.md) 可规划 [Incus 原生备份](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/)，并用外部提供的受信适配器封装、验签和预检离线恢复。当前用合成归档和模拟适配器验证，不是面板或 CLI 的恢复入口。迁移模块能表示的网卡、额外卷等设备，不代表本机离线执行器允许它们。独立 LXC 也没有因此获得 Incus 备份能力。
+- [lxcmigrate](../internal/lxcmigrate/README.md) 可规划 [Incus 原生备份](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/)，并用外部提供的受信适配器封装、验签和预检离线恢复。当前用合成归档和模拟适配器验证。[router-verify](../cmd/router-verify/README.md) 只核验本地签名归档，不检查目标主机；面板和命令行都没有恢复入口。迁移模块能表示的网卡、额外卷等设备，不代表本机离线执行器允许它们。独立 LXC 也没有因此获得 Incus 备份能力。
 - [runtimevm](../internal/runtimevm/host.go) 和 [backup](../internal/backup/manifest.go) 是分离的 KVM 实验路径，面向受管虚拟机磁盘。它们不为 LXC 提供后备执行器。缺少 LXC 时不会自动改用 KVM。详见[迁移说明](migration.md)。

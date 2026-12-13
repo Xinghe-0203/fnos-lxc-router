@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	istore24Pin        = "2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c"
 	MaxCompressedBytes = 512 << 20
 	MaxImageBytes      = 8 << 30
 	guestPackageLimit  = 32 << 20
@@ -77,7 +78,7 @@ func releases() []Artifact {
 		// https://fw.koolcenter.com/iStoreOS/x86_64/version.latest
 		{ID: "istoreos-24-x86-64", Name: "iStoreOS · Legacy BIOS", Kind: "image", Arch: "x86_64", Version: "24.10.8-2026073111", Format: "img.gz",
 			URL:    firmware + "istoreos-24.10.8-2026073111-x86-64-squashfs-combined.img.gz",
-			SHA256: "2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c", Size: 241428616},
+			SHA256: istore24Pin, Size: 241428616},
 		// https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002
 		{ID: "openclash-ipk", Name: "OpenClash · opkg", Kind: "package", Arch: "all", Version: "0.48.002", Format: "ipk",
 			URL:    openclash + "luci-app-openclash_0.48.002_all.ipk",

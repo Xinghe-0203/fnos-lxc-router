@@ -557,6 +557,15 @@ dd {
 .notice.error {
   border-color: currentColor;
 }
+#trial-banner {
+  border-color: var(--wait);
+}
+#trial-banner .row > strong {
+  color: var(--wait);
+}
+#trial-list > div {
+  margin-top: 4px;
+}
 .item {
   padding: 14px 0;
   border-bottom: 1px solid var(--hair);

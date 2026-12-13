@@ -53,6 +53,7 @@ func TestRootFSGuestLinksAndMetadata(t *testing.T) {
 	files[0].body = strings.Replace(files[0].body, "OpenWrt", "iStoreOS", 1)
 	files = append(files,
 		rootFile{tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0755}, ""},
+		rootFile{tar.Header{Name: "lib/network/wwan/0421:03a7", Mode: 0644}, "usb"},
 		rootFile{tar.Header{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0755}, ""},
 		rootFile{tar.Header{Name: "etc/mtab", Typeflag: tar.TypeSymlink, Linkname: "/proc/mounts"}, ""},
 		rootFile{tar.Header{Name: "./etc/os-release", Typeflag: tar.TypeSymlink, Linkname: "../usr/lib/os-release"}, ""},
@@ -76,6 +77,8 @@ func TestRootFSRejectUnsafeMembers(t *testing.T) {
 		"relative":         {{Name: "a/../b"}},
 		"escape":           {{Name: "../outside"}},
 		"absolute":         {{Name: "/etc/foo"}},
+		"drive-prefix":     {{Name: "C:/outside"}},
+		"colon":            {{Name: "etc/key:metadata"}},
 		"windows":          {{Name: "C:\\outside"}},
 		"control":          {{Name: "etc/foo\nbar"}},
 		"redirection":      {sym("a", "/tmp"), {Name: "a/file"}},

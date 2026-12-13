@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -224,14 +225,18 @@ func scanRootFS(r *rootReader) error {
 	return nil
 }
 
+// iStoreOS ships WWAN / ModemManager vendor:product lookup files. Permit
+// this literal Linux filename convention without accepting drive prefixes.
+var guestUSBID = regexp.MustCompile(`^[[:xdigit:]]{4}:[[:xdigit:]]{4}$`)
+
 func validGuestPath(s string) bool {
 	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, "../") || path.IsAbs(s) ||
 		len(s) > 4096 || strings.Count(s, "/") >= 64 || path.Clean(s) != s || !utf8.ValidString(s) ||
-		strings.ContainsAny(s, "\\:") || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		strings.Contains(s, "\\") || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 		return false
 	}
 	for _, part := range strings.Split(s, "/") {
-		if len(part) > 255 {
+		if len(part) > 255 || strings.Contains(part, ":") && !guestUSBID.MatchString(part) {
 			return false
 		}
 	}
