@@ -208,7 +208,8 @@ PY
 | --- | --- |
 | `GET /instances`、`POST /instances` | 列表、异步创建。真实创建用受支持的磁盘而非 rootfs。 |
 | `POST /instances/{id}/{action}` | `console-plan` 获取控制台建议，`review` 复核导入映射，`start` / `stop` 启停，`connect` / `confirm` / `disconnect` 试接、确认与断开，`export` 停机导出。 |
-| `GET /exports/{id}` | 使用完成的**导出任务 ID** 下载归档，不是实例 ID。 |
+| `GET /exports` | 只读列出 KVM 实验保留的归档 ID、字节数和文件修改时间。最多 80 条，截断标记不代表已有档案被删除。 |
+| `GET /exports/{id}` | 使用归档 ID（最初的导出任务 ID）下载保留文件，不是实例 ID；管理器重启后仍可用。 |
 | `POST /import` | 上传受支持的整机归档，导入为新实例，不能直接作为 LXC 恢复。 |
 
 常见响应：`400` 输入或校验错误，`401` 密钥错误，`403` 飞牛身份不符合要求，`409` 当前模式或状态不允许，`429` 任务队列已满，`503` 无法查询网桥。先区分是网关还是应用在应答：未登录时，某些 fnOS 版本会以 HTTP 200 返回纯文本 `invalid token`。状态接口必须同时核对 JSON 类型和预期字段，不能只看响应码。应用返回失败时先读 `error`，再结合[排障表](README.md)判断。接口定义以 [HTTP 路由与处理器](../cmd/router-manager/http.go) 为准。

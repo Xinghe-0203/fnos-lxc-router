@@ -7,6 +7,10 @@ archive, NAS, host probe, external address or existing manager state is accepted
 
 import argparse
 import datetime
+import gzip
+import hashlib
+import io
+import json
 import os
 import re
 import runpy
@@ -14,6 +18,7 @@ import shutil
 import signal
 import stat
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -37,6 +42,31 @@ def modified_at(nanoseconds):
     stamp = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
     fraction = f".{nanos:09d}".rstrip("0").rstrip(".")
     return stamp.strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
+
+
+def verify_payload(data, source, marker):
+    # A fresh timestamp alone changes the compressed bytes. Independently read
+    # this 4 KiB fixture in memory, never extract files or accept user archives.
+    check(len(data) <= 65536, "unexpected demo archive size")
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+        raw = stream.read(32769)
+    check(len(raw) <= 32768, "unexpected expanded demo archive size")
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        members = archive.getmembers()
+        check([m.name for m in members] == ["manifest.json", "SHA256SUMS", "disk0.raw"]
+              and all(m.isfile() and not m.issparse() and 0 < m.size <= len(raw) for m in members),
+              "unexpected demo archive members")
+        manifest, sums, disk = (archive.extractfile(m).read() for m in members)
+    check(disk == marker, "demo archive contains the wrong disk bytes")
+    disk_sha = hashlib.sha256(marker).hexdigest()
+    manifest_sha = hashlib.sha256(manifest).hexdigest()
+    check(sums == f"{manifest_sha}  manifest.json\n{disk_sha}  disk0.raw\n".encode("ascii"),
+          "demo archive checksum mismatch")
+    meta = json.loads(manifest)
+    check(meta["sourceId"] == source and meta["requiresNetworkReview"] is True
+          and meta["version"] == 1 and meta["arch"] == "x86_64"
+          and meta["files"] == [{"name": "disk0.raw", "size": len(marker), "sha256": disk_sha}],
+          "unexpected demo manifest or restore policy")
 
 
 def verify_archives(app, originals):
@@ -81,14 +111,14 @@ def run(binary, root):
         for index in range(LIMIT):
             # Unique synthetic contents catch a response for the wrong saved ID.
             private_file(disk, 4096)
-            disk.write_bytes(bytes([index + 1]) * 4096)
+            marker = bytes([index + 1]) * 4096
+            disk.write_bytes(marker)
             key = app.job(endpoint, {})
             check(re.fullmatch(r"[a-f0-9]{24}", key) and key not in originals,
                   "invalid or reused export ID")
             data = app.api("exports/" + key)
-            check(data.startswith(b"\x1f\x8b\x08") and len(data) <= 65536, "unexpected demo archive")
+            verify_payload(data, source, marker)
             originals[key] = data
-        check(len(set(originals.values())) == LIMIT, "reused demo archive bytes")
         at_capacity(app, endpoint)
         # Retained exports must not occupy the work queue indefinitely.
         app.job("instances", dict(config, name="第二个本机演示"))
