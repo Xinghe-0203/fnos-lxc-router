@@ -8,7 +8,7 @@
 
 *真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
 
-**在飞牛里实际跑过吗？** 在隔离的 fnOS 1.2.1202 虚拟机上，应用中心完成了 [0.1.6 → 0.1.7 原位更新](docs/upgrade.zh-CN.md#版本记录)，原管理密钥可用，两份测试缓存完整保留。新版[只读换机核对单](docs/validation.zh-CN.md#017-更新后复测)可打开，但宿主预检仍只通过 5/13 项，网桥查询失败。这是未签名调试包的结果，不是正式安装版。
+**在飞牛里实际跑过吗？** 在隔离的 fnOS 1.2.1202 虚拟机上，[0.1.7 → 0.1.8 原位更新](docs/upgrade.zh-CN.md#版本记录)后能用原管理密钥打开仪表盘和[只读换机核对单](docs/validation.zh-CN.md#018-更新后复测)。宿主预检仍只通过 5/13 项，网桥查询失败，面板明确提示待核实。这是未签名调试包的结果，不是正式安装版。
 
 **容器启动过吗？** 在断网的 Debian 虚拟机上，[独立工具复测](docs/offline-incus.zh-CN.md#复测确认正常关机)完成了 OpenWrt 非特权容器的创建、启动和正常关机。容器只有回环接口；这不代表飞牛上已能运行 iStoreOS。
 
