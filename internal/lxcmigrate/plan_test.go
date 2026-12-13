@@ -11,8 +11,15 @@ const (
 	importFlags = "  --force-local\n  --project string\n  --copy\n  -s, --storage string\n  -c, --config array\n  -d, --device array\n"
 )
 
+func capabilityExtensions() []string {
+	return []string{
+		"container_backup", "backup_compression_algorithm", "dependent", "nic_attached_connected",
+		"container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy",
+	}
+}
+
 func capabilities() Capabilities {
-	return Detect([]string{"container_backup", "backup_compression_algorithm", "dependent", "backup_override_config", "backup_import_copy", "nic_attached_connected"}, exportFlags, importFlags)
+	return Detect(capabilityExtensions(), exportFlags, importFlags)
 }
 
 func source() Source {
@@ -55,12 +62,26 @@ func TestNativeIncusRoundTripPlan(t *testing.T) {
 	}
 }
 
+func TestImportOverrideGates(t *testing.T) {
+	if full := capabilities(); !full.ImportCopy || !full.Export {
+		t.Fatal(full)
+	}
+	for _, missing := range []string{"container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy"} {
+		t.Run(missing, func(t *testing.T) {
+			exts := slices.DeleteFunc(capabilityExtensions(), func(s string) bool { return s == missing })
+			if got := Detect(exts, exportFlags, importFlags); got.ImportCopy || !got.Export {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestLegacyCapabilityGates(t *testing.T) {
 	noAPI := Detect(nil, exportFlags, importFlags)
 	if noAPI.Export || noAPI.ImportCopy || noAPI.Dependent {
 		t.Fatal(noAPI)
 	}
-	noFlags := Detect([]string{"container_backup", "backup_compression_algorithm", "dependent", "backup_override_config", "backup_import_copy", "nic_attached_connected"}, "", "")
+	noFlags := Detect(capabilityExtensions(), "", "")
 	if noFlags.Export || noFlags.ImportCopy || noFlags.Dependent {
 		t.Fatal(noFlags)
 	}

@@ -88,3 +88,12 @@ ISTOREOS_25_FIXTURE="$image" ISTOREOS_25_RAW_TAR="$work/raw.tar" \
 **只读观察，未执行来宾程序。** `/sbin/init` 有容器判断，但启动链仍包含特殊挂载和 `kmodloader`（S10）、`block mount`（S11）及有条件的 `rmmod`（S25）。`99-default_network` 找不到 `eth` 接口就返回。QuickStart、Docker、LinkEase 均有启动链接，Docker 配置引用 `docker0`。S45 调用 `is-opkg arch` 和 `link_meta`，不足以判断开机是否联网下载。
 
 **待验证。** 容器共享测试宿主内核，挂载或模块操作可能被拒；即使只在容器内生成 `docker0` 网桥，也不符合仅有 `lo` 的条件。保留非特权、无网卡、仅受管根盘的隔离，不开放模块权限或透传设备。下一轮 Debian Incus 停机复测只用 OpenWrt，不加入原版 iStoreOS。模拟和 OpenWrt 实测均不能证明 iStoreOS 兼容。
+
+### 有现成的 iStoreOS 容器镜像吗？
+
+截至 2026-12-13，在核对的公开来源中，**未找到同时满足本次条件且已验签的 iStoreOS x86-64 成品或经验证的启动方案**：非特权、默认断网（仅 `lo`）、只用宿主已加载的模块、不透传设备、不启动 Docker 和 LinkEase。
+
+- [Linux Containers 的构建定义](https://github.com/lxc/lxc-ci/blob/4e018d8a4e61858814a920e2821078d7a1ebe345/images/openwrt.yaml#L1-L10)使用普通 OpenWrt，可以参考来源校验，不代表 iStoreOS 通过了同样的测试。
+- [Jeafly 的 Unraid 模板](https://github.com/Jeafly/unraid_lxc_iStoreOS/blob/05cb8c0f1f0c6b95e22bc6c8782cacffdc161a6e/lxc_container_template.xml#L1-L10)标注的是 `openwrt` 24。关闭实例自启不等于断网或停用来宾服务。
+- [tonc 的 25.12.6 版本](https://github.com/tonc/istoreos/blob/0f0be9cc48366de86c4f95b1d7cc201ca27a582b/README.md#L5-L21)标注可用于 PVE LXC，但其 [rootfs 来自 EFI 整盘的分区再打包](https://github.com/tonc/istoreos/blob/0f0be9cc48366de86c4f95b1d7cc201ca27a582b/process_image.sh#L96-L134)，不能据此认定是已验签的非特权镜像。
+- **优先复用上游构建能力。** iStoreOS 源码中已有 [ImageBuilder 包清单和服务控制](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/target/imagebuilder/files/Makefile#L44-L64)及 [rootfs.tar.gz 目标](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/include/image.mk#L372-L377)。[发布目录](https://fw.koolcenter.com/iStoreOS/ib/x86_64/)列有 SHA-256 清单，不能代替签名。适用版本、发行签名和实际启动行为仍须独立验证。

@@ -25,7 +25,8 @@ func Detect(apiExtensions []string, exportHelp, importHelp string) Capabilities 
 	ext := func(k string) bool { return slices.Contains(apiExtensions, k) }
 	return Capabilities{
 		Export: ext("container_backup") && ext("backup_compression_algorithm") && flags(exportHelp, "--force-local", "--project", "--compression"),
-		ImportCopy: ext("container_backup") && ext("backup_override_config") && ext("backup_import_copy") &&
+		ImportCopy: ext("container_backup") && ext("container_backup_override_pool") && ext("backup_override_name") &&
+			ext("backup_override_config") && ext("backup_import_copy") &&
 			flags(importHelp, "--force-local", "--project", "--config", "--device", "--storage", "--copy"),
 		NICDisconnect: ext("nic_attached_connected"),
 		Dependent:     ext("dependent") && flags(exportHelp, "--root-only"),

@@ -25,6 +25,8 @@
 
 **所有观察值来自本机可信服务，不接受浏览器传入的权限标志、配置字典、命令行、文件路径或密钥。** 依赖系统管理员准备的受限项目和已修补的非集群 Incus。确认本机 API 扩展与 `incus export --help`、`incus import --help`，使用固定受信程序路径、干净环境和本机系统 socket；不拼 shell，不向网页公开 Incus API 或原始 stderr。
 
+分开判断导出和恢复能力。恢复计划始终指定目标池和新名称，因此即使只有根盘或两端池名相同，也要确认服务端同时报告 `container_backup`、`container_backup_override_pool`、`backup_override_name`、`backup_override_config` 和 `backup_import_copy`。缺少其中任一项就不生成恢复参数，不能退回原身份导入。参见[上游客户端的逐项检查（固定提交）](https://github.com/lxc/incus/blob/5d54acf78d5fb3cc016311d8dbc5d40c4b2a521e/client/incus_instances.go#L520-L554)；源码不能代替目标机实测。
+
 ### 1. 来源核实与导出
 
 - 在应用锁内读取 `fnos-router` 专用项目的受管实例：名称为 `fnos-router-<32 位小写十六进制 ID>`。控制器从私有记录提供 `Identity`，只传 ID、池、UUID、完整镜像指纹和派生的 `Marker`；**绝不传 Record.Secret**。核对实例完全关机、非 stateful、非 ephemeral、无配置集、展开配置、设备和隔离 UID/GID 映射。确认之前不要设置 `PolicyVerified`。
