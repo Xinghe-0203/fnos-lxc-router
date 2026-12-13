@@ -1,0 +1,68 @@
+# 从固定版 iStoreOS 整盘固件准备离线测试归档
+
+**这不是一键部署，也不是官方容器镜像。** [离线开发工具](../tools/istore-rootfs/main.go)只处理下表两份 x86-64 Legacy 原厂固件。它复用管理器的校验和解压逻辑，并使用 Debian 的 `sqfs2tar` 做用户态格式转换。不需要 root、挂载、回环块设备、Docker 或正在运行的 Incus。工具、第三方程序和固件都不放进 FPK。
+
+## 先分清文件
+
+- [iStoreOS 发布目录](https://fw.koolcenter.com/iStoreOS/x86_64/)中这两份 `.img.gz` 是整盘，并非现成的容器 rootfs。[iStore 软件中心](https://github.com/istoreos/istore)只是该系统的一个组件；安装到原版 OpenWrt 也不等同于完整 iStoreOS。
+- 本工具只读第二分区中的原厂 SquashFS。它不包含第一分区的启动盘，也不包含第三分区的用户数据，**不能迁移已安装的 OpenClash、订阅或个人设置**。迁移既有实例应走[实例备份路线](migration.md)。
+- 生成的 `.tar.gz` 只适合本地自备 rootfs 的格式验证。它没有 Incus 的 `metadata.yaml`，不是能直接恢复的实例或完整的 [Incus 镜像](https://linuxcontainers.org/incus/docs/main/reference/image_format/)。不能把磁盘或 SquashFS 改扩展名后直接导入。
+
+## 可复核的输入
+
+原厂压缩文件的大小、下载地址和 SHA-256 由[发布清单](../internal/downloads/catalog.go)固定，见[校验依据](../internal/downloads/README.md)。版本说明是滚动页面，不能用后来的内容自动更新旧版摘要。以下是从固定输入独立测得的中间值，不是上游对衍生包的签名。
+
+| 清单 ID 与发行版 | 阶段 | 字节数 | SHA-256 |
+| --- | --- | ---: | --- |
+| `istoreos-x86-64` · [25.12.6-2026112721](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest.v2) | SquashFS | 223673321 | `6bfef27bb74236deae1db76f1ef5a44f53e7fc13f5f467ba79120cf7619e4477` |
+| 同上 | 原始 tar | 740765184 | `3ea8d1c8e0b6fa17145dc838ffc88aee511b2b597c36577b4f4d903f5977312b` |
+| `istoreos-24-x86-64` · [24.10.8-2026073111](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | SquashFS | 230567680 | `eb71c816421c1620df4f98ec9395faca9d6c943c2d1a34c12f9274251bc602a0` |
+| 同上 | 原始 tar | 804098048 | `786230fd9cd90c2e6298e6a22247946448b2177513267cb318c89e376b59bf68` |
+
+[iStoreOS 分区源码](https://github.com/istoreos/istoreos/blob/istoreos-25.12/scripts/gen_image_generic.sh)将 rootfs 放在第二分区。两份实际文件的 MBR 第二分区均从第 263168 个 512 字节扇区开始，长 524288 个扇区。工具只复制 [SquashFS 4 的 bytes_used](https://github.com/torvalds/linux/blob/v6.12/fs/squashfs/squashfs_fs.h) 对应的固定字节范围，校验其摘要，并读完整个 gzip 以检查流尾和磁盘长度。24.10 这一份原厂文件在 gzip 之后还有 532 字节 [FWx0 签名记录](https://github.com/openwrt/fwtool/blob/master/fwimage.h)，仅对该固定发布物核对整包及尾部摘要；没有独立认证签名者。自备磁盘仍拒绝额外尾部。
+
+## 本地复现
+
+在普通 Linux x86-64 用户的可信私有目录进行。只使用未改动的官方固件、已安装的 Go 1.24+ 和可信软件源的 [Debian 13 squashfs-tools-ng 1.3.2-1](https://manpages.debian.org/trixie/squashfs-tools-ng/sqfs2tar.1.en.html)。实测使用 Debian 签名软件索引校验工具包，未执行固件中的任何程序。每次准备一个版本建议预留至少 4 GiB 可用磁盘，选支持硬链接的本地文件系统，避免把大文件放在内存盘。下例从仓库根目录执行，输出目录在仓库之外。
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d "$HOME/istore-audit.XXXXXXXX")
+export TMPDIR="$work"
+id=istoreos-x86-64
+image="$HOME/Downloads/istoreos-25.12.6-2026112721-x86-64-squashfs-combined.img.gz"
+
+GOTOOLCHAIN=local GOPROXY=off go build -o "$work/prepare" ./tools/istore-rootfs
+"$work/prepare" -stage squashfs -id "$id" -in "$image" -out "$work/rootfs.squashfs"
+sqfs2tar --no-skip --root-becomes . "$work/rootfs.squashfs" |
+  "$work/prepare" -stage rootfs -id "$id" -in - -out "$work/staging.tar.gz"
+```
+
+对 24.10 单独新建目录，将 `id` 改为 `istoreos-24-x86-64`、文件改为 `istoreos-24.10.8-2026073111-x86-64-squashfs-combined.img.gz`。工具不会覆盖已有文件。转换器版本、参数或输入变动造成摘要不同时，应停止排查，不要重新写入未知摘要。中断后如留下 `.istore-stage-*`，先确认任务已退出并核对目录所有者，再清理本次测试的临时目录。
+
+工具先按原始 tar 的大小和 SHA-256 验证私有副本，再逐条读写，不在宿主还原文件树。两版都只去掉设备节点 `dev/console`（字符设备 5:1），把 10 个指定程序从 04755 降为 0755；非 root 的改密、切换用户等行为可能改变。不接受新增设备、其他特权项目或条目数变化。生成后再由管理器按[容器 rootfs 规则](../internal/downloads/README.md)核验。
+
+## 验证与边界
+
+使用 Go 1.27.5，两次分别从原始文件和管道转换，以下各自得到相同字节。逐项比较名称、类型、链接、属主、时间和普通文件内容，除以上权限与设备处理外均一致。不同 Go 版本的压缩输出可能不同，**下表不是应用的默认下载清单**。
+
+| 衍生测试归档 | 条目数 | 压缩字节数 | 本次 SHA-256 |
+| --- | ---: | ---: | --- |
+| 25.12.6 | 8021 | 324349453 | `2887079195931992968a1588d7f09f236a78d33fad6ec33452aae194c630c6ec` |
+| 24.10.8 | 10130 | 339934505 | `bc958805ed17536399d07f9297b1dcdbf13d3b7c94744d42e791e3f4684008df` |
+
+基础测试 `go test -race ./tools/istore-rootfs ./internal/downloads` 不联网。真实样本复验时，将上例 `sqfs2tar` 的原始输出另存为 `$work/raw.tar`（不是 gzip），执行：
+
+```bash
+ISTOREOS_25_FIXTURE="$image" ISTOREOS_25_RAW_TAR="$work/raw.tar" \
+  go test ./tools/istore-rootfs -run TestOfficialInputs/25 -count=1 -v
+```
+
+24 版将变量名中的 `25` 与测试过滤条件中的 `/25` 一并换成 `24` 和 `/24`。测试会重新生成输出，验证 `Import → OpenRootFS` 和读回摘要，不会启动容器。
+
+**不能直接接网。** 原厂网络、LAN DHCP 配置、dnsmasq、odhcpd 和其他启动服务未改动。需要在断网、非特权的测试实例中独立验证首次启动、控制台、地址分配、DNS、宿主内核能力和网络回滚。可对照 [Linux Containers 的 OpenWrt 构建定义](https://github.com/lxc/lxc-ci/blob/4e018d8a4e61858814a920e2821078d7a1ebe345/images/openwrt.yaml)审查差异，它不是 iStoreOS 兼容性保证。
+
+两版均能看到 iStore 软件中心和 Firewall4 的软件清单，25 使用 apk、24 使用 opkg；未发现 OpenClash、Ruby 或 ruby-yaml。按 [OpenClash v0.48.002 的依赖说明](https://github.com/vernesong/OpenClash/blob/v0.48.002/README.md)，仅缓存插件不会安装依赖或提供 Mihomo 内核。来宾里即使有 kmod 包，LXC 仍共享 fnOS 内核，不能据此确认 TUN、TPROXY 等能力，更不能将来宾模块加载到 NAS。
+
+[iStoreOS 主仓库](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING)标注 GPL-2.0-only，[OpenClash 主仓库](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE)为 MIT。各组件、商标及其他文件仍受各自条款约束。本仓库只提供工具和校验记录，不分发原厂固件、衍生归档或 OpenClash。

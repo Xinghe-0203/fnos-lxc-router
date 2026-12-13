@@ -8,6 +8,7 @@
 | 更新卡住或提示卸载，判断旧版和缓存是否还在 | [更新与恢复实测](upgrade.zh-CN.md) |
 | 生成 FPK、核对摘要、安装、升级或卸载 | [飞牛打包与生命周期](../packaging/fpk/README.md) |
 | 查询依赖来源、版本、文件格式和 SHA-256 | [下载与离线导入](../internal/downloads/README.md) |
+| 从两版固定官方 iStoreOS 磁盘离线准备待验证内容（不启动） | [iStoreOS 离线准备](istoreos-offline.zh-CN.md) |
 | 读懂检测结果和当前包用户的权限边界 | [检查项说明](../internal/lxcprobe/README.md) |
 | 选网桥、规划地址、判断哪些测试还没做 | [网络与验收](network-and-acceptance.zh-CN.md) |
 | 查看独立管理员命令、权限要求与操作结果不确定时的处置 | [Incus 离线验收工具](offline-incus.zh-CN.md) |
