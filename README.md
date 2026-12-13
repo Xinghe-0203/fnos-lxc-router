@@ -23,6 +23,8 @@
 
 FPK 只带管理器、内嵌网页及飞牛集成文件，不带系统镜像、插件、代理核心、LXC 或 Incus。选用 **OpenWrt 并不会得到 iStoreOS**。当前没有内置可信的 iStoreOS 容器下载源。iStoreOS 的 `.img.gz` 是整盘固件，不能直接用作容器根文件系统。开发者可在 Linux 上[从两份固定版本固件离线准备测试归档](docs/istoreos-offline.zh-CN.md)，但尚未据此验证容器启动。
 
+**OpenClash 还缺什么？** 分别用 iStoreOS 24.10.8（opkg）和 25.12.6（apk）[离线核对了对应的插件依赖](cmd/openclash-check/README.md)。两份固件的已装包清单都缺 `ruby` 和 `ruby-yaml`。这是对固定样本的检查，不代表装上两个包就能运行。
+
 ## 不用 NAS，先看演示
 
 在 Linux x86-64 和 Go 1.24+ 环境中，从项目根目录运行。用普通用户即可，无须安装虚拟化运行时、Node.js 或 fnpack。
