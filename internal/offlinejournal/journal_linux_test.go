@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,8 +59,14 @@ func healthy(action string, r incuslocal.Record) (incuslocal.Status, error) {
 func TestLifecycleBindsIdentityAndWritesIntentFirst(t *testing.T) {
 	s, id := reserveTest(t)
 	record, _ := s.recordPath(id)
+	var calls []string
 	b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
-		if pending, e := readIntent(record + ".pending"); e != nil || pending != a {
+		calls = append(calls, a)
+		want := a
+		if a == "inspect" {
+			want = ""
+		}
+		if pending, e := readIntent(record + ".pending"); e != nil || pending != want {
 			t.Fatalf("not durable before action: %s %v", pending, e)
 		}
 		if (a == "create" && r.UUID != "") || (a != "create" && r.UUID != testUUID) {
@@ -79,6 +86,132 @@ func TestLifecycleBindsIdentityAndWritesIntentFirst(t *testing.T) {
 	}
 	if _, e := s.Run(ctx, id, "create", b); !errors.Is(e, incuslocal.ErrRecord) {
 		t.Fatalf("identity could be created again: %v", e)
+	}
+	// Stop must retain its dedicated safety checks: ordinary Inspect can
+	// reject a running guest whose isolation could not be verified.
+	if !slices.Equal(calls, []string{"create", "inspect", "start", "stop"}) {
+		t.Fatalf("unexpected backend order: %v", calls)
+	}
+}
+
+func createdTest(t *testing.T) (*Store, string) {
+	t.Helper()
+	s, id := reserveTest(t)
+	if _, err := s.Run(t.Context(), id, "create", backendTest{healthy}); err != nil {
+		t.Fatal(err)
+	}
+	return s, id
+}
+
+func TestStartPreflightRejectsWithoutIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		alter         func(*incuslocal.Status)
+		readErr, want error
+	}{
+		{"already running", func(st *incuslocal.Status) { st.State = "running" }, nil, incuslocal.ErrState},
+		{"unknown state", func(st *incuslocal.Status) { st.State = "" }, nil, incuslocal.ErrState},
+		{"wrong id", func(st *incuslocal.Status) { st.ID = "other" }, nil, incuslocal.ErrOwnership},
+		{"wrong name", func(st *incuslocal.Status) { st.Name = "other" }, nil, incuslocal.ErrOwnership},
+		{"wrong uuid", func(st *incuslocal.Status) { st.UUID = "0aa15ca0-1604-441a-890e-92a0b24af906" }, nil, incuslocal.ErrOwnership},
+		{"missing uuid", func(st *incuslocal.Status) { st.UUID = "" }, nil, incuslocal.ErrOwnership},
+		{"read failed", nil, incuslocal.ErrUnavailable, incuslocal.ErrUnavailable},
+		{"isolation failed", nil, incuslocal.ErrIsolation, incuslocal.ErrIsolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, id := createdTest(t)
+			path, _ := s.recordPath(id)
+			calls := 0
+			b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
+				calls++
+				if a != "inspect" {
+					t.Fatalf("unexpected mutation: %s", a)
+				}
+				st, _ := healthy(a, r)
+				if tc.alter != nil {
+					tc.alter(&st)
+				}
+				return st, tc.readErr
+			}}
+			_, err := s.Run(t.Context(), id, "start", b)
+			if calls != 1 || !errors.Is(err, tc.want) || errors.Is(err, ErrPending) {
+				t.Fatalf("inspect calls=%d, error=%v", calls, err)
+			}
+			if _, err := os.Lstat(path + ".pending"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failed preflight left an intent")
+			}
+		})
+	}
+}
+
+func TestStartPreflightHoldsLockAndHonorsCancellation(t *testing.T) {
+	s, id := createdTest(t)
+	other, err := Open(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
+		if a != "inspect" {
+			t.Fatalf("unexpected mutation: %s", a)
+		}
+		competing := make(chan error, 1)
+		go func() {
+			_, err := other.Run(t.Context(), id, "stop", backendTest{healthy})
+			cancel()
+			competing <- err
+		}()
+		if err := <-competing; !errors.Is(err, incuslocal.ErrBusy) {
+			t.Fatalf("concurrent stop was not locked out: %v", err)
+		}
+		return healthy(a, r)
+	}}
+	if _, err := s.Run(ctx, id, "start", b); !errors.Is(err, context.Canceled) || errors.Is(err, ErrPending) {
+		t.Fatal(err)
+	}
+	if _, err := other.Run(t.Context(), id, "start", backendTest{healthy}); err != nil {
+		t.Fatalf("canceled read quarantined the record: %v", err)
+	}
+}
+
+func TestStartFailureAfterPreflightPreservesIntent(t *testing.T) {
+	for name, cause := range map[string]error{
+		"changed state": incuslocal.ErrState,
+		"canceled":      context.Canceled,
+		"uncertain":     incuslocal.ErrUncertain,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, id := createdTest(t)
+			var calls []string
+			b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
+				calls = append(calls, a)
+				if a == "start" {
+					return incuslocal.Status{}, cause
+				}
+				return healthy(a, r)
+			}}
+			if _, err := s.Run(t.Context(), id, "start", b); !errors.Is(err, ErrPending) || !errors.Is(err, cause) {
+				t.Fatal(err)
+			}
+			reopened, err := Open(s.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range []string{"start", "stop", "inspect", "start"} {
+				got, err := reopened.Run(t.Context(), id, a, b)
+				if a == "inspect" {
+					if err != nil || got.Pending != "start" {
+						t.Fatalf("lost pending start: %v", err)
+					}
+				} else if !errors.Is(err, ErrPending) {
+					t.Fatalf("pending start did not block %s: %v", a, err)
+				}
+			}
+			if !slices.Equal(calls, []string{"inspect", "start", "inspect"}) {
+				t.Fatalf("unexpected backend order: %v", calls)
+			}
+		})
 	}
 }
 

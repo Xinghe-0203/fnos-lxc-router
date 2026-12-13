@@ -1,6 +1,6 @@
 # iStoreOS / OpenClash 备份、迁移与回退
 
-**当前 FPK 是 LXC 验证预览，不会在飞牛上执行容器导出、导入或接网。** 下文区分 Incus 组件的合成归档测试、KVM 实验和未来的跨设备验收。不要仅凭此预览删除原实例或唯一一份数据。
+**当前 FPK 是 LXC 验证预览，不会在飞牛上执行容器导出、导入或接网。** 下文区分独立 Debian 中的原生导出、项目签名包的合成测试、KVM 实验和未来的跨设备验收。不要仅凭此预览删除原实例或唯一一份数据。
 
 ## 1. 识别备份类型
 
@@ -16,14 +16,30 @@
 
 [Debian 上的启停实测](offline-incus.zh-CN.md#复测确认正常关机)使用本地镜像创建新容器。迁移还要分别核对源项目能否生成备份、目标能否以新身份离线恢复。
 
-**源端的原始限制。** 两次只读查看该测试项目，均为 `restricted=true`，未显式设置 `restricted.backups`。按 Incus 6.0.4 的[默认值](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/api_project.go#L1401-L1407)与[备份权限检查](https://github.com/lxc/incus/blob/v6.0.4/internal/server/project/permissions.go#L1517-L1519)，这种配置默认阻止创建备份。原项目核对到这里即止，未发送导出请求，不是观察到了运行时拒绝。[签名导出层](../internal/lxcmigrate/README.md#1-来源核实与导出)也要求单独确认项目允许备份，不会替你放宽权限。
+**源端的原始限制。** 两次只读查看该测试项目，均为 `restricted=true`，未显式设置 `restricted.backups`。按 Incus 6.0.4 的[默认值](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/api_project.go#L1493-L1499)与[备份权限检查](https://github.com/lxc/incus/blob/v6.0.4/internal/server/project/permissions.go#L1626-L1628)，这种配置默认阻止创建备份。原项目核对到这里即止，未发送导出请求，不是观察到了运行时拒绝。[签名导出层](../internal/lxcmigrate/README.md#1-来源核实与导出)也要求单独确认项目允许备份，不会替你放宽权限。
 
-**目标端的版本限制（源码核对）。** 2026-12-14（UTC+8），核对已验签的 Debian Incus `6.0.4-2+deb13u12` 对应源码。与[上游 6.0.4 的扩展表](https://github.com/lxc/incus/blob/v6.0.4/internal/version/api.go)和[导入选项](https://github.com/lxc/incus/blob/v6.0.4/cmd/incus/import.go#L22-L35)一致：没有以下两项必要的 [API 扩展](https://linuxcontainers.org/incus/docs/main/api-extensions/)，`incus import` 也未定义 `--copy`、`--config`、`--device`。
+**同版本的实际能力。** 2026-12-14（UTC+8），先核对已验签的 Debian Incus `6.0.4-2+deb13u12` 源码。第三轮在独立测试副本上只读查询本机 `/1.0` 的 [API 扩展](https://linuxcontainers.org/incus/docs/main/api-extensions/)，并对照实装 CLI 的 `export --help` 和 `import --help`。下列核对结果与[上游扩展表](https://github.com/lxc/incus/blob/v6.0.4/internal/version/api.go)和[导入选项](https://github.com/lxc/incus/blob/v6.0.4/cmd/incus/import.go#L23-L37)一致：
 
-- `backup_import_copy`：按副本导入，重置原实例 UUID、MAC 等标识。这不会改写来宾文件中的静态 IP。
-- `backup_override_config`：在导入时覆盖配置和设备，用于禁止自动启动、写入新归属标记，并在有网卡时保持网卡断开。
+| 用途 | 观察结果 |
+| --- | --- |
+| 源端导出 | 有 `container_backup`、`backup_compression_algorithm` 和 `--compression`。CLI 支持限定本机与项目。具备选项不代表项目允许备份。 |
+| 恢复为新身份 | 能指定新名称和存储池，但缺 `backup_import_copy` 和 `--copy`；不能依靠换名来重置原 UUID、MAC 等标识。 |
+| 导入时覆盖配置 | 缺 `backup_override_config`，导入专用选项只有 `--storage`，没有 `--config`、`--device`。无法按本项目要求在导入时禁用自动启动、写入新归属标记和处理设备。 |
+| 额外设备 | 未报告 `dependent` 或 `nic_attached_connected`，导出没有 `--root-only`。不能据此验证依赖卷或网卡隔离。 |
 
-[规划器](../internal/lxcmigrate/plan.go)同时要求目标服务端扩展和本机 CLI 选项；缺项就不生成导入命令。**以上是版本判断，不是目标守护进程的完整扩展实测，也没有实际尝试恢复。** 不要删除 `--copy` 或设备约束强行导入。
+[规划器](../internal/lxcmigrate/plan.go)同时要求目标服务端扩展和本机 CLI 选项；缺项就不生成导入命令。**这是对同一环境作为恢复目标的能力判断。没有发送实例备份导入请求，也没有试验另一台主机。** 不要删除 `--copy` 或设备约束强行导入。
+
+#### 第三轮：只验证了原生导出
+
+在独立的无网卡副本上，经单独授权，仅对本次测试项目临时允许备份。**官方 CLI 完成一次原生导出，退出码 0，生成 4,853,313 字节。** 不是 FPK 或项目签名封装器发起的导出。
+
+| 检查 | 实测结果 |
+| --- | --- |
+| 源端保全 | 临时备份和快照列表在导出前后均为空。撤回临时授权后，完整项目配置与原件逐字节相同。容器 UUID 不变，保持关机，无待处理动作；PID 和进程数为 0，`network=null`。 |
+| 归档内容 | 用有大小限制的只读流核对长度和 SHA-256，未在宿主挂载数据盘或解包。共 1,087 项：120 个目录、748 个普通文件、219 个链接。`index.yaml` 和 `backup.yaml` 的身份与隔离字段相符，仅有受管根盘。回环配置逐字节相同，根文件系统目录和该配置的属主符合预期。 |
+| 关闭测试机 | Debian 正常关机，QEMU 退出码 0。新测试盘检查通过，父盘摘要未变。 |
+
+**原生导出会写入源端。** 6.0.4 生成备份时会[刷新实例备份配置](https://github.com/lxc/incus/blob/v6.0.4/internal/server/storage/backend.go#L2697-L2701)。[官方 CLI](https://github.com/lxc/incus/blob/v6.0.4/cmd/incus/export.go#L70-L127)创建临时备份，下载后请求清理；单凭收到文件不能证明没有残留。
 
 ## 2. 停机前列清单
 
@@ -95,4 +111,4 @@ go vet ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
 - **Incus 模拟验证**：测试覆盖原生流字节保持、独立公钥验签、坏包及错配卷拒绝、并发时同一确认只消费一次、导入回应缺失后要求人工核对。生命周期测试使用模拟本地 API，不连接真实守护进程。
 - **KVM 文件验证**：用合成盘测试多盘与 EFI 回环、损坏归档拒收、取消、并发导入，以及 GNU tar 和 sha256sum 互通。系统没有受信的 `/usr/bin/qemu-img` 时，真实差分盘转换测试显示 `SKIP`，模拟转换通过不能替代它。
 
-**尚未验证**：真实 Incus/LXC 备份的导出和恢复、含真实 OpenClash 的备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。
+**尚未验证**：把这份原生导出封装成项目签名包、真实导入与恢复、含 OpenClash 的完整备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。

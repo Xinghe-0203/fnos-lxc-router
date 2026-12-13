@@ -260,6 +260,24 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 	if (action == "create") != (v.Record.UUID == "") {
 		return Result{}, incuslocal.ErrRecord
 	}
+	// Reject a stale start under the lock before recording intent. The
+	// backend still rechecks before mutation. Don't gate stop on Inspect:
+	// it may reject a running guest that needs a safe shutdown.
+	if action == "start" {
+		before, err := backend.Inspect(ctx, v.Record)
+		if err != nil {
+			return Result{}, err
+		}
+		if before.ID != id || before.Name != v.Record.Name() || before.UUID != v.Record.UUID {
+			return Result{}, incuslocal.ErrOwnership
+		}
+		if before.State != "stopped" {
+			return Result{}, incuslocal.ErrState
+		}
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+	}
 	if err := s.write(pendingPath, intent{Action: action}, true); err != nil {
 		return Result{}, err
 	}

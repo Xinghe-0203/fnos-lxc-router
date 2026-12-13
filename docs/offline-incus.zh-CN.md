@@ -35,7 +35,7 @@
 
 冷启动外层 Debian 虚拟机后，仅调用一次 `inspect`。容器没有自启动，UUID 不变，仍是 `stopped`，无待处理标记。Incus 报告 PID 和进程数为 0，`network=null`。两次正常关闭 Debian，QEMU 均以 0 退出。离线检查基础盘、已装包基线、首轮测试盘与本轮测试盘，四盘均无错误，前三者的 SHA-256 不变。
 
-**为什么不能只看 HTTP 200？** [Incus 6.0.4 的等待接口](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/operations.go#L897-L929)可先发出 200 响应头，再等待操作结束。超时后正文仍可能报告错误。现在，[客户端](../internal/incuslocal/transport_linux.go)在识别到特定超时响应或明确的等待中断时，只在该次读取的原时限内补查一次同一操作，不重发写请求。操作结果或目标身份无法确认时，仍保留待处理标记。
+**为什么不能只看 HTTP 200？** [Incus 6.0.4 的等待接口](https://github.com/lxc/incus/blob/v6.0.4/cmd/incusd/operations.go#L950-L976)可先发出 200 响应头，再等待操作结束。超时后正文仍可能报告错误。现在，[客户端](../internal/incuslocal/transport_linux.go)在识别到特定超时响应或明确的等待中断时，只在该次读取的原时限内补查一次同一操作，不重发写请求。操作结果或目标身份无法确认时，仍保留待处理标记。
 
 [模拟测试](../internal/incuslocal/transport_linux_test.go)覆盖上述响应。两轮实测都没有抓取原始 HTTP 交换，不能从耗时断言首轮原因或复测是否用到补查。
 
@@ -51,7 +51,7 @@
 | `incus.service` 进程 `VmRSS`（KiB） | 68,736 | 69,480 | 69,260 | 70,008 |
 | `lxcfs.service` 进程 `VmRSS`（KiB） | 2,464 | 2,472 | 2,540 | 2,540 |
 
-[Incus 的用量字段](https://github.com/lxc/incus/blob/v6.0.4/internal/server/instance/drivers/driver_lxc.go#L6998-L7002)在 [cgroup v2 下读取 `memory.current`](https://github.com/lxc/incus/blob/v6.0.4/internal/server/cgroup/abstraction.go#L156-L180)，不是配置的 512 MiB 上限。[Debian 的可用内存估算与单进程驻留内存](https://docs.kernel.org/filesystems/proc.html)口径不同，**不能将各行相加或将可用内存之差视作容器成本**。
+[Incus 的用量字段](https://github.com/lxc/incus/blob/v6.0.4/internal/server/instance/drivers/driver_lxc.go#L7493-L7497)在 [cgroup v2 下读取 `memory.current`](https://github.com/lxc/incus/blob/v6.0.4/internal/server/cgroup/abstraction.go#L168-L197)，不是配置的 512 MiB 上限。[Debian 的可用内存估算与单进程驻留内存](https://docs.kernel.org/filesystems/proc.html)口径不同，**不能将各行相加或将可用内存之差视作容器成本**。
 
 这组数不含 iStoreOS、OpenClash 或转发负载，不能据此预估飞牛设备所需内存或判断[比虚拟机省多少](network-and-acceptance.zh-CN.md#7-后续实验如何比较资源占用)。[面板管理器的进程取样](validation.zh-CN.md#演示管理器的进程开销样本)来自另一个环境。
 
@@ -96,7 +96,7 @@ fi
 
 [持久化操作记录](../internal/offlinejournal/journal_linux.go)位于管理员专用的 `/var/lib/fnos-router-helper`，与 FPK 的安装目录和数据目录分离。目录权限为 0700，私有文件为 0600。身份文件含独立密钥，不能复制到面板、调试截图或问题报告。
 
-1. 对 `create`、`start`、`stop`，先在排他锁内持久化该 ID 的待处理动作，再调用后端。锁冲突、记录异常或身份不符时停止，不自动替换对象。
+1. 对 `create`、`start`、`stop`，先在排他锁内持久化该 ID 的待处理动作，再调用后端的写操作。开发源码中的 `start` 还会在写入记录前只读核对身份与关机状态；读取失败或已在运行时直接拒绝。它不改变原来的安全停机检查。锁冲突、记录异常或身份不符时停止，不自动替换对象。
 2. 完成后核对 ID、实例名、UUID 和预期状态。只有确认身份记录已同步保存，才能移除本次待处理标记。仅收到任务 ID、看到同名实例或观察到运行进程都不足以确认成功。
 3. 若后台操作超时、身份不匹配、进程中断或写盘失败，先保持隔离并停止后续写入。**存在待处理标记时，该 ID 只允许 `inspect`；重新运行程序也不会重放原请求。** 只读检查成功不等于可以继续，命令没有“清除标记”功能。
 4. 由获授权的测试管理员核对原操作、预留身份、实际实例及根卷。无法确认时保留现场，停止演练；不要手工删除或修改记录、复用 ID、强停或删除未知资源。
