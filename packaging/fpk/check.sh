@@ -19,6 +19,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflag
 mode=${1:---socket}
 if [[ $mode == --socket ]]; then
     python3 tools/check-preview.py "$temp/router-manager"
+    python3 -OB tools/check-cache-stop.py "$temp/router-manager"
 else
     echo 'SKIP: no manager loopback smoke requested'
 fi

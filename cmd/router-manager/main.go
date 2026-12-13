@@ -10,13 +10,11 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 )
 
 func main() {
@@ -93,19 +91,9 @@ func run() error {
 	}
 	defer l.Close()
 	log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 6 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
-	if err = srv.Serve(l); errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return serveManager(ctx, l, h)
 }
 
 func managementKey(path string) (string, error) {
