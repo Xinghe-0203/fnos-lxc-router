@@ -948,6 +948,18 @@ pre {
 #material-note {
   margin-top: 0;
 }
+.transfer {
+  grid-column: 1 / -1;
+  border-radius: 16px;
+  background: var(--inset);
+  padding: 12px 15px;
+}
+form + .transfer {
+  margin-top: 14px;
+}
+.transfer button {
+  margin-top: 10px;
+}
 progress {
   display: block;
   accent-color: var(--primary);

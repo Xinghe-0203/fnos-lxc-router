@@ -131,6 +131,24 @@ def check_gateway(page, secret):
         unlock(page, secret)
 
 
+def delayed_upload(page, selector, url):
+    # Hold only a request to the local test manager, never the user's server.
+    pending = []
+    page.route(url, lambda route: pending.append(route), times=1)
+    with page.expect_request(url):
+        page.locator(selector + " button").click()
+    expect(page.locator(selector + " [name=file]")).to_be_disabled()
+    expect(page.locator(selector + " button")).to_be_disabled()
+    status = page.locator(selector + " + .transfer")
+    expect(status).to_contain_text("等待服务端校验确认")
+    assert not status.locator("progress").evaluate("el => el.hasAttribute('value')")
+    with page.expect_response(url) as reply:
+        pending[0].continue_()
+    expect(status).to_have_count(0)
+    expect(page.locator(selector + " button")).to_be_enabled()
+    return reply.value
+
+
 def with_firmware(archive):
     # Extend only our synthetic KVM demo archive with an inert EFI marker.
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as demo:
@@ -155,10 +173,12 @@ def with_firmware(archive):
 
 
 def check_restore(page, archive, output):
-    def upload(contents):
+    def upload(contents, delayed=False):
         page.set_input_files("#import [name=file]", {
             "name": "demo.fnrb", "mimeType": "application/octet-stream", "buffer": contents
         })
+        if delayed:
+            return delayed_upload(page, "#import", "**/api/v1/import")
         with page.expect_response("**/api/v1/import") as response:
             page.locator("#import button").click()
         expect(page.locator("#import button")).to_be_enabled()
@@ -180,7 +200,7 @@ def check_restore(page, archive, output):
     expect(page.locator("#notice.error")).to_be_visible()
     assert instances() == [original]
 
-    response = upload(archive)
+    response = upload(archive, delayed=True)
     assert response.status == 201
     copy = response.json()
     assert copy["imported"] and copy["hold"] == "network" and copy["id"] != original["config"]["id"]
@@ -236,6 +256,73 @@ def check_restore(page, archive, output):
     navigate(page, "migration")
 
 
+def check_interrupted_save(page, output, expected_size=None):
+    # A delayed writable proves receiving the last byte is not persistence.
+    # There is no system file picker or real user file in this fixture.
+    page.evaluate("""omitSize => {
+      window.testStream = { calls: 0, aborts: 0, closes: 0 };
+      window.showSaveFilePicker = async () => {
+        testStream.calls++;
+        return {createWritable: async () => ({
+          write: () => new Promise(resolve => { testStream.resume = resolve }),
+          close: async () => { testStream.closes++ },
+          abort: async () => { testStream.aborts++; testStream.resume() }
+        })};
+      };
+      if (omitSize) {
+        window.actualFetch = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await actualFetch(...args);
+          if (!response.url.includes('/exports/')) return response;
+          const headers = new Headers(response.headers);
+          headers.delete('Content-Length');
+          return new Response(response.body, {status:response.status, headers});
+        };
+      }
+    }""", expected_size is None)
+    save = page.get_by_role("button", name="保存到电脑")
+    expect(save).to_be_enabled(timeout=10000)
+    if not expected_size:
+        page.evaluate("() => { window.testSave = window.showSaveFilePicker; window.showSaveFilePicker = undefined }")
+        save.click()
+        expect(page.locator("#notice.error")).to_contain_text("大小未知")
+        page.evaluate("() => { window.showSaveFilePicker = window.testSave }")
+    save.click()
+    status = page.locator("#exports .transfer")
+    bar = status.locator("progress")
+    if expected_size:
+        expect(status).to_contain_text("尚未确认保存")
+        assert bar.evaluate("el => el.max") == expected_size
+        assert bar.evaluate("el => el.value") > 0
+        refresh(page)
+        expect(save).to_be_disabled()
+        expect(status).to_be_visible()
+        expect(page.locator("#jobs")).to_contain_text("已生成迁移包")
+        capture(page, output, "kvm-demo-receiving", full=False)
+        page.route("**/api/v1/status", fail_read, times=1)
+        refresh(page)
+        expect(page.locator("#observed")).to_contain_text("刷新失败")
+        status.get_by_text("取消下载").click()
+        expect(status).to_have_count(0)
+        expect(page.locator("#notice")).to_contain_text("已取消")
+        expect(save).to_be_disabled()
+        refresh(page)
+        expect(save).to_be_enabled()
+    else:
+        expect(status).to_contain_text("未提供总大小")
+        assert not bar.evaluate("el => el.hasAttribute('value')")
+        page.evaluate("() => { window.fetch = window.actualFetch }")
+        page.route("**/api/v1/status", lambda route: route.fulfill(
+            status=200, content_type="text/plain", body="invalid token"
+        ), times=1)
+        page.locator("#refresh").click()
+        expect(page.locator("#workspace")).to_be_hidden()
+        expect(page.locator("#notice.error")).to_contain_text("重新登录飞牛")
+        expect(page.locator("#exports")).to_be_empty()
+    counts = page.evaluate("() => [testStream.calls, testStream.aborts, testStream.closes]")
+    assert counts == [1, 1, 0], counts
+
+
 def check_download(page, secret, output=None):
     navigate(page, "migration")
     save = page.get_by_role("button", name="保存到电脑")
@@ -246,6 +333,7 @@ def check_download(page, secret, output=None):
     page.evaluate("window.showSaveFilePicker = undefined")
     with page.expect_download() as result:
         save.click()
+    expect(page.locator("#notice")).to_contain_text("已交给浏览器")
     with result.value.path().open("rb") as stored:
         assert stored.read(3) == bytes([0x1F, 0x8B, 8])
     page.evaluate("""() => {
@@ -261,9 +349,11 @@ def check_download(page, secret, output=None):
     }""")
     save.click()
     expect(save).not_to_have_attribute("aria-busy", "true")
+    expect(page.locator("#notice")).to_contain_text("已保存到所选位置")
     assert page.evaluate("window.saved")
     assert page.evaluate("window.written") == result.value.path().stat().st_size
     assert page.evaluate("window.pickerCalls") == 1
+    check_interrupted_save(page, output, result.value.path().stat().st_size)
     check_restore(page, result.value.path().read_bytes(), output)
 
     def bad_archive(route):
@@ -280,7 +370,13 @@ def check_download(page, secret, output=None):
     save.click()
     expect(page.locator("#workspace")).to_be_hidden()
     expect(page.locator("#notice.error")).to_contain_text("重新登录飞牛")
-    assert page.evaluate("window.pickerCalls") == 1 and len(downloads) == 1
+    assert page.evaluate("window.testStream.calls") == 1 and len(downloads) == 1
+    unlock(page, secret)
+    expect(page.locator("#jobsWrap")).to_be_hidden()
+    navigate(page, "network")
+    page.get_by_role("button", name="整机导出", exact=True).first.click()
+    navigate(page, "migration")
+    check_interrupted_save(page, output)
     unlock(page, secret)
     expect(page.locator("#jobsWrap")).to_be_hidden()
 
@@ -647,19 +743,22 @@ def check_cache(page):
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
 
-    def submit(data):
+    def submit(data, delayed=False):
         page.set_input_files("#artifactImport [name=file]", {
             "name": "fixture.tar.gz", "mimeType": "application/gzip", "buffer": data
         })
         page.fill("#artifactImport [name=digest]", hashlib.sha256(data).hexdigest())
-        page.locator("#artifactImport button").click()
-        expect(page.locator("#artifactImport button")).to_be_enabled()
+        if delayed:
+            delayed_upload(page, "#artifactImport", "**/api/v1/dependencies/*/import")
+        else:
+            page.locator("#artifactImport button").click()
+            expect(page.locator("#artifactImport button")).to_be_enabled()
 
     navigate(page, "dependencies")
     expect(page.locator("#cache-note")).to_contain_text("不能据此启动容器")
     page.locator("#artifact-title").click()
     expect(page.locator("#digest-help")).to_contain_text("填写转换结果的摘要")
-    submit(archive.getvalue())
+    submit(archive.getvalue(), delayed=True)
     expect(page.locator("#notice")).to_contain_text("摘要与结构检查通过，尚未验证启动")
     expect(page.locator("#artifacts")).to_contain_text("已缓存")
     submit(gzip.compress(b"not a root filesystem"))

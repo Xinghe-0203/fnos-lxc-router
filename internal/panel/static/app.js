@@ -42,6 +42,7 @@ let bridges = []
 let entries = []
 const jobs = new Map()
 const network = networkView(node)
+const transfers = transferView({ node, item, button, fetchAuth, notice, stale: () => !snapshot || snapshot.stale })
 const stateLabel = {
   running: '运行中',
   stopped: '已关机',
@@ -111,7 +112,7 @@ function apiURL(path) {
 // Discard non-API responses without showing their body or replaying a request.
 function expireSession(response, reason, writing) {
   response.body?.cancel().catch(() => {})
-  const message = reason + (writing ? '刚才的操作结果未确认，请核实状态，不要直接重复提交。' : '')
+  const message = reason + (writing || transfers.uploading ? '刚才的操作结果未确认，请核实状态，不要直接重复提交。' : '')
   lock()
   notice(message, true)
   $('#key').focus({ preventScroll: true })
@@ -194,6 +195,7 @@ function post(path, value = {}) {
 function onForm(selector, handler) {
   $(selector).addEventListener('submit', async (e) => {
     e.preventDefault()
+    const current = session
     const form = e.currentTarget,
       submit = form.querySelector('button[type=submit]')
     if (submit.disabled) return
@@ -203,7 +205,7 @@ function onForm(selector, handler) {
     try {
       await handler(new FormData(form))
     } catch (err) {
-      notice(err.message, true)
+      if (current === session) notice(err.message, true)
     } finally {
       submit.removeAttribute('aria-busy')
       if (form.id === 'loginform' || (snapshot && !snapshot.stale)) submit.disabled = false
@@ -547,7 +549,7 @@ function renderStatus() {
     !!blockers.length || form.querySelector('button').hasAttribute('aria-busy')
   $('#create-note').hidden = !blockers.length
   metric('#create-note', blockers.join(' · '), 'wait')
-  $('#import [name=file]').disabled = isLxc() || !active()
+  $('#import [name=file]').disabled = isLxc() || !active() || $('#import').hasAttribute('data-uploading')
   $('#import button').disabled = isLxc() || !active() || $('#import button').hasAttribute('aria-busy')
 }
 function chooseBridges() {
@@ -655,7 +657,7 @@ function snapshotAge() {
 function canRefreshDashboard() {
   return key && automatic.checked && !document.hidden && !$('#auto-label').hidden &&
     !$('dialog[open], button[aria-busy], #checks :focus-visible, #issues :focus-visible') &&
-    !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
+    !transfers.busy && !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
     !entries.some((row) => row.config.trialUntil)
 }
 function scheduleDashboard() {
@@ -744,7 +746,7 @@ async function load(background = false) {
       renderTrials()
       metric('#observed', '刷新失败', 'wait')
       metric('#service', '未确认', 'wait dot')
-      $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button,#exports button,#modalBody button').forEach(
+      $$('#create button,#instances button,#import button,#artifactImport button,#artifacts button,#exports button:not([data-cancel]),#modalBody button').forEach(
         (el) => (el.disabled = true)
       )
     }
@@ -1009,7 +1011,7 @@ function renderJobs() {
     ...[...jobs.values()].reverse().map((j) => {
       const label = [jobNames[j.kind] || j.kind, j.subject].filter(Boolean).join(' · ')
       if (j.status === 'failed') return item(label, '失败：' + (j.error || '未提供原因'))
-      if (j.status === 'done') return item(label, '已完成')
+      if (j.status === 'done') return item(label, j.kind === 'export' ? '已生成迁移包，电脑保存结果请另行核对。' : '已完成')
       if (j.misses) {
         const retry = button('重新查询', () => {
           j.misses = 0
@@ -1034,70 +1036,8 @@ function renderExports() {
   $('#exports').replaceChildren(
     ...[...jobs.values()]
       .filter((j) => j.kind === 'export' && j.status === 'done')
-      .map((j) => {
-        const save = button('保存到电脑', () => downloadExport(j))
-        save.disabled = snapshot.stale === true
-        return item('整机迁移包 · ' + j.subject, j.id, [save])
-      })
+      .map(transfers.exportRow)
   )
-}
-async function downloadExport(j) {
-  const current = session
-  const name = 'router-' + j.id + '.fnrb'
-  const file = await fetchAuth('exports/' + j.id, {}, 'application/octet-stream')
-  const disposition = file.headers.get('Content-Disposition')
-  const size = Number(file.headers.get('Content-Length'))
-  const allowed = ['attachment; filename=' + name, 'attachment; filename="' + name + '"']
-  const streaming = typeof window.showSaveFilePicker === 'function'
-  if (file.status !== 200 || !file.body || !allowed.includes(disposition) ||
-      (file.headers.has('Content-Length') && (!Number.isSafeInteger(size) || size < 3))) {
-    file.body?.cancel().catch(() => {})
-    throw new Error('迁移包响应不完整，未保存文件。')
-  }
-  if (!streaming && (!size || size > 64 * 1024 * 1024)) {
-    file.body.cancel().catch(() => {})
-    throw new Error('文件较大或大小未知，请用支持流式保存的桌面浏览器')
-  }
-  // .fnrb v1 is tar.gz. Confirm the gzip signature before opening a file
-  // picker, even if a gateway labelled its error page as a binary attachment.
-  const magic = [0x1f, 0x8b, 0x08], chunks = []
-  const reader = file.body.getReader()
-  let count = 0, out
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (current !== session) throw new Error('面板已锁定，下载已中止。')
-      if (done) break
-      for (let i = 0; i < value.length && count + i < magic.length; i++)
-        if (value[i] !== magic[count + i]) throw new Error('不是有效的迁移包，未保存文件。')
-      count += value.length
-      if (size && count > size) throw new Error('迁移包长度异常。')
-      if (streaming && count >= magic.length) {
-        if (!out) {
-          const target = await window.showSaveFilePicker({ suggestedName: name })
-          out = await target.createWritable()
-          for (const chunk of chunks) await out.write(chunk)
-        }
-        await out.write(value)
-      } else chunks.push(value)
-    }
-    if (count < magic.length || (size && count !== size)) throw new Error('迁移包下载不完整。')
-    if (out) await out.close()
-    else {
-      const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }))
-      const a = node('a')
-      a.href = url
-      a.download = name
-      a.click()
-      setTimeout(() => URL.revokeObjectURL(url), 5000)
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {})
-    if (out) await out.abort().catch(() => {})
-    if (error.name !== 'AbortError') throw error
-  } finally {
-    reader.releaseLock()
-  }
 }
 onForm('#loginform', async () => {
   key = $('#key').value.trim()
@@ -1156,19 +1096,22 @@ onForm('#create', async (d) => {
 onForm('#artifactImport', async (d) => {
   const kind = d.get('kind'),
     path = isLxc() ? 'local-rootfs-x86-64' : kind
-  const result = await api('dependencies/' + path + '/import', {
-    method: 'POST',
-    body: d.get('file'),
-    headers: { 'X-Artifact-SHA256': d.get('digest') }
-  })
-  if (!result?.imported) throw new Error('未收到入库确认，请刷新核实。')
+  const result = await transfers.upload($('#artifactImport'), d.get('file'), (signal) =>
+    api('dependencies/' + path + '/import', {
+      method: 'POST', body: d.get('file'), signal,
+      headers: { 'X-Artifact-SHA256': d.get('digest') }
+    })
+  )
+  if (result?.imported !== true) throw new Error('未收到入库确认，请刷新核实。')
   $('#artifactImport').reset()
   notice(isLxc() ? '摘要与结构检查通过，尚未验证启动。' : '镜像摘要核对通过，尚未验证启动。')
   $('#notice').scrollIntoView({ block: 'nearest' })
   await load()
 })
 onForm('#import', async (d) => {
-  const copy = await api('import', { method: 'POST', body: d.get('file') })
+  const copy = await transfers.upload($('#import'), d.get('file'), (signal) =>
+    api('import', { method: 'POST', body: d.get('file'), signal })
+  )
   if (copy?.imported !== true || typeof copy.id !== 'string' || !copy.id || !copy.hold ||
       entries.some((e) => e.config.id === copy.id))
     throw new Error('导入结果未确认，请刷新核对实例，不要直接重复导入。')
@@ -1196,6 +1139,7 @@ function lock() {
   pollTimer = null
   jobs.clear()
   queued.clear()
+  transfers.lock()
   info = {}
   entries = []
   bridges = []

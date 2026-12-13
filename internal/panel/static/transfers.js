@@ -1,0 +1,192 @@
+'use strict'
+
+// Keep browser transfers distinct from manager jobs. A completed export job
+// does not mean that the operator has saved the archive on this computer.
+function transferView({ node, item, button, fetchAuth, notice, stale }) {
+  const uploads = new Map(), downloads = new Map()
+
+  function indicator(label) {
+    const box = node('div', null, 'transfer')
+    const detail = node('div', label, 'caption')
+    const bar = node('progress')
+    bar.setAttribute('aria-label', label)
+    box.append(detail, bar)
+    return { box, detail, bar }
+  }
+
+  // Fetch does not report verified upload progress. In particular, the
+  // selected file's size tells us nothing about what the manager persisted.
+  async function upload(form, file, send) {
+    if (!file?.size) throw new Error('请选择非空文件。')
+    const controller = new AbortController()
+    const fields = [...form.querySelectorAll('input:enabled, select:enabled')]
+    const { box } = indicator('正在提交，等待服务端校验确认。请勿重复操作。')
+    box.setAttribute('role', 'status')
+    form.after(box)
+    form.dataset.uploading = ''
+    for (const input of fields) input.disabled = true
+    function release() {
+      uploads.delete(form)
+      delete form.dataset.uploading
+      for (const input of fields) input.disabled = false
+      box.remove()
+    }
+    uploads.set(form, { controller, release })
+    try {
+      return await send(controller.signal)
+    } catch (err) {
+      if (err instanceof TypeError || err.name === 'AbortError')
+        throw new Error('未收到服务端确认，请先刷新核对，不要直接重复导入。')
+      throw err
+    } finally {
+      if (uploads.get(form)?.controller === controller) release()
+    }
+  }
+
+  function exportRow(job) {
+    const existing = downloads.get(job.id)
+    if (existing) return existing.row
+    const save = button('保存到电脑', async () => {
+      if (downloads.has(job.id) || stale()) return
+      notice('')
+      const controller = new AbortController()
+      const status = indicator('正在核对迁移包响应…')
+      const cancel = button('取消下载', () => {
+        status.detail.textContent = '正在停止下载…'
+        cancel.disabled = true
+        controller.abort()
+      })
+      cancel.dataset.cancel = ''
+      status.box.append(cancel)
+      row.append(status.box)
+      save.disabled = true
+      downloads.set(job.id, { controller, row })
+      try {
+        const written = await receive(job.id, controller.signal, status, cancel)
+        if (!controller.signal.aborted)
+          notice(written ? '迁移包已保存到所选位置。' : '迁移包已交给浏览器。请在下载列表确认保存结果。')
+      } catch (err) {
+        // The lock screen owns its own notice, including gateway errors.
+        if (downloads.get(job.id)?.controller !== controller) return
+        if (controller.signal.aborted || err.name === 'AbortError') {
+          notice('下载已取消，未确认保存完成。请检查所选位置。')
+        } else if (err.name === 'SecurityError') {
+          throw new Error('无法打开保存窗口，请在支持文件保存的安全页面中重试。')
+        } else throw err
+      } finally {
+        if (downloads.get(job.id)?.controller === controller) {
+          downloads.delete(job.id)
+          status.box.remove()
+          save.disabled = stale()
+        }
+      }
+    })
+    save.disabled = stale()
+    const row = item('整机迁移包 · ' + job.subject, job.id, [save])
+    return row
+  }
+
+  async function receive(id, signal, status, cancel) {
+    const name = 'router-' + id + '.fnrb'
+    const file = await fetchAuth('exports/' + id, { signal }, 'application/octet-stream')
+    const disposition = file.headers.get('Content-Disposition')
+    const size = Number(file.headers.get('Content-Length'))
+    const allowed = ['attachment; filename=' + name, 'attachment; filename="' + name + '"']
+    const streaming = typeof window.showSaveFilePicker === 'function'
+    if (file.status !== 200 || !file.body || !allowed.includes(disposition) ||
+        (file.headers.has('Content-Length') && (!Number.isSafeInteger(size) || size < 3))) {
+      file.body?.cancel().catch(() => {})
+      throw new Error('迁移包响应不完整，未保存文件。')
+    }
+    if (!streaming && (!size || size > 64 * 1024 * 1024)) {
+      file.body.cancel().catch(() => {})
+      throw new Error('迁移包超过 64 MiB 或大小未知，请用支持流式保存的桌面浏览器。')
+    }
+
+    // .fnrb v1 is tar.gz. Only open a picker after inspecting the signature,
+    // even when an error page was presented as an octet-stream attachment.
+    const magic = [0x1f, 0x8b, 0x08], chunks = []
+    const reader = file.body.getReader()
+    let count = 0, out, aborting, lastUpdate = -Infinity
+    function abortOutput() {
+      if (typeof out?.abort === 'function' && !aborting) aborting = out.abort().catch(() => {})
+      return aborting
+    }
+    function check() {
+      if (signal.aborted) throw new DOMException('已取消下载', 'AbortError')
+    }
+    signal.addEventListener('abort', abortOutput, { once: true })
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        check()
+        if (done) break
+        for (let i = 0; i < value.length && count + i < magic.length; i++)
+          if (value[i] !== magic[count + i]) throw new Error('不是有效的迁移包，未保存文件。')
+        count += value.length
+        if (size && count > size) throw new Error('迁移包长度异常。')
+        if (count < magic.length) {
+          chunks.push(value)
+          continue
+        }
+        if (streaming && !out) {
+          status.detail.textContent = '请选择保存位置…'
+          const target = await window.showSaveFilePicker({ suggestedName: name })
+          check()
+          out = await target.createWritable()
+          check()
+          for (const chunk of chunks) {
+            await out.write(chunk)
+            check()
+          }
+        }
+        if (performance.now() - lastUpdate >= 160 || count === size) {
+          lastUpdate = performance.now()
+          if (size) {
+            status.bar.max = size
+            status.bar.value = count
+            status.detail.textContent = '已接收 ' + Math.floor(100 * count / size) + '%，尚未确认保存。'
+          } else status.detail.textContent = '正在接收迁移包，服务器未提供总大小。'
+        }
+        if (streaming) await out.write(value)
+        else chunks.push(value)
+        check()
+      }
+      if (count < magic.length || (size && count !== size)) throw new Error('迁移包下载不完整。')
+      cancel.disabled = true
+      status.detail.textContent = '已接收，正在完成保存…'
+      if (out) {
+        await out.close()
+        check()
+        return true
+      }
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }))
+      const a = node('a')
+      a.href = url
+      a.download = name
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+      return false
+    } catch (error) {
+      await Promise.all([reader.cancel().catch(() => {}), abortOutput()])
+      throw error
+    } finally {
+      signal.removeEventListener('abort', abortOutput)
+      reader.releaseLock()
+    }
+  }
+
+  function lock() {
+    for (const { controller, release } of uploads.values()) {
+      controller.abort()
+      release()
+    }
+    for (const { controller } of downloads.values()) controller.abort()
+    downloads.clear()
+  }
+  return {
+    upload, exportRow, lock,
+    get uploading() { return uploads.size > 0 },
+    get busy() { return uploads.size + downloads.size > 0 }
+  }
+}
