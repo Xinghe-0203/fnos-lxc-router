@@ -740,6 +740,7 @@ async function load(background = false) {
   const ticket = ++generation
   const obsolete = () => ticket !== generation || (background && !canRefreshDashboard())
   const refresh = $('#refresh')
+  const keyboardFocus = refresh.matches(':focus-visible')
   refresh.disabled = true
   $('#workspace').setAttribute('aria-busy', 'true')
   if (!background) metric('#observed', '正在刷新…')
@@ -816,6 +817,9 @@ async function load(background = false) {
     if (ticket === generation) {
       refresh.disabled = false
       $('#workspace').removeAttribute('aria-busy')
+      // Disabling a button moves keyboard focus to the document. Do not
+      // steal it back if the operator moved to another control meanwhile.
+      if (keyboardFocus && document.activeElement === document.body) refresh.focus({ preventScroll: true })
       scheduleDashboard()
     }
   }

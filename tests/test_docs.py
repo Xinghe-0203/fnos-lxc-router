@@ -1,5 +1,6 @@
 """Regression tests for the offline Markdown checker. Only private, temporary fixtures."""
 
+import base64
 import runpy
 import tempfile
 import unittest
@@ -62,6 +63,27 @@ class DocsTests(unittest.TestCase):
         self.check("![甲](docs/) [乙](docs/partial.webp) ![丙](docs/missing.webp)",
                    ["invalid image target", "invalid or truncated WebP",
                     "missing, linked or out-of-tree target"], 3)
+
+    def test_png_container(self):
+        # 1x1 PNG with a single image data chunk, independent of repository screenshots.
+        data = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4"
+                                "2mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        path = self.docs / "screen.PNG"
+        path.write_bytes(data)
+        self.check("![预检](docs/screen.PNG)", [], 1)
+        cases = {
+            "pointer": b"version https://git-lfs.github.com/spec/v1\n",
+            "truncated": data[:-1],
+            "trailing": data + b"x",
+            "corrupt IDAT": data[:42] + bytes([data[42] ^ 1]) + data[43:],
+            "missing IDAT": data[:33] + data[-12:],
+            "duplicate header": data[:33] + data[8:],
+            "oversized chunk": data[:33] + b"\xff\xff\xff\xffIDAT",
+        }
+        for name, bad in cases.items():
+            with self.subTest(name=name):
+                path.write_bytes(bad)
+                self.check("[窄屏](docs/screen.PNG)", ["invalid or truncated PNG"], 1)
 
 
 if __name__ == "__main__":

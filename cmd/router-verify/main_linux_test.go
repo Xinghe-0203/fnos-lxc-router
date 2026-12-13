@@ -123,6 +123,9 @@ func write(t *testing.T, p string, b []byte) {
 func newSample(t *testing.T) sample {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	s := sample{archive: filepath.Join(dir, "private-backup.tar"), key: filepath.Join(dir, "private-trust.pem"), work: filepath.Join(dir, "scratch")}
 	if err := os.Mkdir(s.work, 0700); err != nil {
 		t.Fatal(err)

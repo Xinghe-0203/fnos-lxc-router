@@ -134,6 +134,66 @@ def unlock(page, secret):
     expect(page.locator("#workspace")).to_be_visible(timeout=30000)
 
 
+def check_large_text(browser, origin, secret, output):
+    page = browser.new_page(locale="zh-CN", reduced_motion="reduce", has_touch=True,
+                            viewport={"width": 320, "height": 880})
+    visited = guard_docs(page, origin)
+    methods = []
+    page.on("request", lambda req: methods.append(req.method))
+    # Use the browser font preference, not a screenshot scale or a CSS override.
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Page.setFontSizes", {"fontSizes": {"standard": 24, "fixed": 24}})
+    page.goto(origin)
+    unlock(page, secret)
+    assert page.evaluate("getComputedStyle(document.documentElement).fontSize") == "21px"
+    assert page.evaluate("""() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      const buttons = [...document.querySelectorAll('.top button')];
+      return document.documentElement.scrollWidth === 320 &&
+        Math.abs(rect('#display').y - rect('#signout').y) < 2 &&
+        buttons.every(el => el.offsetWidth >= 44 && el.offsetHeight === 44);
+    }""")
+    capture(page, output, "lxc-demo-large-320", full=False)
+    for _ in range(2):
+        page.keyboard.press("Tab")
+    control = page.locator("#refresh")
+    expect(control).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(control).to_be_enabled()
+    expect(control).to_be_focused()
+
+    pending = []
+    page.route("**/api/v1/status", lambda route: pending.append(route), times=1)
+    with page.expect_request("**/api/v1/status"):
+        page.keyboard.press("Enter")
+    page.locator("#network-link").focus()
+    pending[0].continue_()
+    expect(control).to_be_enabled()
+    expect(page.locator("#network-link")).to_be_focused()
+    page.locator("#display").press("Enter")
+    page.keyboard.press("Escape")
+    expect(page.locator("#display")).to_be_focused()
+
+    def locked():
+        expect(page.locator("#login")).to_be_visible()
+        expect(page.locator("#workspace")).to_be_hidden()
+        expect(page.locator("#key")).to_have_value("")
+
+    page.reload()
+    locked()
+    unlock(page, secret)
+    page.goto(origin + "/style.css")
+    page.go_back(wait_until="commit")
+    locked()
+    unlock(page, secret)
+    # Headless Chromium can skip the back/forward cache; also exercise
+    # pagehide directly without claiming that a real cache hit happened.
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+    locked()
+    assert not visited and set(methods) == {"GET"}
+    page.close()
+
+
 def check_login(page, output):
     page.set_viewport_size({"width": 320, "height": 568})
     field = page.locator("#key")
@@ -1183,6 +1243,7 @@ def run(binary, chromium, output, cache_fixture=False, trial_expiry=False):
                     if mode == "kvm":
                         check_file_control(page, output, secret)
                     if mode == "lxc-demo":
+                        check_large_text(browser, origin, secret, output)
                         check_without_rootfs(page, output)
                         check_network(page, output)
                         check_monitor(page, output, secret)

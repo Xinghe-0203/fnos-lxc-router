@@ -1399,6 +1399,47 @@ progress {
     padding-inline: 7px;
   }
 }
+/* Follow the browser's text size, not just the viewport in pixels. */
+@media (max-width: 17em) {
+  .brand {
+    padding-inline: 0;
+    font-size: clamp(1rem, 8vw, 1.2rem);
+  }
+  #signout {
+    min-width: 44px;
+  }
+  #signout span, .gauge {
+    display: none;
+  }
+  nav {
+    display: grid;
+    grid-template-columns: 1fr minmax(min(60%, 6em), 1fr);
+  }
+  #auto-label, .refresh button {
+    min-height: 44px;
+  }
+  .refresh, .metrics article {
+    flex-wrap: wrap;
+  }
+  .refresh:has(#auto-label:not([hidden])) #observed, .metrics article div {
+    flex-basis: 100%;
+  }
+  .metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .metrics article {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .metrics article:has(.gauge:not([hidden])) h2 {
+    padding-right: 0;
+  }
+  .metrics strong {
+    margin: 0;
+  }
+}
 :root[data-opaque] {
   --sky: none;
   --paper: var(--solid);

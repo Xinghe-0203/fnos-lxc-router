@@ -82,3 +82,9 @@ ISTOREOS_25_FIXTURE="$image" ISTOREOS_25_RAW_TAR="$work/raw.tar" \
 两版均能看到 iStore 软件中心和 Firewall4 的软件清单，25 使用 apk、24 使用 opkg；未发现 OpenClash、Ruby 或 ruby-yaml。按 [OpenClash v0.48.002 的依赖说明](https://github.com/vernesong/OpenClash/blob/v0.48.002/README.md)，仅缓存插件不会安装依赖或提供 Mihomo 内核。来宾里即使有 kmod 包，LXC 仍共享 fnOS 内核，不能据此确认 TUN、TPROXY 等能力，更不能将来宾模块加载到 NAS。
 
 [iStoreOS 主仓库](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING)标注 GPL-2.0-only，[OpenClash 主仓库](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE)为 MIT。各组件、商标及其他文件仍受各自条款约束。本仓库只提供工具和校验记录，不分发原厂固件、衍生归档或 OpenClash。
+
+### 24.10.8 启动前审查
+
+**只读观察，未执行来宾程序。** `/sbin/init` 有容器判断，但启动链仍包含特殊挂载和 `kmodloader`（S10）、`block mount`（S11）及有条件的 `rmmod`（S25）。`99-default_network` 找不到 `eth` 接口就返回。QuickStart、Docker、LinkEase 均有启动链接，Docker 配置引用 `docker0`。S45 调用 `is-opkg arch` 和 `link_meta`，不足以判断开机是否联网下载。
+
+**待验证。** 容器共享测试宿主内核，挂载或模块操作可能被拒；即使只在容器内生成 `docker0` 网桥，也不符合仅有 `lo` 的条件。保留非特权、无网卡、仅受管根盘的隔离，不开放模块权限或透传设备。下一轮 Debian Incus 停机复测只用 OpenWrt，不加入原版 iStoreOS。模拟和 OpenWrt 实测均不能证明 iStoreOS 兼容。

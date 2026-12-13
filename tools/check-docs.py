@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for this repo's inline Markdown links, ATX headings and WebP captures.
+"""Offline checks for this repo's inline Markdown links, ATX headings and WebP/PNG captures.
 
 Not a general Markdown renderer. See docs/development.zh-CN.md for the supported subset.
 """
@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import unicodedata
+import zlib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -68,11 +69,42 @@ def local_path(root, page, path):
     return target
 
 
+def complete_png(path):
+    """Check framing and chunk CRCs, not pixel content. Never decompress image data."""
+    with path.open("rb") as stream:
+        if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+            return False
+        first, has_data = True, False
+        while True:
+            header = stream.read(8)
+            if len(header) != 8:
+                return False
+            size, tag = int.from_bytes(header[:4], "big"), header[4:]
+            if first != (tag == b"IHDR") or (first and size != 13) or size >= 1 << 31:
+                return False
+            first = False
+            if tag == b"IDAT" and size:
+                has_data = True
+            crc, left = zlib.crc32(tag), size
+            while left:
+                block = stream.read(min(left, 65536))
+                if not block:
+                    return False
+                crc = zlib.crc32(block, crc)
+                left -= len(block)
+            if stream.read(4) != crc.to_bytes(4, "big"):
+                return False
+            if tag == b"IEND":
+                return size == 0 and has_data and not stream.read(1)
+
+
 def validate_target(target, fragment, image, pages):
     if target is None or not (target.is_file() or target.is_dir()):
         return "missing, linked or out-of-tree target"
     if image and (not target.is_file() or not target.stat().st_size):
         return "invalid image target"
+    if target.suffix.lower() == ".png" and (not target.is_file() or not complete_png(target)):
+        return "invalid or truncated PNG"
     if target.suffix.lower() == ".webp":
         if not target.is_file():
             return "invalid screenshot"

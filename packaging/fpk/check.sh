@@ -7,6 +7,7 @@ export GOTOOLCHAIN=local GOPROXY=off
 python3 -OB tools/check-docs.py
 python3 -OB tests/test_docs.py
 python3 -OB tests/test_fpk.py
+python3 -OB tests/test_openwrt_metadata.py
 for script in packaging/fpk/{*.sh,src/cmd/*}; do bash -n "$script"; done
 for script in internal/panel/static/*.js; do node --check "$script"; done
 go vet ./...

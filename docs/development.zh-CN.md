@@ -41,7 +41,7 @@ python3 tools/check-docs.py
 python3 tests/test_docs.py
 ```
 
-[检查器](../tools/check-docs.py)扫描根目录及 `docs`、`cmd`、`internal`、`packaging` 下的 Markdown，核对行内相对链接、仓库根路径、图片和本仓库常用的 [GitHub 标题锚点](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#section-links)。对于 WebP，还核对文件头与声明长度。缺文件、错误锚点、目录越界和未闭合的代码围栏会报告位置并返回非零状态。外链不会被访问。
+[检查器](../tools/check-docs.py)扫描根目录及 `docs`、`cmd`、`internal`、`packaging` 下的 Markdown，核对行内相对链接、仓库根路径、图片和本仓库常用的 [GitHub 标题锚点](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#section-links)。对于 WebP，还核对文件头与声明长度；对 PNG 核对分块结构与 CRC，不解码像素。缺文件、错误锚点、目录越界和未闭合的代码围栏会报告位置并返回非零状态。外链不会被访问。
 
 这不是完整的 Markdown 渲染器。自定义 HTML 锚点、引用式链接和跨行语法不在支持范围；截图内容、脱敏与布局仍需人工检查。修改下载表后另跑[演示回归](#一条命令回归演示流程)核对固定版本。
 

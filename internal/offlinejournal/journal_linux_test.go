@@ -32,7 +32,11 @@ func (b backendTest) Stop(_ context.Context, r incuslocal.Record) (incuslocal.St
 
 func reserveTest(t *testing.T) (*Store, string) {
 	t.Helper()
-	s, e := Open(filepath.Join(t.TempDir(), "ledger"))
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, e := Open(filepath.Join(dir, "ledger"))
 	if e != nil {
 		t.Fatal(e)
 	}
