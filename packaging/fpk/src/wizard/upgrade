@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "先停止来宾并在应用目录之外保存、验证已有数据。第一个字段用于兼容旧版；飞牛可能预填它，不能替代本次确认。请主动输入本版确认词。若确认词已预填，请清空后重新输入。"
+        "helpText": "请先停止来宾，在应用目录外备份并验证数据。第一个 BACKUP 字段用于兼容旧版，飞牛可能预填，不能代替本次确认。若本版专用确认框已预填，请取消更新，保留现有安装。"
       },
       {
         "type": "text",
@@ -17,11 +17,11 @@
       },
       {
         "type": "text",
-        "field": "wizard_confirm_upgrade_0_1_7",
-        "label": "已核对本次备份，请输入 UPDATE-0.1.7",
+        "field": "wizard_confirm_upgrade_0_1_8",
+        "label": "已核对本次备份，请输入 UPDATE-0.1.8",
         "rules": [
           { "required": true, "message": "未确认本次备份，请取消更新。" },
-          { "pattern": "^UPDATE-0\\.1\\.7$", "message": "请输入本版本的准确确认词。" }
+          { "pattern": "^UPDATE-0\\.1\\.8$", "message": "请输入本版本的准确确认词。" }
         ]
       }
     ]

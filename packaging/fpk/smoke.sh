@@ -8,7 +8,9 @@ temp=$(mktemp -d)
 cd "$temp"
 export TRIM_APPNAME=fnos-router TRIM_APPDEST="$temp/fnos-router/target" TRIM_PKGVAR="$temp/fnos-router/var"
 export TRIM_TEMP_LOGFILE="$temp/message"
-unset wizard_control_key wizard_confirm_backup wizard_confirm_upgrade_0_1_7 wizard_confirm_remove_0_1_7
+unset TRIM_APP_STATUS wizard_control_key wizard_confirm_backup
+unset wizard_confirm_upgrade_0_1_7 wizard_confirm_remove_0_1_7
+unset wizard_confirm_upgrade_0_1_8 wizard_confirm_remove_0_1_8
 mkdir -p "$TRIM_APPDEST" "$TRIM_PKGVAR"
 if [[ -d $pkg ]]; then
     cp -R "$pkg/cmd" .
@@ -73,20 +75,27 @@ echo test > "$TRIM_PKGVAR/keep.me"
 TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=skip expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_upgrade_0_1_7=UPDATE-0.1.7 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_7=update-0.1.7 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_7=UPDATE-0.1.6 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_remove_0_1_7=REMOVE-0.1.7 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_7=UPDATE-0.1.7 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_7=UPDATE-0.1.7 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=backup wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_7=UPDATE-0.1.7 expect 1 cmd/upgrade_init
+for invalid in '' BACKUP UPDATE-0.1.7 UPDATE-0X1X8 update-0.1.8 REMOVE-0.1.8; do
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8="$invalid" expect 1 cmd/upgrade_init
+done
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_remove_0_1_8=REMOVE-0.1.8 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 cmd/upgrade_init
 cmd/upgrade_callback
 expect 1 cmd/uninstall_init
 TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
 grep -q '更新向导' "$TRIM_TEMP_LOGFILE"
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/uninstall_init
 wizard_confirm_backup=BACKUP expect 1 cmd/uninstall_init
-wizard_confirm_upgrade_0_1_7=UPDATE-0.1.7 expect 1 cmd/uninstall_init
-wizard_confirm_remove_0_1_7=REMOVE-0.1.7 cmd/uninstall_init
+wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/uninstall_init
+wizard_confirm_remove_0_1_7=REMOVE-0.1.7 expect 1 cmd/uninstall_init
+for invalid in '' BACKUP REMOVE-0.1.7 REMOVE-0X1X8 remove-0.1.8 UPDATE-0.1.8; do
+    wizard_confirm_remove_0_1_8="$invalid" expect 1 cmd/uninstall_init
+done
+wizard_confirm_remove_0_1_8=REMOVE-0.1.8 cmd/uninstall_init
 cmd/uninstall_callback
 [[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
 if grep -Fq "$key" "$TRIM_TEMP_LOGFILE"; then echo "secret leak" >&2; exit 1; fi

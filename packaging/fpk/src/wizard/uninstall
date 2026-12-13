@@ -4,15 +4,15 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "卸载可能移除应用数据。请先关闭来宾系统并在应用目录之外保存、验证备份。更新确认词不能用于卸载。若控件已预填，请清空后重新输入。"
+        "helpText": "卸载可能移除应用数据。请先停止来宾，在应用目录外备份并验证数据。更新确认词不能用于卸载。若卸载确认框已预填，请取消卸载，保留现有安装。"
       },
       {
         "type": "text",
-        "field": "wizard_confirm_remove_0_1_7",
-        "label": "确认无需保留数据或已独立备份，请输入 REMOVE-0.1.7",
+        "field": "wizard_confirm_remove_0_1_8",
+        "label": "确认无需保留数据或已独立备份，请输入 REMOVE-0.1.8",
         "rules": [
           { "required": true, "message": "未确认备份，请取消卸载。" },
-          { "pattern": "^REMOVE-0\\.1\\.7$", "message": "请输入本版本的卸载确认词。" }
+          { "pattern": "^REMOVE-0\\.1\\.8$", "message": "请输入本版本的卸载确认词。" }
         ]
       }
     ]
