@@ -28,6 +28,18 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 
 检查脚本对管理面板 JS 和 Shell 做语法检查，执行 `go vet`、Go 竞态测试、静态编译，在临时目录生成与正式打包相同的文件布局，校验清单及嵌入资源。这一步不执行 fnpack，不下载固件，不发布 FPK，不启动 LXC、KVM 或调整网桥。默认还会验证本地 Unix 套接字，测试请求只访问临时进程。完整 FPK 的双层归档验证由本地构建单独执行。
 
+## 手动安装与签名提示
+
+在隔离、可回滚的 x86-64 fnOS 测试系统，确认已建立可用的应用存储空间。以测试管理员进入 **应用中心 → 手动安装 → 从电脑上传**，选中本次自建并已核对摘要的 FPK。按[飞牛官方测试说明](https://developer.fnnas.com/docs/quick-started/test-application)区分以下提示：
+
+| 应用中心提示 | 处理 |
+| --- | --- |
+| 未经验证应用安全提示 | 使用 `--nosign` 的本地包可能出现。仅在获准的隔离开发机上核对本次包的来源和摘要，按系统对**这个包**的提示操作。 |
+| 安装文件校验失败 | 停止安装，检查证书有效性、注销状态和应用归属，不按普通的未签名提示处理。 |
+| 无法校验安装文件 | 停止安装，核对测试机到校验服务的连接。不要关闭签名验证、信任任意来源或更改宿主网络来绕过。 |
+
+安装向导完成后，在应用中心点「打开」。[隔离虚拟机实测记录](../../docs/validation.zh-CN.md)包含 0.1.2 的仪表盘与复测清单。[appcenter-cli](https://developer.fnnas.com/docs/cli/appcentercli) 的交互和手动安装不一定相同；从项目目录安装也不能证明最终 FPK 可用。
+
 ## 安装、运行与数据
 
 - 飞牛创建专用包用户，不授予 root、额外用户组、共享目录或开放 API 权限。系统需有 Bash、coreutils、grep、flock、支持 Unix 套接字的 curl 及正常的 Linux /proc。缺少能力时不自动安装、不降级到公共端口。
@@ -40,8 +52,10 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 用非 root 用户，只对自己刚构建的可信包运行：
 
 ```sh
-packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.2*.fpk --offline
-packaging/fpk/smoke.sh packaging/fpk/dist/*0.1.2*.fpk --socket
+version=$(awk '$1 == "version" {print $3}' packaging/fpk/src/manifest)
+pkg="packaging/fpk/dist/fnos-router-$version-x86-preview-unsigned.fpk"
+bash packaging/fpk/smoke.sh "$pkg" --offline
+bash packaging/fpk/smoke.sh "$pkg" --socket
 ```
 
 前者在临时目录检查向导输入、密钥权限、重复安装、路径归属、失效 PID、升级及卸载确认。后者额外启动真实管理器，检查本地 Unix 套接字、模拟网关请求、静态资源、密钥和重复启停。两者都不在 NAS 上安装，也不操作任何虚拟机。云端若禁用 Unix 套接字，第二步会失败，不能算作通过。
