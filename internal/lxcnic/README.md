@@ -20,6 +20,8 @@
 
 ## 接入真实运行时前
 
+可执行[原生 LXC 与 OVS 的只读接入前复核](activation.zh-CN.md)。即使所有证据相符，它也不会接网。
+
 当前运行时对原有无网卡配置做精确归属检查。不能追加配置片段、另传运行配置、直接替换原文件或放宽检查。需要另行设计由运行时所有者实现的类型化状态转换：**在同一排他事务中**核对当前身份、修订、授权和地址状态，持久记录待定操作，准备独立可用的限时撤回措施，验证允许的唯一新配置、处理管理失联，再独立复核本实例新端口的归属、access VLAN 和原拓扑；失败时只能撤回确认属于本次的对象。无法确认时保持隔离。完整条件见[网络验收](../../docs/network-and-acceptance.zh-CN.md)。
 
 [LXC 网络手册](https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html)和 [LXC 6.0 稳定分支网络实现](https://github.com/lxc/lxc/blob/stable-6.0/src/lxc/network.c#L662-L713)表明，配置 veth 桥接和单个 VLAN 与修改宿主路由不是一回事；上游先添加端口，再设置 VLAN，不是原子事务。不能仅凭模板就判断全程隔离。必须按目标系统的实际 LXC、[OVS 行查询语义](https://github.com/openvswitch/ovs/blob/v3.5.0/lib/db-ctl-base.c#L851-L933)、[VLAN 策略](https://docs.openvswitch.org/en/latest/faq/vlan/)及实际端口回读逐项验收。
