@@ -2,6 +2,8 @@
 
 **结论：不放行。** [候选 `6f5fef8`](https://github.com/Xinghe-0203/fnos-lxc-router/commit/6f5fef80ffbf45aabce6be35077daf2d9b99eef8) 的 [源代码 CI](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49370444149) 已通过；在云端以两种不同的构建权限掩码生成无签名 FPK，归档权限与助手载荷核对通过。这不是应用中心验签或飞牛安装结果。候选包含 [root 本机根盘准备工具](../cmd/router-lxc-seed/README.md)、[独立 root 核对入口](native-review.zh-CN.md)和 [OVS 只读预检](../internal/lxcnic/activation.zh-CN.md)。网页面板以普通包账户运行，预检不接网。飞牛上的原生启停、实际转发和换机恢复仍未验证；请勿把家庭网关或 DNS 指向候选地址。
 
+**后续源码验证：** [OVS 接入与撤回事务候选 `b04906d`](https://github.com/Xinghe-0203/fnos-lxc-router/commit/b04906d6f05610c5ea16f436ca809b97cb387c17) 的 [CI](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49388565570) 已通过。另用 OVS 3.5.0 的内存引擎验证了原子提交、冲突拒绝和撤回，未连接网桥或来宾。这是[离线事务编码](../internal/lxcnic/activation.zh-CN.md#已实现的离线事务编码)，没有发送入口，不能计为接网、故障回退或已装包证据。此提交未生成新的签名 FPK。
+
 ## 先辨认操作入口
 
 | 在哪里操作 | 能做什么 | 到哪一步必须停 |
