@@ -2,7 +2,7 @@ package incuslocal
 
 import "context"
 
-// InspectSettled is exclusively for explicit local-admin reconciliation.
+// InspectSettled is for explicit local-admin reconciliation and diagnostics.
 // It only issues GETs and does not change the client's in-memory quarantine.
 // Require an idle dedicated project around two identical live observations.
 func (c *Client) InspectSettled(ctx context.Context, r Record) (Status, error) {

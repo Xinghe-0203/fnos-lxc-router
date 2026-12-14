@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fnos-router/internal/incuslocal"
+	"fnos-router/internal/offlinediag"
 	"fnos-router/internal/offlinejournal"
 )
 
@@ -22,6 +23,7 @@ const help = `用法（独立 Linux 测试机的本地管理员）：
   router-offline maintenance release <本次 holdId>
   router-offline reserve <已验证的 Incus 镜像指纹> <本地存储池>
   router-offline status <预留 ID>（只读本地日志，不查实时状态）
+  router-offline diagnostic <预留 ID>（只读脱敏诊断，不作为维护或升级凭证）
   router-offline inspect|create|start|stop <预留 ID>
   router-offline reconcile <预留 ID> <create|start|stop> <已核对的 UUID> <inspect 返回的 review>
 维护暂停仅限制本机执行器写入（含 stop 和 reconcile），不会关机或授权升级、恢复。
@@ -57,7 +59,7 @@ func execute(args []string) error {
 		if len(args) != 5 {
 			return errors.New(help)
 		}
-	case "status", "inspect", "create", "start", "stop":
+	case "status", "diagnostic", "inspect", "create", "start", "stop":
 		if len(args) != 2 {
 			return errors.New(help)
 		}
@@ -77,6 +79,9 @@ func execute(args []string) error {
 	defer cancelSignal()
 	ctx, cancel := context.WithTimeout(cancelCtx, 2*time.Minute)
 	defer cancel()
+	if args[0] == "diagnostic" {
+		return writeDiagnostic(ctx, os.Stdout, ledger, args[1], incuslocal.New().InspectSettled)
+	}
 	if args[0] == "reconcile" {
 		return reconcile(ctx, os.Stdout, ledger, args, incuslocal.New().InspectSettled)
 	}
@@ -145,4 +150,17 @@ func (cmd maintenanceCommand) write(out io.Writer, root string) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(st)
+}
+
+func writeDiagnostic(ctx context.Context, out io.Writer, root, id string, probe offlinejournal.Probe) error {
+	snapshot := offlinejournal.Diagnostic(ctx, root, id, probe)
+	line, err := offlinediag.Encode(snapshot, time.Now())
+	if err != nil {
+		return err
+	}
+	n, err := out.Write(line)
+	if err != nil || n != len(line) {
+		return errors.New("未能完整写出脱敏诊断")
+	}
+	return nil
 }
