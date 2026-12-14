@@ -59,11 +59,14 @@ func fixedRows(p AccessPin) [6]map[string]any {
 	}
 }
 
+func accessTable(i int) string {
+	return [...]string{"Open_vSwitch", "Bridge", "Port", "Interface", "Port", "Interface"}[i]
+}
+
 func selectOnly(p AccessPin, id string) ([]byte, error) {
 	if !p.valid() || !validID(id) {
 		return nil, ErrActivationTopology
 	}
-	tables := [6]string{"Open_vSwitch", "Bridge", "Port", "Interface", "Port", "Interface"}
 	params := []any{"Open_vSwitch"}
 	for i, row := range fixedRows(p) {
 		cols := []string{"_version"}
@@ -79,7 +82,7 @@ func selectOnly(p AccessPin, id string) ([]byte, error) {
 			where = append(where, []any{"name", "==", row["name"]})
 		}
 		slices.Sort(cols)
-		params = append(params, readSelection{"select", tables[i], where, cols})
+		params = append(params, readSelection{"select", accessTable(i), where, cols})
 	}
 	return json.Marshal(struct {
 		Method string `json:"method"`
