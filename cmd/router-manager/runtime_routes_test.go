@@ -128,6 +128,11 @@ func TestFPKRuntimeRequiresNativeRouteAndBothCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.cancelJobs()
+	reads := 0
+	s.panelRead = func() guestObservation {
+		reads++
+		return guestObservation{Source: "none", State: "unknown", Reason: "not-configured"}
+	}
 	for _, tc := range []struct {
 		admin, auth bool
 		code        int
@@ -147,5 +152,8 @@ func TestFPKRuntimeRequiresNativeRouteAndBothCredentials(t *testing.T) {
 		if (rec.Code == 200) != strings.Contains(rec.Body.String(), `"guest"`) {
 			t.Fatal("guest status disclosed to wrong caller")
 		}
+	}
+	if reads != 1 {
+		t.Fatal("guest source consulted outside authenticated read")
 	}
 }

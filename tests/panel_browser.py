@@ -486,6 +486,34 @@ def check_runtime_admission(page, data):
     group = page.locator('#checks [data-group="Firewall4 与策略路由"]')
     expect(group).to_have_attribute("data-ids", " ".join(firewall))
     expect(page.locator("#verdict")).to_have_text("必要项通过")
+    # The browser's wall clock need not match the manager's. Age is bounded
+    # on the server and continues advancing without any additional requests.
+    data["status"]["observedAt"] = "2026-01-01T00:00:00Z"
+    sample = {"source": "operator-snapshot", "reason": "observed", "state": "running",
+              "checkedAtMs": 1767225600000, "observedAtMs": 1767225580000}
+    data["instances"] = dict(lxc, guest=sample)
+    refresh(page)
+    expect(page.locator("#guest")).to_have_text("采样时运行")
+    expect(page.locator("#guest-note")).to_contain_text("管理员快照 · 非实时")
+    expect(page.locator("#file-state")).to_contain_text("插件安装与运行未探测")
+    expect(page.locator("#instances button")).to_have_count(0)
+    page.clock.fast_forward(10001)
+    expect(page.locator("#guest")).to_have_text("未确认")
+    expect(page.locator("#guest-note")).to_contain_text("已过期")
+    expect(page.locator("#freshness")).to_be_hidden()
+    data["instances"] = dict(lxc, guest=dict(sample, state="stopped"))
+    refresh(page)
+    expect(page.locator("#guest")).to_have_text("采样时关机")
+    data["instances"] = 503
+    refresh(page)
+    expect(page.locator("#guest")).to_have_text("未确认")
+    expect(page.locator("#guest-note")).to_have_text("来宾状态读取失败")
+    for invalid in (dict(sample, source="journal"), dict(sample, observedAtMs=1767225600001),
+                    dict(sample, checkedAtMs=1767225610000), dict(sample, state="starting")):
+        data["instances"] = dict(lxc, guest=invalid)
+        refresh(page)
+        expect(page.locator("#guest")).to_have_text("未确认")
+    del data["status"]["observedAt"]
     for wrong in [dict(lxc, runtime="kvm"),
                   {"instances": [{"config": {"name": "wrong-backend"}, "state": "running"}]}]:
         data["instances"] = wrong

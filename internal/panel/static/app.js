@@ -471,7 +471,10 @@ function guestSummary() {
 }
 // A host preflight, cached rootfs or KVM manifest cannot identify an LXC
 // guest. Keep these readings separate from the editable network plan.
+let guestTimer
 function renderGuest() {
+  clearTimeout(guestTimer)
+  if (!snapshot) return
   if (!isLxc()) {
     metric('#guest', snapshot.instanceError ? '待确认' : String(entries.length))
     if (!snapshot.instanceError) $('#guest').append(node('small', ' 个已配置'))
@@ -479,14 +482,37 @@ function renderGuest() {
       active() ? (info.demo ? '模拟 · ' : '') + guestSummary() : '未读取运行状态')
     return
   }
-  metric('#guest', info.demo ? '模拟' : '未确认', 'wait')
   const guest = snapshot.guest
+  // The panel does not contact the guest. Account for time spent waiting
+  // for every list too, using the start of the read phase as an upper bound.
+  if (!info.demo && !snapshot.instanceError && !snapshot.stale && !snapshot.outdated &&
+      guest?.source === 'operator-snapshot' && guest.reason === 'observed' &&
+      ['running', 'stopped'].includes(guest.state) &&
+      Number.isSafeInteger(guest.observedAtMs) && guest.observedAtMs > 0 &&
+      Number.isSafeInteger(guest.checkedAtMs) && guest.checkedAtMs <= 8640000000000000 &&
+      guest.checkedAtMs >= guest.observedAtMs && guest.checkedAtMs >= snapshot.sampled.server) {
+    const remaining = 30000 - (guest.checkedAtMs - guest.observedAtMs) - Math.ceil(snapshotAge())
+    if (remaining > 0) {
+      metric('#guest', guest.state === 'running' ? '采样时运行' : '采样时关机', 'info')
+      metric('#guest-note', '管理员快照 · 非实时 · ' + timeFormat.format(guest.observedAtMs))
+      // This expiry is independent of optional 1-minute dashboard polling.
+      guestTimer = setTimeout(renderGuest, remaining)
+      return
+    }
+    metric('#guest', '未确认', 'wait')
+    metric('#guest-note', '快照已过期，请重新采集')
+    return
+  }
+  metric('#guest', info.demo ? '模拟' : '未确认', 'wait')
   const missing = guest?.source === 'none' && guest.state === 'unknown'
   metric('#guest-note',
     info.demo ? '不读取真实来宾' :
     snapshot.outdated || snapshot.stale ? '待刷新' :
     snapshot.instanceError ? '来宾状态读取失败' :
     missing && guest.reason === 'not-configured' ? '未配置来宾诊断' :
+    missing && guest.reason === 'no-sample' ? '尚无管理员快照' :
+    missing && guest.reason === 'untrusted' ? '无法核实快照来源' :
+    missing && guest.reason === 'invalid-or-expired' ? '快照不匹配或已过期' :
     missing && guest.reason === 'standalone' ? '独立模式未采集来宾' : '缺少可信来宾状态')
 }
 function overview() {
@@ -907,7 +933,10 @@ function scheduleDashboard() {
   } else if (age < 2 * minute) dashboardTimer = setTimeout(scheduleDashboard, 2 * minute - age)
 }
 automatic.addEventListener('change', scheduleDashboard)
-document.addEventListener('visibilitychange', scheduleDashboard)
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && key && snapshot && isLxc()) renderGuest()
+  scheduleDashboard()
+})
 async function load(background = false) {
   clearTimeout(dashboardTimer)
   const ticket = ++generation
@@ -1430,6 +1459,7 @@ function lock() {
   session++
   generation++
   clearTimeout(pollTimer)
+  clearTimeout(guestTimer)
   clearTimeout(trialTimer)
   clearTimeout(dashboardTimer)
   automatic.checked = false

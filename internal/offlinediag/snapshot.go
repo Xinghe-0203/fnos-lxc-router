@@ -1,5 +1,6 @@
-// Package offlinediag accepts only a small, anonymous, point-in-time
-// diagnostic. No signer, identity, action, or authorization is implied.
+// Package offlinediag validates anonymous diagnostic snapshots and the
+// separate local panel envelope. Neither format is signed or authorizes
+// actions; a panel reader must independently authenticate its source.
 package offlinediag
 
 import (

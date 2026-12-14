@@ -52,6 +52,10 @@ Incus 上游在 [#4566](https://github.com/lxc/incus/pull/4566) 合入了复制�
 
 **下次隔离实测的两道门槛。** 先确认客户端与服务端来自可信渠道，且已按发行渠道核对安全修补状态；再只读确认目标服务端的 `/1.0` 扩展清单含 `backup_import_copy`，并核对匹配客户端的实际选项。官方 [Incus 7.7.0 标签的服务端扩展清单](https://raw.githubusercontent.com/lxc/incus/v7.7.0/internal/version/api.go)不含这项能力；[后续上游提交](https://github.com/lxc/incus/commit/8fc108753883ac7a219c84adbaae3b4c338bd3de)已添加，但主分支文档和客户端帮助都不能证明已安装的发布版支持。任一条件不满足，就停在验签和预检；两道门槛都通过后，仍须验证受限项目中的实际导入，以及断网新副本能启动，才算恢复通过。
 
+**发行版复核（2026-12-14）。** [上游发行目录](https://linuxcontainers.org/incus/downloads/)列出的 [7.7.0](https://github.com/lxc/incus/blob/v7.7.0/internal/version/api.go)、[7.0.2](https://github.com/lxc/incus/blob/v7.0.2/internal/version/api.go) 与 [6.0.7](https://github.com/lxc/incus/blob/v6.0.7/internal/version/api.go) 扩展表均无 `backup_import_copy`。对 [Debian 13 backports](https://packages.debian.org/trixie-backports/incus) 的 `7.0.2-4~bpo13+1`，另核对 08:11 UTC [签名索引](https://deb.debian.org/debian/dists/trixie-backports/InRelease)和源码散列；原始源码与打包补丁均未见该扩展或请求头。以上为静态检查，未安装或运行服务端。
+
+[stable-7.0 分支快照](https://github.com/lxc/incus/blob/81ff7ca361c6a82d8646a4271c67a09e71b8491f/internal/version/api.go#L615)已有此扩展及[服务端处理](https://github.com/lxc/incus/blob/81ff7ca361c6a82d8646a4271c67a09e71b8491f/cmd/incusd/instances_post.go#L1376)，但分支不等于发行版。[双服务器复制](https://linuxcontainers.org/incus/docs/main/howto/move_instances/)还需经认证的网络连接，不能代替离线归档恢复。不要为迁移开放管理接口。
+
 ## 2. 停机前列清单
 
 1. 记录设备架构、原实例名称和身份、系统版本、存储池、网络配置集、网桥、VLAN、MAC、网段、网关和 DNS。另记主路由的管理地址，以及测试客户端原来的网关和 DNS。
@@ -88,6 +92,8 @@ KVM 实验管理器每个独立数据目录最多保留 **80 份**成品 `.fnrb`
 2. **内容与空间。** 原生流保留原字节，不在宿主解包安装。检查是否包含登记的根文件系统、受管依赖卷和已复核的快照。压缩流和展开流各有大小上限；预检还要预留暂存及恢复空间。通过检查不代表每项数据都能使用，实际内容、文件权限和插件仍应在目标机复测。
 3. **一次性复核。** 目标必须同架构、使用新身份且不能覆盖已有卷。有网卡时还须绑定目标 OVS 桥名称和 UUID 并保持断网。重新预检后旧确认作废；导入前再次核对。尝试导入后若结果不确定，应保持离线，核对实例和卷，不能自动重试或清理。
 4. **实际限制。** [本机离线生命周期库](../internal/incuslocal/README.md)目前只接受无网卡的受管根盘实例。迁移格式能描述网卡、额外卷或 TUN，**不代表该执行器已经允许带这些设备恢复**。禁止通过放宽项目限制来跳过这一步。
+
+**历史快照要逐份复核，不能沿用当前实例的断网结论。** 上述分支中，[配置和设备覆盖](https://github.com/lxc/incus/blob/81ff7ca361c6a82d8646a4271c67a09e71b8491f/cmd/incusd/api_internal.go#L956-L1017)写入当前实例；快照虽会处理部分身份字段，仍[按各自的配置、设备和配置集建档](https://github.com/lxc/incus/blob/81ff7ca361c6a82d8646a4271c67a09e71b8491f/cmd/incusd/api_internal.go#L1150-L1185)。回退前逐份核对快照，回退后在关机状态下再次核对实际展开配置、所有权、卷、`boot.autostart=false`、网卡及旧桥绑定。不能假定快照也有 `attached=false`、`connected=false`。当前执行器要求无网卡；隔离未重验，不得启动快照恢复出的实例或接网。
 
 ### 已有归档，能先在电脑上检查吗？
 

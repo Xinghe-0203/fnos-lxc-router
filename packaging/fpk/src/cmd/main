@@ -7,15 +7,27 @@ control_key=${wizard_control_key:-}
 unset wizard_control_key TRIM_API_TOKEN
 
 fail() {
+    local log=${TRIM_TEMP_LOGFILE:-} root
     echo "$1" >&2
-    # A diagnostic path must not turn a refused setup into a key overwrite.
-    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE &&
-          ( -z ${TRIM_PKGVAR:-} || ( $TRIM_TEMP_LOGFILE != "$TRIM_PKGVAR/management.key" &&
-            ! $TRIM_TEMP_LOGFILE -ef $TRIM_PKGVAR/management.key ) ) ]]; then
-        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    # The framework's optional diagnostic must not overwrite a credential,
+    # receipt or backup. Keep stderr if the path is unsafe or already used.
+    if [[ $log == /* && ! -L $log && -n ${TRIM_PKGVAR:-} ]] &&
+        root=$(readlink -e -- "$TRIM_PKGVAR") && log=$(readlink -m -- "$log") &&
+        [[ -d $root && $root != / && $log != "$root" && $log != "$root/"* ]]; then
+        if [[ ! -e $log ]]; then
+            (set -C; echo "$1" > "$log") || :
+        elif [[ -f $log && ! -s $log && $(stat -c %h -- "$log") == 1 ]]; then
+            echo "$1" >> "$log" || :
+        fi
     fi
     exit 1
 }
+
+# Rejected wizard actions never acquire the lifecycle lock or stop a service.
+case "${1:-}" in
+    reject-upgrade) fail '请先备份并验证应用数据，在更新向导确认后再更新。' ;;
+    reject-uninstall) fail '请先关闭来宾系统并将备份保存在应用目录外，确认后再卸载。' ;;
+esac
 
 # fnOS supplies either /var/apps-style links or physical per-volume directories.
 [[ ${TRIM_APPNAME:-fnos-router} == fnos-router && $EUID != 0 ]] ||

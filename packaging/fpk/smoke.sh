@@ -217,9 +217,24 @@ TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_remove_0_1_8
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 cmd/upgrade_init
 cmd/upgrade_callback
-expect 1 cmd/uninstall_init
-TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
-grep -q '更新向导' "$TRIM_TEMP_LOGFILE"
+# A misassigned diagnostic path must not change application or backup data.
+(
+    ln -s "$TRIM_PKGVAR" "$temp/var-alias"
+    echo 'preserve' > "$temp/saved-backup"
+    for log in "$keyfile" "$state/lifecycle" "$temp/var-alias/.manager/stop.ack" "$temp/saved-backup"; do
+        export TRIM_TEMP_LOGFILE="$log"
+        TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
+        TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
+        TRIM_APP_STATUS=UNINSTALL expect 1 cmd/uninstall_init
+    done
+    [[ $(<"$keyfile") == "$key" && $(<"$state/lifecycle") == fresh &&
+       ! -e $state/stop.ack && $(<"$temp/saved-backup") == preserve ]]
+)
+TRIM_TEMP_LOGFILE="$temp/remove-notice" expect 1 cmd/uninstall_init
+grep -q '卸载' "$temp/remove-notice"
+: > "$temp/update-notice"
+TRIM_TEMP_LOGFILE="$temp/update-notice" TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
+grep -q '更新向导' "$temp/update-notice"
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/uninstall_init
 wizard_confirm_backup=BACKUP expect 1 cmd/uninstall_init
 wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/uninstall_init

@@ -205,6 +205,8 @@ PY
 | `POST /lxc/plan` | 仅 LXC 模式，只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空；非空需为清单中的 rootfs 编号，不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 
+仅经启动校验的非演示 FPK 可以读取[管理员提供的同机快照](offline-incus.zh-CN.md#给面板提供一次来宾快照)。`GET /instances` 不接受查询参数和请求体。仅当 `guest.source=operator-snapshot`、`reason=observed` 时，`running` / `stopped` 表示采样时的状态。时间戳是服务器的毫秒时间；`checkedAtMs - observedAtMs` 必须在 [0, 30000) 内，前端还会扣去请求耗时并在到期后独立清除显示。`source=none` 时状态为 `unknown`：`not-configured` / `no-sample` 表示缺少登记或快照，`untrusted` / `invalid-or-expired` 表示来源、代号、格式或时效未核实，`standalone` / `demo` 不读这两个文件。没有任何返回值能启用容器操作。
+
 非演示 LXC 的 `status.report.bridgeLinks` 描述网桥**本地接口**：`bridge`、`operState`、`carrier`、`status` 及可选的 `mtu`。查询桥名成功不等于接口已启用，更不证明上联正常。网络预览返回的 `network.verdict` 与 `report.ready` 是两个独立判断：
 
 - `blocked`：有冲突、信息不完整，或链路尚未确认可用。即便 HTTP 返回 200，也不能继续接入。

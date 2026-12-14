@@ -78,6 +78,7 @@ type Server struct {
 	demoStates map[string]runtimevm.Status
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
+	panelRead  func() guestObservation
 	lxcProbe   func(context.Context) lxcprobe.Report
 	lxcBridges func(context.Context) ([]string, error)
 	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
@@ -110,6 +111,7 @@ func NewServer(cfg Config) (*Server, error) {
 		lxcProbe: lxcprobe.Preflight, lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork,
 		jobContext: jobContext, cancelJobs: cancelJobs}
 	if cfg.fpk {
+		s.panelRead = readPanelObservation
 		reader := lxcprobe.ForFPK()
 		s.lxcProbe, s.lxcPreview = reader.Preflight, reader.PreviewNetwork
 	}
