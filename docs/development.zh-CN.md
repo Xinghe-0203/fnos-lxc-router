@@ -201,7 +201,8 @@ PY
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
 | `POST /dependencies/{id}/verify` | 空请求体，手动重读已缓存的固定发布物。同步返回 `id`、`size`、`sha256`；仅通过结构检查的根文件系统和系统盘另有 `structure`（`rootfs` 或 `image`）。不联网、不验签、不安装。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
-| `POST /lxc/plan` | 只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空，选中 rootfs 也不执行镜像校验。不保存实例，不分配地址。 |
+| `GET /instances`（LXC） | `runtime=lxc`、`instanceControl=unavailable`。不枚举 KVM 文件；`instances=[]` 只说明面板没有可操作的容器，不能据此判断宿主上没有来宾。`guest.state=unknown` 不是已关机。 |
+| `POST /lxc/plan` | 仅 LXC 模式，只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空；非空需为清单中的 rootfs 编号，不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 
 非演示 LXC 的 `status.report.bridgeLinks` 描述网桥**本地接口**：`bridge`、`operState`、`carrier`、`status` 及可选的 `mtu`。查询桥名成功不等于接口已启用，更不证明上联正常。网络预览返回的 `network.verdict` 与 `report.ready` 是两个独立判断：
@@ -212,7 +213,7 @@ PY
 
 网络请求参数：`name` 为非空名称，最长 60 个字符；`memoryMiB` 为 128–8192，`vcpus` 为 1–8。`addressMode=dhcp` 时不提交静态字段；`static` 时提供 `address`（私网 CIDR）、`gateway` 和 `dns`（字符串数组）。MAC 可省略。数值是输入上限，不是已为容器分配的资源。
 
-**以下是 KVM 实验接口，不是 LXC 迁移接口。** 实例相关写操作限于模拟或显式开放的实机模式：
+**以下是 KVM 实验接口，不是 LXC 迁移接口。** LXC 不读取 KVM 实例清单，创建、导入和实例动作（含 `console-plan`）均返回 409；KVM 也不能获取 LXC 网络计划。不要跨模式共用数据目录。KVM 实例相关写操作限于模拟或显式开放的实机模式：
 
 | 接口 | 作用 |
 | --- | --- |

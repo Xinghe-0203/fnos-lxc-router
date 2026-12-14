@@ -321,6 +321,8 @@ function readiness(checks, ready) {
     ['命名空间与资源', ['userns', 'netns', 'cgroup2']],
     ['虚拟网卡与网桥', ['ovs', 'tun', 'veth']],
     ['内核转发能力', ['nf_tables', 'nft_tproxy', 'nft_socket']],
+    ['Firewall4 与策略路由', ['nf_tables_inet', 'ip_multiple_tables', 'nf_conntrack', 'nft_ct',
+      'nf_nat', 'nft_chain_nat', 'nft_redir', 'nft_fib_inet']],
     ['模拟检查', ['demo']],
     ['其他检查', checks.map((c) => c.id)]
   ]
@@ -467,6 +469,26 @@ function guestSummary() {
   if (unknown) return (running ? '运行 ' + running + ' · ' : '') + '待核实 ' + unknown
   return running + ' 个运行中'
 }
+// A host preflight, cached rootfs or KVM manifest cannot identify an LXC
+// guest. Keep these readings separate from the editable network plan.
+function renderGuest() {
+  if (!isLxc()) {
+    metric('#guest', snapshot.instanceError ? '待确认' : String(entries.length))
+    if (!snapshot.instanceError) $('#guest').append(node('small', ' 个已配置'))
+    metric('#guest-note', snapshot.instanceError ? '实例状态不可用' :
+      active() ? (info.demo ? '模拟 · ' : '') + guestSummary() : '未读取运行状态')
+    return
+  }
+  metric('#guest', info.demo ? '模拟' : '未确认', 'wait')
+  const guest = snapshot.guest
+  const missing = guest?.source === 'none' && guest.state === 'unknown'
+  metric('#guest-note',
+    info.demo ? '不读取真实来宾' :
+    snapshot.outdated || snapshot.stale ? '待刷新' :
+    snapshot.instanceError ? '来宾状态读取失败' :
+    missing && guest.reason === 'not-configured' ? '未配置来宾诊断' :
+    missing && guest.reason === 'standalone' ? '独立模式未采集来宾' : '缺少可信来宾状态')
+}
 function overview() {
   const { report, demo, runtime, observedAt, managerUptimeSeconds } = info
   const { bridgeError, instanceError, dependencyError, cached } = snapshot
@@ -490,18 +512,7 @@ function overview() {
       ? bridges.slice(0, 2).join(' · ') + (bridges.length > 2 ? ' 等' : '')
       : '请核对网桥与权限'
   )
-  metric('#guest', isLxc() ? '仅规划' : instanceError ? '待确认' : String(entries.length))
-  if (!isLxc() && !instanceError) $('#guest').append(node('small', ' 个已配置'))
-  metric(
-    '#guest-note',
-    isLxc()
-      ? '不创建或启动容器'
-      : instanceError
-        ? '实例状态不可用'
-        : active()
-          ? (demo ? '模拟 · ' : '') + guestSummary()
-          : '未读取运行状态'
-  )
+  renderGuest()
   const checks = currentChecks(report)
   readiness(checks, report?.ready)
   const kvmVisible = checks.some((c) => c.id === 'kvm' && c.ok)
@@ -548,6 +559,8 @@ function overview() {
     issue(down + unknown === bridges.length ? '网络计划未就绪' : '部分网桥需复核',
       detail + '。可在「实例与网络」继续检查，未验证来宾转发。')
   }
+  if (isLxc() && !demo)
+    issue('容器控制未接入', '可管理依赖、核对网络计划。面板不能创建或启停容器，也不会接入网桥。', 'info')
   if (instanceError) issue('实例状态不完整', instanceError)
   if (!demo && !report?.ready) {
     if (isLxc() && !report?.backend)
@@ -616,7 +629,7 @@ function renderMoveCache() {
   ])
 }
 function renderStatus() {
-  const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '只读预览'
+  const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '实例只读'
   $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '预览 LXC 网络计划' : '创建独立实例'
@@ -858,6 +871,7 @@ function markOutdated() {
   $('#freshness').hidden = false
   if (!snapshot.outdated) {
     snapshot.outdated = true
+    if (isLxc()) renderGuest()
     fileState()
     renderMoveCache()
     // Keep focus and open digest disclosures intact while expiring the
@@ -911,6 +925,7 @@ async function load(background = false) {
       !['lxc', 'kvm'].includes(status.runtime) ||
       typeof status.demo !== 'boolean' ||
       typeof status.live !== 'boolean' ||
+      (status.live && (status.demo || status.runtime !== 'kvm')) ||
       (status.report?.checks != null && !Array.isArray(status.report.checks))
     )
       throw new Error('管理器状态不完整，请刷新重试')
@@ -921,7 +936,11 @@ async function load(background = false) {
     if (obsolete()) return
     if ((b.status === 'fulfilled' && b.value != null && !Array.isArray(b.value)) ||
         (a.status === 'fulfilled' && !Array.isArray(a.value)) ||
-        (i.status === 'fulfilled' && !Array.isArray(i.value?.instances)))
+        (i.status === 'fulfilled' && (
+          !Array.isArray(i.value?.instances) ||
+          (i.value.runtime != null && i.value.runtime !== status.runtime) ||
+          (status.runtime === 'lxc' && i.value.instances.length !== 0)
+        )))
       throw new Error('管理器列表数据不完整，请刷新核实。')
     const bridgeError = b.status === 'rejected' ? b.reason.message
       : b.value == null ? '未收到 OVS 网桥列表，请刷新核实。' : ''
@@ -944,6 +963,8 @@ async function load(background = false) {
       bridgeError,
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
+      guest: isLxc() && i.value?.runtime === 'lxc' && i.value.instanceControl === 'unavailable'
+        ? i.value.guest : undefined,
       archives: transfers.readIndex(e.value),
       cached: images.length && images.every((v) => typeof v.cached === 'boolean')
         ? images.filter((v) => v.cached).length : null
@@ -1010,7 +1031,7 @@ function renderInstances(rows) {
   }
   if (!rows.length || isLxc()) {
     el.replaceChildren(
-      node('p', snapshot.instanceError || (isLxc() ? 'LXC 预览：未管理实际容器。' : '尚无实例。'), 'muted')
+      node('p', snapshot.instanceError || (isLxc() ? '面板不能创建、启停或接入容器。此处仅显示本次网络计划。' : '尚无实例。'), 'muted')
     )
     return
   }
@@ -1425,6 +1446,8 @@ function lock() {
   entries = []
   bridges = []
   snapshot = lastPlan = undefined
+  metric('#guest', '')
+  metric('#guest-note', '')
   $('#jobsWrap').hidden = true
   $('#lxc-migration').hidden = $('#kvm-migration').hidden = true
   $('#login').hidden = false

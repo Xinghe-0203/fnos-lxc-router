@@ -8,7 +8,10 @@ unset wizard_control_key TRIM_API_TOKEN
 
 fail() {
     echo "$1" >&2
-    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then
+    # A diagnostic path must not turn a refused setup into a key overwrite.
+    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE &&
+          ( -z ${TRIM_PKGVAR:-} || ( $TRIM_TEMP_LOGFILE != "$TRIM_PKGVAR/management.key" &&
+            ! $TRIM_TEMP_LOGFILE -ef $TRIM_PKGVAR/management.key ) ) ]]; then
         echo "$1" > "$TRIM_TEMP_LOGFILE"
     fi
     exit 1
@@ -27,11 +30,17 @@ bin="$dest/server/router-manager"
 sock="$dest/app.sock"
 key="$data/management.key"
 state="$data/.manager"
+require_install() {
+    [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
+        fail '缺少启停记录或无法确认独立安装。请保留原安装，核验旧版停机状态和独立备份。'
+}
+if [[ ${1:-} == setup && -n $control_key && ! $control_key =~ ^[a-zA-Z0-9_-]{32,128}$ ]]; then
+    fail '管理密钥格式不正确。'
+fi
 first=false
 if [[ ! -e $state && ! -L $state ]]; then
     # Only a positively identified standalone install can create a new record.
-    [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
-        fail '缺少启停记录或无法确认独立安装。请保留原安装，核验旧版停机状态和独立备份。'
+    require_install "${1:-}"
     # A failed directory read must never look like an empty first install.
     # Count bytes, not names: even a single newline-only entry must block setup.
     bytes=$(set -o pipefail; ls -1AU -- "$data" 2>/dev/null | wc -c) &&
@@ -102,13 +111,26 @@ load_record
 
 setup() {
     [[ -n $control_key ]] || return 0
-    [[ $control_key =~ ^[a-zA-Z0-9_-]{32,128}$ ]] || fail '管理密钥格式不正确。'
     if [[ -e $key ]]; then
-        [[ -f $key && -O $key && $(stat -c %a "$key") == 600 &&
-           $(<"$key") == "$control_key" ]] || fail '密钥已存在，不会覆盖。请留空以继续使用原密钥。'
+        # Accept an exact repeat with at most one LF. Command substitution
+        # would silently discard trailing newlines and embedded NUL bytes.
+        local saved='' bytes
+        private "$key" && bytes=$(stat -c %s -- "$key") && [[ $bytes -le 129 ]] ||
+            fail '现有密钥文件异常，请保留原件并核验备份。'
+        if IFS= read -r saved < "$key"; then bytes=$((bytes - 1)); fi
+        [[ ${#saved} == "$bytes" && $saved == "$control_key" ]] ||
+            fail '密钥已存在，不会覆盖。请留空以继续使用原密钥。'
         return 0
     fi
-    (set -C; printf '%s\n' "$control_key" > "$key") || fail '无法写入管理密钥。'
+    # Stage inside the private directory. Publish only synced, complete
+    # bytes, never replace a late creator and only unlink our own name.
+    (
+        tmp=$(mktemp "$state/.key.XXXXXXXX") || exit 1
+        trap 'unlink -- "$tmp" || exit 1' EXIT
+        printf '%s\n' "$control_key" > "$tmp" && sync -d "$tmp" &&
+            private "$tmp" && ln -T -- "$tmp" "$key"
+    ) && private "$key" && sync "$state" "$data" ||
+        fail '无法安全保存管理密钥。请核对存储和原件后再重试。'
 }
 
 # Store the Linux process start time as well as the pid; a recycled pid is not ours.
@@ -240,6 +262,9 @@ start() {
 
 case "${1:-}" in
     setup)
+        # A previous blank or interrupted callback may have created fresh.
+        # It is not permission to seed a key during an ambiguous operation.
+        if [[ $phase == fresh ]]; then require_install "$1"; fi
         [[ $phase == fresh || $phase == stop ]] || fail '上次服务未确认正常停机，拒绝重新安装。'
         stop
         setup

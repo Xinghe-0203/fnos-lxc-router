@@ -125,20 +125,41 @@ func managementKey(path string) (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	key := hex.EncodeToString(b[:])
+	if err := publishGeneratedKey(path, key); err != nil {
 		return "", err
 	}
-	key := hex.EncodeToString(b[:])
-	_, werr := fmt.Fprintln(f, key)
-	if err = f.Close(); werr == nil {
-		werr = err
-	}
-	if werr != nil {
-		_ = os.Remove(path)
-		return "", werr
-	}
 	return key, nil
+}
+
+// Never expose a partial generated credential at its final name. As for
+// receipts, use a private same-directory file and publish without replacing a
+// late winner. On error remove only our staging name, never the destination.
+func publishGeneratedKey(path, key string) error {
+	parent, _ := filepath.Split(path)
+	if parent == "" {
+		parent = "."
+	}
+	d, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	f, err := os.CreateTemp(parent, ".management-key-*")
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintln(f, key); err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Link(f.Name(), path)
+	}
+	if err = errors.Join(err, os.Remove(f.Name())); err != nil {
+		return err
+	}
+	return d.Sync()
 }
 
 func readManagementKey(path string) (string, error) {

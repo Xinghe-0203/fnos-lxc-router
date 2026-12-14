@@ -26,6 +26,21 @@
 
 旧查询即使只列桥，也可能[初始化空 OVSDB](https://manpages.debian.org/trixie/openvswitch-switch/ovs-vsctl.8.en.html)。没有 `Open_vSwitch` 记录与“已初始化但没有桥”不同。按上游 v3.5.0 的[事务逻辑](https://github.com/openvswitch/ovs/blob/v3.5.0/utilities/ovs-vsctl.c#L2771-L2793)，`--dry-run` 让含更新的事务以 [`abort` 结束](https://github.com/openvswitch/ovs/blob/v3.5.0/lib/ovsdb-idl.c#L3176-L3180)，不提交初始化或其他变更。`--no-wait` 不等 `ovs-vswitchd` 应用配置；它本身不阻止写入。`--real` 仍排除 VLAN 假桥。查询仍需访问本地数据库，选项不兼容或无访问权限时不去掉保护参数重试。
 
+### Firewall4 与 IPv4 策略路由
+
+管理器将下列 8 个必要项与原有的 `nf_tables`、`nft_socket`、`nft_tproxy` 分开显示。范围是本项目的保守目标：Firewall4、IPv4 TCP 重定向、UDP 透明代理及路由器 DNS 处理。不是每种 OpenClash 工作模式都需要全部能力，也不表示已验证 IPv6 转发。
+
+| 预检项 | 需要核实的共享内核能力 |
+| --- | --- |
+| `nf_tables_inet`、`ip_multiple_tables` | [inet 表族](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Kconfig#L483-L489)和 [IPv4 策略路由](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/Kconfig#L63-L72)。两者都是布尔配置，不能用同名模块记录代替。 |
+| `nf_conntrack`、`nft_ct` | 连接跟踪与 [nft 的 ct 表达式](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Kconfig#L502-L507)。 |
+| `nf_nat`、`nft_chain_nat`、`nft_redir` | [地址转换与重定向](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Kconfig#L552-L568)。[Linux 6.18 的 CONFIG_NFT_NAT](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Makefile#L108-L135) 同时构建 `nft_nat` 与 `nft_chain_nat`；只观察到前者不能证明 NAT 基础链可用。 |
+| `nft_fib_inet` | [inet 表路由查询](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Kconfig#L620-L628)，用于[路由器 DNS 处理](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L1017-L1018)。 |
+
+每个新增项要求运行内核的 `/proc/config.gz` 有唯一、可解释的配置。明确禁用记为缺项；配置缺失、不可读、重复或相互矛盾时记为待核实。可加载项编译为模块时，还要有同名模块的 `Live` 或 sysfs `initstate=live` 证据。只要有一项缺失或待核实，汇总都不会变成就绪。旧版本的 13 项实测仍是历史结果，不能按新标准补算。
+
+[iStoreOS 的 Firewall4](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/package/network/config/firewall4/Makefile#L21-L30) 会依赖多个来宾包，[nft-tproxy 与 nft-socket 分开打包](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/package/kernel/linux/modules/netfilter.mk#L1431-L1451)。[OpenClash 0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L714-L745) 识别到容器会跳过模块检查，未识别时可能请求加载模块。来宾包清单和插件无报错都不能证明宿主就绪。预检不执行插件、不加载模块、不更改转发；不得从来宾向宿主装载模块。即使全部通过，还要在获准的隔离环境中验证[实际规则、策略路由](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L1532-L1555)和端到端流量。
+
 ### 网桥可见不代表能转发
 
 `bridges` 保留已核实的桥名，即使桥的本地接口暂时未启用。每条 `bridgeLinks` 包含 `bridge`、`operState`、`carrier`、`status`，读到有效值时还包含 `mtu`。只读取同名 netdev 的 sysfs 信息，每项最多 32 字节；采样前后再次核对接口索引。每次最多检查 256 个不同的候选桥名，超限时不返回部分清单。

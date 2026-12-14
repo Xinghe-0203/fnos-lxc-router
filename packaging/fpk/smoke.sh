@@ -41,14 +41,67 @@ TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
 TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
 [[ ! -e $state && ! -e $keyfile ]]
 TRIM_APP_STATUS=INSTALL cmd/install_init
+TRIM_APP_STATUS=INSTALL wizard_control_key='not-valid' expect 1 cmd/install_callback
+[[ ! -e $state && ! -e $keyfile ]]
 TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER='' cmd/install_callback
 [[ ! -e $keyfile ]]
-TRIM_APP_STATUS=INSTALL wizard_control_key='not-valid' expect 1 cmd/install_callback
+# A fresh receipt can outlive the first callback. A later invocation still
+# needs clean-install metadata before it can provision a wizard credential.
+wizard_control_key="$key" expect 1 cmd/install_callback
+TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 wizard_control_key="$key" expect 1 cmd/install_callback
+TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 wizard_control_key="$key" expect 1 cmd/install_callback
+[[ ! -e $keyfile && $(<"$state/lifecycle") == fresh ]]
+# Scope the zero-byte file size limit to one child, not the host or volume.
+# A failed write must not reserve an empty final key or strand staging files.
+(
+    unset TRIM_TEMP_LOGFILE
+    trap '' XFSZ
+    ulimit -f 0
+    TRIM_APP_STATUS=INSTALL wizard_control_key="$key" expect 1 cmd/install_callback
+)
+[[ ! -e $keyfile && $(<"$state/lifecycle") == fresh ]]
+! compgen -G "$state/.key.*" >/dev/null || exit 1
 TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
 TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
 [[ $(stat -c %a "$keyfile") == 600 && $(<"$keyfile") == "$key" ]]
 TRIM_APP_STATUS=INSTALL wizard_control_key="a$key" expect 1 cmd/install_callback
 [[ $(<"$keyfile") == "$key" ]]
+TRIM_APP_STATUS=INSTALL TRIM_TEMP_LOGFILE="$keyfile" wizard_control_key="a$key" expect 1 cmd/install_callback
+[[ $(<"$keyfile") == "$key" ]]
+(
+    export TRIM_PKGVAR="$temp/retry/fnos-router/var" TRIM_APP_STATUS=INSTALL
+    unset TRIM_TEMP_LOGFILE
+    mkdir -p "$TRIM_PKGVAR"
+    cmd/install_callback
+    state="$TRIM_PKGVAR/.manager"
+    keyfile="$TRIM_PKGVAR/management.key"
+    # Different simultaneous wizard submissions must choose exactly one
+    # winner and never replace it, including on a later callback.
+    wizard_control_key="$key" cmd/install_callback >/dev/null 2>&1 &
+    one=$!
+    wizard_control_key="a$key" cmd/install_callback >/dev/null 2>&1 &
+    two=$!
+    a=0 b=0
+    wait "$one" || a=$?
+    wait "$two" || b=$?
+    case "$a:$b" in
+        0:1) winner=$key ;;
+        1:0) winner="a$key" ;;
+        *) echo 'expected exactly one successful key initializer' >&2; exit 1 ;;
+    esac
+    [[ $(stat -c %a:%h "$keyfile") == 600:1 && $(<"$keyfile") == "$winner" ]]
+    wizard_control_key="$winner" cmd/install_callback
+    ! compgen -G "$state/.key.*" >/dev/null || exit 1
+    # Retain the supported no-LF form, but not silently trimmed data.
+    printf '%s' "$winner" > "$keyfile"
+    wizard_control_key="$winner" cmd/install_callback
+    printf '%s\0\n' "$winner" > "$keyfile"
+    wizard_control_key="$winner" expect 1 cmd/install_callback
+    printf '%s\n\n' "$winner" > "$keyfile"
+    wizard_control_key="$winner" expect 1 cmd/install_callback
+    [[ $(stat -c %s "$keyfile") == $((${#winner} + 2)) ]]
+)
+echo 'OK: transactional wizard key, retry metadata, concurrent provisioning'
 TRIM_APPNAME=other expect 1 cmd/main start
 TRIM_APPDEST="$TRIM_PKGVAR" expect 1 cmd/main stop
 expect 3 cmd/main status

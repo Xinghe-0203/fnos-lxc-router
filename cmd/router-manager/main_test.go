@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,5 +62,55 @@ func TestManagementKeyRefusesUnsafeLeafObjects(t *testing.T) {
 				t.Fatal("unexpectedly accepted an unsafe key file")
 			}
 		})
+	}
+}
+
+// Model two initializers that both observed a missing credential.
+func TestGeneratedKeyCompetingPublishers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "management.key")
+	type result struct {
+		key string
+		err error
+	}
+	start := make(chan struct{})
+	done := make(chan result, 2)
+	for _, k := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64)} {
+		go func() {
+			<-start
+			done <- result{k, publishGeneratedKey(path, k)}
+		}()
+	}
+	close(start)
+	winner, loser := <-done, <-done
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	if winner.err != nil || !errors.Is(loser.err, os.ErrExist) {
+		t.Fatalf("expected one successful publication and one conflict: %v, %v", winner.err, loser.err)
+	}
+	if got, err := readManagementKey(path); err != nil || got != winner.key {
+		t.Fatalf("published key was not retained as a private single-link file: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("unexpected key staging residue")
+	}
+}
+
+func TestGeneratedKeyPreservesLateSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "management.key")
+	target := filepath.Join(dir, "missing")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishGeneratedKey(path, strings.Repeat("a", 64)); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected a conflict with a late symlink, got %v", err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != target {
+		t.Fatal("late link was replaced or removed")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("unexpected target or staging residue")
 	}
 }

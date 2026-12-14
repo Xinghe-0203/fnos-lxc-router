@@ -467,6 +467,39 @@ def check_bridge_evidence(page, data):
     del report["bridgeLinks"]
 
 
+def check_runtime_admission(page, data):
+    # Even a green host and a complete catalog are not a running guest.
+    previous = data["instances"]
+    report = data["status"]["report"]
+    checks = report["checks"]
+    firewall = ["nf_tables_inet", "ip_multiple_tables", "nf_conntrack", "nft_ct",
+                "nf_nat", "nft_chain_nat", "nft_redir", "nft_fib_inet"]
+    report["checks"] = checks + [{"id": key, "ok": True} for key in firewall]
+    missing = {"state": "unknown", "source": "none", "reason": "not-configured"}
+    lxc = {"runtime": "lxc", "instances": [], "instanceControl": "unavailable", "guest": missing}
+    data["instances"] = lxc
+    refresh(page)
+    expect(page.locator("#guest")).to_have_text("未确认")
+    expect(page.locator("#guest-note")).to_have_text("未配置来宾诊断")
+    expect(page.locator("#issues")).to_contain_text("容器控制未接入")
+    expect(page.locator("#instances button")).to_have_count(0)
+    group = page.locator('#checks [data-group="Firewall4 与策略路由"]')
+    expect(group).to_have_attribute("data-ids", " ".join(firewall))
+    expect(page.locator("#verdict")).to_have_text("必要项通过")
+    for wrong in [dict(lxc, runtime="kvm"),
+                  {"instances": [{"config": {"name": "wrong-backend"}, "state": "running"}]}]:
+        data["instances"] = wrong
+        refresh(page)
+        expect(page.locator("#freshness")).to_contain_text("当前状态未确认")
+        expect(page.locator("#guest-note")).to_have_text("待刷新")
+        expect(page.locator("#instances")).not_to_contain_text("wrong-backend")
+        expect(page.locator("#create button")).to_be_disabled()
+    report["checks"] = checks
+    data["instances"] = previous
+    refresh(page)
+    expect(page.locator("#guest-note")).to_have_text("缺少可信来宾状态")
+
+
 def check_readouts(page):
     # Only the page shell is real. No request to the manager is needed here,
     # including when exercising responses shaped like KVM live mode.
@@ -502,6 +535,7 @@ def check_readouts(page):
     check_package_cache(page, data)
     check_refresh_dialog(page, status, calls)
     check_bridge_evidence(page, data)
+    check_runtime_admission(page, data)
     data["bridges"] = 503
     refresh(page)
     expect(page.locator("#bridge-count")).to_have_text("读取失败")

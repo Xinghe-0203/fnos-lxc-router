@@ -376,6 +376,7 @@ func (s source) probe(ctx context.Context) Report {
 		state, detail := s.feature(id, active, loaded, boot, builtin)
 		r.add(id, state, detail)
 	}
+	s.firewall4(&r, active, loaded)
 	if ctx.Err() != nil {
 		r.add("probe", unknown, "检查被取消或超时，结果不完整")
 	}
@@ -408,23 +409,8 @@ func (s source) feature(id, active, loaded, boot, builtin string) (string, strin
 	if has(active, "# "+key+" is not set") {
 		return missing, key + " 在运行内核中明确禁用"
 	}
-	for _, line := range strings.Split(loaded, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 5 && fields[0] == id {
-			if fields[4] != "Live" {
-				return unknown, id + " 模块状态正在变化"
-			}
-			return available, id + " 已加载（/proc/modules）"
-		}
-	}
-	if st, e := fs.Stat(s.root, "sys/module/"+id); e == nil && st.IsDir() {
-		if phase, e := s.text("sys/module/" + id + "/initstate"); e == nil {
-			if phase == "live" {
-				return available, id + " 已加载（sysfs initstate）"
-			}
-			return unknown, id + " 尚未确认处于运行状态"
-		}
-		return unknown, id + " 有 sysfs 目录，缺少内置或加载完成的证据"
+	if state, detail := s.liveModule(id, loaded); detail != "" {
+		return state, detail
 	}
 	if has(active, key+"=m") {
 		return unknown, key + " 编译为模块，未确认已加载；本次未加载模块"
@@ -438,4 +424,38 @@ func (s source) feature(id, active, loaded, boot, builtin string) (string, strin
 		return unknown, key + " 在磁盘记录中为模块，未确认加载"
 	}
 	return unknown, key + " 的运行状态不明，不能据此断言内核缺少支持"
+}
+
+// An empty detail means no live module observation, not a missing capability.
+func (s source) liveModule(id, loaded string) (string, string) {
+	found := false
+	for line := range strings.SplitSeq(loaded, "\n") {
+		if !strings.HasPrefix(line, id) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if fields[0] != id {
+			continue
+		}
+		if found || len(fields) < 6 {
+			return unknown, id + " 模块记录重复或不完整"
+		}
+		if fields[4] != "Live" {
+			return unknown, id + " 模块状态正在变化"
+		}
+		found = true
+	}
+	if found {
+		return available, id + " 已加载（/proc/modules）"
+	}
+	if st, e := fs.Stat(s.root, "sys/module/"+id); e == nil && st.IsDir() {
+		if phase, e := s.text("sys/module/" + id + "/initstate"); e == nil {
+			if phase == "live" {
+				return available, id + " 已加载（sysfs initstate）"
+			}
+			return unknown, id + " 尚未确认处于运行状态"
+		}
+		return unknown, id + " 有 sysfs 目录，缺少内置或加载完成的证据"
+	}
+	return unknown, ""
 }

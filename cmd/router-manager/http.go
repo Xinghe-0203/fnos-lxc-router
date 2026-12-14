@@ -92,6 +92,10 @@ func NewServer(cfg Config) (*Server, error) {
 	if (cfg.Runtime != "lxc" && cfg.Runtime != "kvm") || (cfg.Live && (cfg.Runtime != "kvm" || cfg.Demo)) {
 		return nil, errors.New("invalid runtime mode")
 	}
+	// The package launcher is not a way to select an experimental backend.
+	if cfg.fpk && (!cfg.Gateway || cfg.Prefix != "/app/fnos-router" || cfg.Runtime != "lxc" || cfg.Demo || cfg.Live) {
+		return nil, errors.New("invalid FPK runtime or gateway")
+	}
 	if len(cfg.Key) < 32 {
 		return nil, errors.New("management key is missing")
 	}
@@ -254,6 +258,10 @@ func (s *Server) bridgesFor(ctx context.Context) ([]string, error) {
 	return s.vm.Bridges(ctx)
 }
 func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "lxc" {
+		failure(w, http.StatusConflict, "仅 LXC 模式提供容器网络规划")
+		return
+	}
 	var x Instance
 	if e := decode(w, r, &x); e != nil {
 		failure(w, 400, "无效的网络参数")
@@ -267,9 +275,20 @@ func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, e.Error())
 		return
 	}
-	if x.ImageID != "" && !strings.Contains(x.ImageID, "rootfs") {
-		failure(w, 400, "LXC 需要 rootfs，而不是虚拟机固件")
-		return
+	if x.ImageID != "" {
+		// A plan need not have a cached image. If it names one, require an
+		// actual rootfs slot; the name is not evidence of image integrity.
+		found := false
+		for _, a := range s.dl.Catalog() {
+			if a.ID == x.ImageID && a.Kind == "rootfs" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			failure(w, 400, "请选择依赖清单中的 rootfs，或留空只核对网络")
+			return
+		}
 	}
 	if s.cfg.Demo {
 		jsonOut(w, 200, map[string]any{"backend": "lxc", "bridge": x.Bridge, "isolated": true, "unprivileged": true, "steps": []string{"准备经过校验的 rootfs", "断网初始化来宾并检查 DHCP", "核对 TUN、TPROXY 和命名空间限制", "通过现有 OVS 试接，不写宿主机网络"}, "warnings": []string{"模拟计划，不执行实际命令"}})
@@ -486,6 +505,17 @@ func (s *Server) entries() []Instance {
 	return a
 }
 func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
+	// The instances directory contains KVM manifests only. Never read it
+	// for LXC, even if an operator reused a previous data directory.
+	if s.cfg.Runtime == "lxc" {
+		if r.URL.RawQuery != "" || r.ContentLength != 0 {
+			failure(w, http.StatusBadRequest, "实例状态不接受指定目标或参数")
+			return
+		}
+		jsonOut(w, http.StatusOK, map[string]any{"runtime": "lxc", "instances": []Instance{},
+			"instanceControl": "unavailable", "guest": s.lxcObservation()})
+		return
+	}
 	data := s.entries()
 	states := map[string]runtimevm.Status{}
 	var portsErr error
@@ -513,7 +543,7 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
 		}
 		view = append(view, map[string]any{"config": x, "state": state.State, "connected": state.Connected})
 	}
-	v := map[string]any{"instances": view}
+	v := map[string]any{"runtime": "kvm", "instances": view}
 	if portsErr != nil {
 		v["warning"] = portsErr.Error()
 	}
@@ -545,6 +575,10 @@ func mac() string {
 	return fmt.Sprintf("02:7f:%s:%s:%s:%s", r[0:2], r[2:4], r[4:6], r[6:8])
 }
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	if !s.available() {
 		failure(w, 409, "预览包不允许创建真实虚拟机")
 		return
@@ -692,6 +726,10 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 }
 
 func (s *Server) action(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	id, act := r.PathValue("id"), r.PathValue("action")
 	var review struct{ Bridge, MAC string }
 	var preflight struct{ DHCPDisabled, AddressChecked bool }
@@ -1028,6 +1066,10 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 	jsonOut(w, 202, j)
 }
 func (s *Server) importInstance(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	if !s.available() {
 		failure(w, 409, "预览包不执行真实实例操作")
 		return
