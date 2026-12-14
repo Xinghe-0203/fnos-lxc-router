@@ -63,6 +63,7 @@ func run() (result error) {
 		if err := validateLaunch(state, instance); err != nil {
 			return err
 		}
+		cfg.fpk = true
 		defer func() {
 			if !serving && result != nil {
 				result = errors.Join(result, writeReceipt(state, "unserved "+instance))

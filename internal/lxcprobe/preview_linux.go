@@ -37,6 +37,14 @@ func PreviewNetwork(ctx context.Context, bridge string, n guest.Network) (Plan, 
 	return host().preview(ctx, bridge, &n)
 }
 
+func (r FPKReader) PreviewNetwork(ctx context.Context, bridge string, n guest.Network) (Plan, error) {
+	p, err := r.src.preview(ctx, bridge, &n)
+	if err == nil {
+		p.Warnings = append(p.Warnings, incusNotProbed)
+	}
+	return p, err
+}
+
 func (s source) preview(ctx context.Context, bridge string, n *guest.Network) (Plan, error) {
 	if err := ctx.Err(); err != nil {
 		return Plan{}, err

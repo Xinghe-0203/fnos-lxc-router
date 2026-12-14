@@ -30,6 +30,7 @@ import (
 type Config struct {
 	Root, Prefix, Key, Runtime string
 	Gateway, Demo, Live        bool
+	fpk                        bool // set only after validating the package launch
 }
 
 type Instance struct {
@@ -77,6 +78,7 @@ type Server struct {
 	demoStates map[string]runtimevm.Status
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
+	lxcProbe   func(context.Context) lxcprobe.Report
 	lxcBridges func(context.Context) ([]string, error)
 	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
 }
@@ -101,7 +103,12 @@ func NewServer(cfg Config) (*Server, error) {
 	jobContext, cancelJobs := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, startedAt: time.Now(), vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
 		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{},
-		lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork, jobContext: jobContext, cancelJobs: cancelJobs}
+		lxcProbe: lxcprobe.Preflight, lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork,
+		jobContext: jobContext, cancelJobs: cancelJobs}
+	if cfg.fpk {
+		reader := lxcprobe.ForFPK()
+		s.lxcProbe, s.lxcPreview = reader.Preflight, reader.PreviewNetwork
+	}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
 		return nil, err
@@ -218,7 +225,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
 		report = map[string]any{"arch": "amd64", "ready": true, "checks": []map[string]any{{"id": "demo", "ok": true, "detail": "模拟，不会访问宿主网络"}}}
 	} else if s.cfg.Runtime == "lxc" {
-		report = lxcprobe.Preflight(r.Context())
+		report = s.lxcProbe(r.Context())
 	} else {
 		report = s.vm.Preflight(r.Context())
 	}

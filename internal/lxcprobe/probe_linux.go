@@ -51,6 +51,21 @@ type Report struct {
 func Preflight(ctx context.Context) Report          { return host().probe(ctx) }
 func Bridges(ctx context.Context) ([]string, error) { return host().bridges(ctx) }
 
+// FPKReader has no Incus transport. Both status and the plan's repeated
+// preflight use this same restricted source, with normal OVS enumeration.
+type FPKReader struct{ src source }
+
+func ForFPK() FPKReader { return host().forFPK() }
+
+func (s source) forFPK() FPKReader {
+	s.incus = nil
+	return FPKReader{src: s}
+}
+
+func (r FPKReader) Preflight(ctx context.Context) Report { return r.src.probe(ctx) }
+
+const incusNotProbed = "FPK 不直接探测 Incus 管理接口，无法据此判断服务是否可用。"
+
 type source struct {
 	root       fs.FS
 	listOVS    func(context.Context, string) (string, error)
@@ -279,7 +294,7 @@ func (s source) probe(ctx context.Context) Report {
 	}
 	client, clientErr := s.tool("incus")
 	var apiErr error = fs.ErrPermission
-	if clientErr == nil && ctx.Err() == nil {
+	if s.incus != nil && clientErr == nil && ctx.Err() == nil {
 		apiErr = s.incus(ctx)
 	}
 	clientDesc := "已找到 " + client + "（未执行）"
@@ -287,7 +302,9 @@ func (s source) probe(ctx context.Context) Report {
 		clientDesc = "标准系统目录下未找到可核实的 Incus 客户端"
 	}
 	apiDesc := "本地 Incus API 接受当前身份的只读查询；未验证管理授权或来宾启动"
-	if apiErr != nil {
+	if s.incus == nil {
+		apiDesc = incusNotProbed
+	} else if apiErr != nil {
 		apiDesc = "未核实本地 Incus API 的访问权限或服务身份；未连接远端"
 		if clientErr != nil {
 			apiDesc = "未核实 Incus 客户端，跳过高权限系统套接字查询"

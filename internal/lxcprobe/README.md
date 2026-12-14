@@ -13,11 +13,13 @@
 | `unknown` | 被权限、缺少证据、操作取消或探测策略限制 | 不视为成功，也不直接判定宿主不支持 |
 | `optional: true` | 备选后端的检查 | 不阻断已核实后端的汇总结果 |
 
-`backend` 优先选 `incus`，其次是 `lxc`；空字符串表示没有满足已定义证据门槛的后端。两者共用的检查不会因切换后端而跳过。`ready` 以同时包含 TUN 和 nftables TPROXY 的保守目标汇总，并不表示所有使用模式都需要两者。它**不是执行授权**。即便是 `true`，也不代表已核实从属 ID 空闲、cgroup 委派、镜像兼容、访问控制策略或网络运行状态。
+**飞牛安装包**在状态页和网络规划（含重复预检）中只检查 Incus 客户端文件，不执行客户端，也不连接 Incus 管理套接字。`incus-api` 始终为 `unknown`，不表示服务缺失或停机。仍可核实原生 LXC 工具并只读列出现有 OVS 网桥。
+
+独立探测的 `backend` 优先选 `incus`，其次是 `lxc`；空字符串表示没有满足已定义证据门槛的后端。两者共用的检查不会因切换后端而跳过。`ready` 以同时包含 TUN 和 nftables TPROXY 的保守目标汇总，并不表示所有使用模式都需要两者。它**不是执行授权**。即便是 `true`，也不代表已核实从属 ID 空闲、cgroup 委派、镜像兼容、访问控制策略或网络运行状态。
 
 ### 后端与权限边界
 
-1. **Incus**：先检测标准目录下的 `incus` 客户端。未发现时不碰高权限套接字，API 一项记为未核实。只访问 `/var/lib/incus/unix.socket`，拒绝末端符号链接、非 root 所有或其他用户可写的套接字；建立连接后再用 Linux `SO_PEERCRED` 核对对端 UID 为 0。只向本机发送 `GET /1.0`，要求 HTTP 200、同步响应、`auth=trusted` 且 `environment.server=incus`。超时 3 秒，响应头 32 KiB、正文 1 MiB 上限。拒绝压缩和重定向，不访问用户套接字、不读取远端配置、不转发原始响应。只读连接仍可能触发系统的套接字激活。UID 和接口字段不是软件签名验证；定制安装、用户命名空间或非常规套接字可能无法核实。
+1. **Incus（独立探测）**：先检测标准目录下的 `incus` 客户端。未发现时不碰高权限套接字，API 一项记为未核实。只访问 `/var/lib/incus/unix.socket`，拒绝末端符号链接、非 root 所有或其他用户可写的套接字；建立连接后再用 Linux `SO_PEERCRED` 核对对端 UID 为 0。只向本机发送 `GET /1.0`，要求 HTTP 200、同步响应、`auth=trusted` 且 `environment.server=incus`。超时 3 秒，响应头 32 KiB、正文 1 MiB 上限。拒绝压缩和重定向，不访问用户套接字、不读取远端配置、不转发原始响应。只读连接仍可能触发系统的套接字激活。UID 和接口字段不是软件签名验证；定制安装、用户命名空间或非常规套接字可能无法核实。
 2. **原生 LXC**：在系统目录检查 `lxc-start`、`lxc-stop`、`lxc-info`、`lxc-attach` 的文件类型与可执行位，不启动它们。这不足以确认版本、所有动态链接库、执行权限或可用的安全策略。
 3. **共享内核**：检查用户与网络命名空间可见性，若相应的 `max_*_namespaces` 为 0 则标记缺项；非零也不保证还有剩余配额。检查 cgroup v2 的 memory 控制器和 TUN 设备号 10:200。对 veth、nf_tables、nft_tproxy、nft_socket，接受运行内核明确内置、`/proc/modules` 显示 Live 或 sysfs 的 `initstate=live`。仅有模块目录、`CONFIG_*=m`、磁盘配置或 modules.builtin 不能证明已启用。内核完全禁用的功能不能通过容器内的安装包补齐。
 4. **现有 OVS**：`Bridges(ctx)` 的唯一外部命令是 `ovs-vsctl --timeout=4 --dry-run --no-wait --real list-br`。只接受标准系统路径、root 所有、路径和文件均不可由组或其他用户写入的普通程序，拒绝 setuid/setgid。命令总时限 5 秒，退出后等待管道回收最多 500 毫秒，输出限 64 KiB。筛除 VLAN 假桥、回环、不合规名称、当前不可见的网卡和普通 Linux 网桥。严格筛选可能隐藏定制安装或自定义路径中的合法桥，不会自动改用其他设备。
