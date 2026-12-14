@@ -1,0 +1,457 @@
+// Package lxclocal is a local administrator's native LXC adapter. It neither
+// grants authorization nor consumes panel requests. An administrator must
+// select the exact operation locally and consent before CompareAndRun.
+package lxclocal
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const base = "/var/lib/fnos-router-lxc"
+
+var (
+	ErrUnavailable = errors.New("LXC 本机运行条件未核实")
+	ErrInvalid     = errors.New("无效的 LXC 本机操作")
+	ErrOwnership   = errors.New("受管实例或映射身份未核实")
+	ErrBusy        = errors.New("本机操作正在进行")
+	ErrChanged     = errors.New("本机核对结果已变化")
+	ErrPending     = errors.New("上次操作结果未核实，请保留现场并由本机管理员检查，禁止重试")
+	ErrState       = errors.New("实例不在指定的稳定状态")
+)
+
+type Mapping struct{ UIDBase, GIDBase uint32 }
+
+func (m Mapping) valid() bool {
+	return m.UIDBase >= 65536 && m.UIDBase <= math.MaxUint32-65536 &&
+		m.GIDBase >= 65536 && m.GIDBase <= math.MaxUint32-65536
+}
+
+type Request struct {
+	Action, ID, RootfsSHA256 string
+	Mapping                  Mapping
+}
+
+func (r Request) valid() bool {
+	if !validHex(r.ID, 32) {
+		return false
+	}
+	switch r.Action {
+	case "create":
+		return validHex(r.RootfsSHA256, 64) && r.Mapping.valid()
+	case "start", "stop", "status":
+		return r.Mapping == (Mapping{}) && r.RootfsSHA256 == ""
+	}
+	return false
+}
+
+type Snapshot struct {
+	Identity [32]byte
+	Revision uint64
+	State    string
+	binding  [32]byte // also binds the exact verb, local inputs and observed state
+}
+type Status struct {
+	ID, State string
+	Identity  [32]byte
+	Revision  uint64
+}
+
+// Evidence is local-only. No process IDs or source identities belong on the panel.
+type Evidence struct {
+	Status
+	RootfsSHA256 string
+	PID          int
+	NoNIC        bool
+	Mapping      Mapping
+}
+
+// Client has no caller-selectable paths, executables or configuration fragments.
+// A zero-value Client is disabled.
+type Client struct {
+	root  string
+	owner uint32
+	host  host
+}
+
+func New() *Client { return &Client{root: base, host: systemHost{}} }
+
+func NewID() string {
+	var b [16]byte
+	for b == [16]byte{} {
+		rand.Read(b[:])
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func validHex(s string, n int) bool {
+	if len(s) != n || s == strings.Repeat("0", n) {
+		return false
+	}
+	b, err := hex.DecodeString(s)
+	return err == nil && hex.EncodeToString(b) == s
+}
+
+func hash(v any) [32]byte {
+	// All callers use bounded structs of string, integer and fixed-size fields.
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return sha256.Sum256(b)
+}
+
+type inode struct{ Dev, Ino uint64 }
+type seal struct {
+	Version           uint32
+	Nonce, Source     string
+	Mapping           Mapping
+	Root, GuestParent inode
+	Tree              [32]byte
+}
+type record struct {
+	ID                string
+	Source            seal
+	Revision          uint64
+	Directory, Config inode
+	Running           [32]byte
+}
+
+func (r record) identity() [32]byte {
+	return hash(struct {
+		Domain, ID string
+		Seal       seal
+	}{"fnos-lxc-local/v1", r.ID, r.Source})
+}
+func (r record) state() string {
+	if r.Running != [32]byte{} {
+		return "running"
+	}
+	return "stopped"
+}
+
+type checked struct {
+	snap Snapshot
+	rec  record
+	pid  int
+}
+
+func (s checked) status() Status {
+	return Status{s.rec.ID, s.rec.state(), s.rec.identity(), s.rec.Revision}
+}
+
+func (c *Client) dir(id string) string       { return filepath.Join(c.root, "instances", id) }
+func (c *Client) prep(digest string) string  { return filepath.Join(c.root, "prepared", digest) }
+func (c *Client) meta(id, ext string) string { return filepath.Join(c.root, "records", id+ext) }
+
+// Snapshot never mutates the store. Keep this exact value (not a reconstructed
+// copy of the exported fields) throughout the separate local review.
+func (c *Client) Snapshot(ctx context.Context, op Request) (Snapshot, error) {
+	var out Snapshot
+	err := c.locked(ctx, func(ctx context.Context) error {
+		s, e := c.check(ctx, op)
+		if e == nil {
+			out = s.snap
+		}
+		return e
+	})
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return out, nil
+}
+
+// Inspect takes two independent state observations under the same lock and
+// matches the stored, immutable identity; it cannot adopt a foreign guest.
+func (c *Client) Inspect(ctx context.Context, id string) (Evidence, error) {
+	var out Evidence
+	err := c.locked(ctx, func(ctx context.Context) error {
+		s, e := c.check(ctx, Request{Action: "status", ID: id})
+		if e == nil {
+			out = Evidence{s.status(), s.rec.Source.Source, s.pid, true, s.rec.Source.Mapping}
+		}
+		return e
+	})
+	if err != nil {
+		return Evidence{}, err
+	}
+	return out, nil
+}
+
+// CompareAndRun is a compare-and-execute boundary, NOT an authentication
+// service. Every unsuccessful or ambiguous mutation leaves a durable barrier.
+// It never retries, force-stops, adopts, starts after create or configures a NIC.
+func (c *Client) CompareAndRun(ctx context.Context, op Request, expected Snapshot) (Status, error) {
+	return c.CompareAndRunBefore(ctx, op, expected, time.Now().Add(time.Minute))
+}
+
+// CompareAndRunBefore bounds admission, not the duration of an already issued
+// command. Carry a monotonic deadline from the original local review. A jump in
+// wall time cannot extend it. The independent parent context still governs
+// execution, commit and readback, including the guest's normal shutdown.
+func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected Snapshot, validUntil time.Time) (Status, error) {
+	if !admissionOpen(validUntil) {
+		return Status{}, ErrChanged
+	}
+	var out Status
+	err := c.locked(ctx, func(ctx context.Context) error {
+		s, err := c.check(ctx, op)
+		if err != nil {
+			return err
+		}
+		if expected != s.snap || !admissionOpen(validUntil) {
+			return ErrChanged
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if op.Action == "status" {
+			out = s.status()
+			return nil
+		}
+		if s.rec.Revision >= math.MaxUint64 {
+			return ErrState
+		}
+		p := c.meta(op.ID, ".pending")
+		marker := struct {
+			Request Request
+			Prior   record
+		}{op, s.rec}
+		if ctx.Err() != nil || !admissionOpen(validUntil) {
+			return ErrChanged
+		}
+		if err := writeJSON(p, marker, false); err != nil {
+			return ErrPending
+		}
+		if ctx.Err() != nil || !admissionOpen(validUntil) {
+			return ErrPending
+		}
+		r := s.rec
+		if op.Action == "create" {
+			if err := c.create(ctx, &r, validUntil); err != nil {
+				return ErrPending
+			}
+		} else {
+			// A long tree check can outlast an earlier observation. Re-read the
+			// exact local record and live instance immediately before dispatch.
+			var current record
+			if c.readJSON(c.meta(op.ID, ".json"), &current) != nil || current != r {
+				return ErrPending
+			}
+			last, err := c.observe(ctx, r)
+			if err != nil || last.state != r.state() || last.pid != s.pid || last.token != r.Running ||
+				ctx.Err() != nil || !admissionOpen(validUntil) {
+				return ErrPending
+			}
+			if err := c.call(ctx, op.Action, op.ID, ""); err != nil {
+				return ErrPending
+			}
+		}
+		r.Revision++
+		target := "stopped"
+		if op.Action == "start" {
+			target = "running"
+		}
+		live, err := c.observe(ctx, r)
+		if err != nil || live.state != target || ctx.Err() != nil || (op.Action == "stop" && !c.host.gone(s.pid)) {
+			return ErrPending
+		}
+		r.Running = live.token
+		if err = c.verify(ctx, r); err != nil {
+			return ErrPending
+		}
+		if op.Action == "create" {
+			if _, err := c.tree(ctx, c.guestRoot(r), r.Source.Mapping, &r.Source); err != nil {
+				return ErrPending
+			}
+		}
+		if ctx.Err() != nil {
+			return ErrPending
+		}
+		if err = writeJSON(c.meta(r.ID, ".json"), r, op.Action != "create"); err != nil {
+			return ErrPending
+		}
+		var saved record
+		if c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r {
+			return ErrPending
+		}
+		confirm, err := c.observe(ctx, r)
+		if err != nil || confirm != live || c.verify(ctx, r) != nil || ctx.Err() != nil || (op.Action == "stop" && !c.host.gone(s.pid)) {
+			return ErrPending
+		}
+		var stillPending struct {
+			Request Request
+			Prior   record
+		}
+		if c.readJSON(p, &stillPending) != nil || stillPending != marker ||
+			c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r || ctx.Err() != nil {
+			return ErrPending
+		}
+		if os.Remove(p) != nil || syncDirectory(filepath.Dir(p)) != nil {
+			return ErrPending
+		}
+		out = Status{r.ID, live.state, r.identity(), r.Revision}
+		return nil
+	})
+	if err != nil {
+		return Status{}, err
+	}
+	return out, nil
+}
+
+func (c *Client) check(ctx context.Context, op Request) (checked, error) {
+	if !op.valid() {
+		return checked{}, ErrInvalid
+	}
+	if !absent(c.meta(op.ID, ".pending")) {
+		return checked{}, ErrPending
+	}
+	var r record
+	var pid int
+	var tree [32]byte
+	state := "bound"
+	if op.Action == "create" {
+		if !absent(c.meta(op.ID, ".json")) || !absent(c.dir(op.ID)) {
+			return checked{}, ErrOwnership
+		}
+		if c.available(op.Mapping) != nil {
+			return checked{}, ErrOwnership
+		}
+		if err := c.host.ready(ctx, op.Action, op.Mapping); err != nil {
+			return checked{}, err
+		}
+		src := c.prep(op.RootfsSHA256)
+		if c.privateDir(src) != nil || c.readJSON(filepath.Join(src, "seal.json"), &r.Source) != nil ||
+			r.Source.Source != op.RootfsSHA256 || r.Source.Mapping != op.Mapping || !r.Source.valid() {
+			return checked{}, ErrOwnership
+		}
+		if parent, err := c.guestParent(op.Mapping, ""); err != nil || parent != r.Source.GuestParent {
+			return checked{}, ErrOwnership
+		}
+		var err error
+		tree, err = c.tree(ctx, filepath.Join(src, "rootfs"), op.Mapping, &r.Source)
+		if err != nil {
+			return checked{}, err
+		}
+		r.ID = op.ID
+		r.Revision = 1
+		state = "create-checked"
+	} else {
+		if c.readJSON(c.meta(op.ID, ".json"), &r) != nil || r.ID != op.ID || r.Revision < 2 ||
+			!r.Source.valid() || (r.Revision%2 == 0) != (r.state() == "stopped") {
+			return checked{}, ErrOwnership
+		}
+		if err := c.host.ready(ctx, op.Action, r.Source.Mapping); err != nil {
+			return checked{}, err
+		}
+		if err := c.verify(ctx, r); err != nil {
+			return checked{}, err
+		}
+		l, err := c.observe(ctx, r)
+		if err != nil {
+			return checked{}, err
+		}
+		if l.state != r.state() || l.token != r.Running {
+			return checked{}, ErrChanged
+		}
+		pid = l.pid
+		if op.Action == "start" {
+			if l.state != "stopped" {
+				return checked{}, ErrState
+			}
+			var original *seal
+			if r.Revision == 2 {
+				original = &r.Source
+			}
+			tree, err = c.tree(ctx, c.guestRoot(r), r.Source.Mapping, original)
+			if err != nil {
+				return checked{}, err
+			}
+			state = l.state
+		} else if op.Action == "stop" {
+			if l.state != "running" {
+				return checked{}, ErrState
+			}
+			state = l.state
+		}
+		if err = c.verify(ctx, r); err != nil {
+			return checked{}, err
+		}
+	}
+	if ctx.Err() != nil {
+		return checked{}, ctx.Err()
+	}
+	proof := hash(struct {
+		Op     Request
+		Record record
+		Tree   [32]byte
+	}{op, r, tree})
+	return checked{Snapshot{r.identity(), r.Revision, state, proof}, r, pid}, nil
+}
+
+func (s seal) valid() bool {
+	return s.Version == 1 && validHex(s.Nonce, 32) && validHex(s.Source, 64) && s.Mapping.valid() &&
+		s.Root.Ino != 0 && s.GuestParent.Ino != 0 && s.Tree != [32]byte{}
+}
+
+// WithStoppedRoot provides only a read lease to a trusted local exporter.
+func (c *Client) WithStoppedRoot(ctx context.Context, id string, fn func(string) error) error {
+	if fn == nil {
+		return ErrInvalid
+	}
+	return c.WithStoppedIdentity(ctx, id, func(path string, _ [32]byte, _ uint64) error { return fn(path) })
+}
+
+// WithStoppedIdentity also exposes the exact stopped identity for local review.
+// Callbacks must not modify files or retain the path after returning.
+func (c *Client) WithStoppedIdentity(ctx context.Context, id string, fn func(string, [32]byte, uint64) error) error {
+	if fn == nil {
+		return ErrInvalid
+	}
+	return c.locked(ctx, func(ctx context.Context) error {
+		op := Request{Action: "status", ID: id}
+		s, err := c.check(ctx, op)
+		if err != nil {
+			return err
+		}
+		if s.rec.state() != "stopped" {
+			return ErrState
+		}
+		path := c.guestRoot(s.rec)
+		before, err := c.tree(ctx, path, s.rec.Source.Mapping, nil)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cbErr := fn(path, s.snap.Identity, s.snap.Revision)
+		after, err := c.tree(ctx, path, s.rec.Source.Mapping, nil)
+		if err != nil || before != after {
+			return ErrChanged
+		}
+		fresh, err := c.check(ctx, op)
+		if err != nil || fresh != s {
+			return ErrChanged
+		}
+		return cbErr
+	})
+}
+
+const maxDuration = 3 * time.Minute
+
+func admissionOpen(deadline time.Time) bool {
+	now := time.Now()
+	steady := deadline.Sub(now)
+	wall := deadline.Round(0).Sub(now.Round(0))
+	return steady > 0 && wall > 0 && steady <= time.Minute && wall <= time.Minute
+}

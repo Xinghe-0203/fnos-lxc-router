@@ -28,7 +28,7 @@ var (
 type Action string
 
 const (
-	Status Action = "status" // local journal only, never a live guest observation
+	Status Action = "status" // journal for Incus; independent local readback for native LXC
 	Create Action = "create" // from an existing reservation, powered off
 	Start  Action = "start"  // bound, offline only
 	Stop   Action = "stop"   // normal shutdown only

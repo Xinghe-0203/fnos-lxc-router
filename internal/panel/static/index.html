@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="./style.css" />
     <script defer src="./network.js"></script>
     <script defer src="./transfers.js"></script>
+    <script defer src="./review.js"></script>
     <script defer src="./app.js"></script>
   </head>
   <body>
@@ -237,6 +238,30 @@
                 <p class="caption">只显示采集时本地接口的状态，不代表来宾已接入或能正常转发。</p>
                 <div class="link-list"></div>
               </details>
+            </article>
+            <article class="pane below" id="local-review" hidden>
+              <div class="row">
+                <h2><svg aria-hidden="true"><use href="#lock" /></svg>原生 LXC · 单次核对</h2>
+                <button type="button" class="quiet" id="review-check" disabled>检查本机窗口</button>
+              </div>
+              <p class="caption">网页没有 root 权限。每次由本机 root 管理员核对一台离线容器，不应用网络计划，也不接入 OVS。票号从本机预检开始不足 60 秒有效。</p>
+              <p id="review-status" role="status" aria-live="polite"></p>
+              <form id="review-form" class="fields" autocomplete="off" hidden>
+                <label>本机指定的动作
+                  <select id="review-action" required>
+                    <option value="">请选择</option>
+                    <option value="status">核实状态</option>
+                    <option value="create">关机创建</option>
+                    <option value="start">断网启动</option>
+                    <option value="stop">正常关机</option>
+                  </select>
+                </label>
+                <label>一次性票号
+                  <input id="review-ticket" required maxlength="32" pattern="[0-9a-f]{32}" aria-describedby="review-status"
+                    placeholder="本机终端显示的 32 位票号" autocomplete="off" autocapitalize="none" spellcheck="false" />
+                </label>
+                <button type="submit" class="primary" id="review-send" disabled>提交本机核对</button>
+              </form>
             </article>
             <article class="pane below">
               <h2 id="create-title">创建独立实例</h2>

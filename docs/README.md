@@ -15,6 +15,8 @@
 | 断网核对 OpenClash 插件与 iStoreOS 的已装包清单 | [openclash-check 直接缺项](../cmd/openclash-check/README.md) · [Ruby 间接缺项与索引日期](../cmd/openclash-check/ruby.zh-CN.md) |
 | 读懂检测结果和当前包用户的权限边界 | [检查项说明](../internal/lxcprobe/README.md) |
 | 选网桥、规划地址、判断哪些测试还没做 | [网络与验收](network-and-acceptance.zh-CN.md) · [无网卡虚拟机的 OVSDB 只读实测](offline-ovsdb.zh-CN.md) |
+| 用本机 root 终端核对单次原生 LXC 操作 | [独立工具、网页入口与异常处置](native-review.zh-CN.md) · [调试包与本机工具配对](helper-pair.zh-CN.md) · [隔离飞牛验收流程](fnos-lxc-acceptance.zh-CN.md) |
+| 准备新装 OpenWrt 或备份原生来宾 | [固定版本根文件系统准备](../internal/lxcseed/README.md) · [本机签名冷备和离线恢复](../cmd/router-lxc-cold/README.md) |
 | 查看独立管理员命令、权限要求与操作结果不确定时的处置 | [Incus 离线验收工具](offline-incus.zh-CN.md) |
 | 分别查看面板进程、容器和宿主的内存读数 | [演示管理器](validation.zh-CN.md#演示管理器的进程开销样本) · [Debian 上的 OpenWrt](offline-incus.zh-CN.md#这一轮实际用了多少内存) |
 | 了解尚未接到面板的 Incus 执行器与迁移库 | [离线生命周期](../internal/incuslocal/README.md) · [签名归档](../internal/lxcmigrate/README.md) |
@@ -26,7 +28,7 @@
 ## 仪表盘怎么读
 
 - **管理服务**显示的是管理器进程，不是 iStoreOS 或 OpenClash。用「刷新」核对最近采集时间。若刷新失败，面板可能仍显示上一次成功的结果；先恢复连接，不要拿旧结果决定是否接网。
-- **旁路由实例**与宿主预检分开。LXC 面板没有容器控制权，不会把 KVM 清单当成 LXC 来宾。默认状态未确认；可选的[管理员快照](offline-incus.zh-CN.md#给面板提供一次来宾快照)只显示采样时刻的状态，满 30 秒失效，不代表当前正在转发。
+- **旁路由实例**与宿主预检分开。LXC 面板本身没有宿主执行权限；可向默认关闭的本机 root 助手递交单次请求，不会把 KVM 清单当成 LXC 来宾。默认状态未确认；可选的[管理员快照](offline-incus.zh-CN.md#给面板提供一次来宾快照)只显示采样时刻的状态，满 30 秒失效，不代表当前正在转发。
 - **每分钟自动刷新**默认关闭，锁定后也会关闭。开启后，仅在已解锁且概览可见时查询，不执行下载、试接或确认。切换页面、打开弹窗、正在提交、轮询任务或试接时会暂停。超过 2 分钟的读数会提示过期。
 - **自动刷新失败**时，若管理器状态读取失败或原先可见的列表变得不可读，面板会标记上次采集时间、停止自动刷新并禁用写入按钮。先手动刷新，核对数据，再按需开启。若是登录失效，须重新登录或解锁。
 - **宿主预检**单独统计必查项。点开检查项看证据；“待核实”不等于未安装。若预检先看到 OVS、随后列表无法核实，仪表盘不会显示全部通过；过期后也不会保留全绿的结论。**网络与地址**区分候选地址和实际记录，DHCP 是申请方式，不是已获得租约。

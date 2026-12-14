@@ -1,0 +1,318 @@
+package lxclocal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+func node(f os.FileInfo) inode {
+	st := f.Sys().(*syscall.Stat_t)
+	return inode{uint64(st.Dev), uint64(st.Ino)}
+}
+func absent(path string) bool { _, err := os.Lstat(path); return os.IsNotExist(err) }
+func private(f os.FileInfo, owner uint32, mode os.FileMode) bool {
+	st := f.Sys().(*syscall.Stat_t)
+	return f.Mode() == mode && st.Uid == owner && (f.IsDir() || st.Nlink == 1)
+}
+func (c *Client) privateDir(path string) error {
+	f, err := os.Lstat(path)
+	if err != nil || !private(f, c.owner, os.ModeDir|0700) || !noAttrs(path) {
+		return ErrOwnership
+	}
+	return nil
+}
+func openRaw(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
+func (c *Client) locked(ctx context.Context, fn func(context.Context) error) error {
+	if c == nil || ctx == nil || c.host == nil || !filepath.IsAbs(c.root) || c.host.trusted(c.root) != nil {
+		return ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxDuration)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.privateDir(c.root) != nil || c.host.unmounted(c.root) != nil {
+		return ErrOwnership
+	}
+	path := filepath.Join(c.root, ".lock")
+	lock, err := openRaw(path)
+	if err != nil {
+		return ErrUnavailable
+	}
+	defer lock.Close()
+	f, err := lock.Stat()
+	if err != nil || !private(f, c.owner, 0600) || f.Size() != 0 {
+		return ErrOwnership
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return ErrBusy
+	}
+	still, err := os.Lstat(path)
+	if err != nil || !os.SameFile(f, still) {
+		return ErrOwnership
+	}
+	for _, sub := range []string{"instances", "prepared", "records"} {
+		p := filepath.Join(c.root, sub)
+		if c.privateDir(p) != nil {
+			return ErrOwnership
+		}
+		st, err := os.Lstat(p)
+		if err != nil || node(st).Dev != node(f).Dev {
+			return ErrOwnership
+		}
+	}
+	return fn(ctx)
+}
+
+func syncDirectory(path string) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func writeJSON(path string, v any, replace bool) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, b, replace)
+}
+func writeAtomic(path string, b []byte, replace bool) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".local-txn-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(b); err == nil {
+		err = tmp.Sync()
+	}
+	if e := tmp.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	if replace {
+		if err = os.Rename(tmp.Name(), path); err != nil {
+			return err
+		}
+	} else {
+		if err = os.Link(tmp.Name(), path); err != nil {
+			return err
+		}
+		if err = os.Remove(tmp.Name()); err != nil {
+			return err
+		}
+	}
+	return syncDirectory(dir)
+}
+
+func (c *Client) privateBytes(path string) ([]byte, inode, error) {
+	f, err := openRaw(path)
+	if err != nil {
+		return nil, inode{}, ErrOwnership
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !private(st, c.owner, 0600) || st.Size() < 1 || st.Size() > 16384 {
+		return nil, inode{}, ErrOwnership
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 16385))
+	if err != nil || int64(len(b)) != st.Size() {
+		return nil, inode{}, ErrOwnership
+	}
+	return b, node(st), nil
+}
+func (c *Client) readJSON(path string, v any) error {
+	b, _, err := c.privateBytes(path)
+	if err != nil || json.Unmarshal(b, v) != nil {
+		return ErrOwnership
+	}
+	canonical, err := json.Marshal(v)
+	if err != nil || !bytes.Equal(b, canonical) {
+		return ErrOwnership
+	}
+	return nil
+}
+
+func overlap(a, b uint32) bool { return uint64(a) < uint64(b)+65536 && uint64(b) < uint64(a)+65536 }
+func (c *Client) available(m Mapping) error {
+	d, err := os.Open(filepath.Join(c.root, "records"))
+	if err != nil {
+		return ErrOwnership
+	}
+	defer d.Close()
+	names, err := d.Readdirnames(1025)
+	if (err != nil && err != io.EOF) || len(names) > 1024 {
+		return ErrOwnership
+	}
+	for _, name := range names {
+		id, ok := strings.CutSuffix(name, ".json")
+		if !ok || !validHex(id, 32) {
+			return ErrOwnership
+		}
+		var other record
+		if c.readJSON(c.meta(id, ".json"), &other) != nil || other.ID != id || !other.Source.valid() {
+			return ErrOwnership
+		}
+		if overlap(other.Source.Mapping.UIDBase, m.UIDBase) || overlap(other.Source.Mapping.GIDBase, m.GIDBase) {
+			return ErrOwnership
+		}
+	}
+	return nil
+}
+
+// WithPreparedMapping stages only an already authenticated local source. The
+// trusted importer MUST verify digest over its exact source stream or a complete
+// pinned provisioning recipe including all input digests and derived settings,
+// complete ownership translation and close all files before returning. A second
+// seal independently pins the expanded guest tree. Neither digest is a signature.
+// Verify receiver IDs and their dedicated parent before accepting any files.
+func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase, gidBase uint32, populate func(root string) error) error {
+	expected := Mapping{uidBase, gidBase}
+	if !expected.valid() || !validHex(digest, 64) || populate == nil {
+		return ErrInvalid
+	}
+	return c.locked(ctx, func(ctx context.Context) error {
+		target := c.prep(digest)
+		if !absent(target) {
+			return ErrOwnership
+		}
+		if c.host.ready(ctx, "prepare", expected) != nil || c.available(expected) != nil {
+			return ErrOwnership
+		}
+		reserved, err := c.guestParent(expected, "")
+		if err != nil {
+			return err
+		}
+		parent := filepath.Dir(target)
+		stage, err := os.MkdirTemp(parent, ".preparing-")
+		if err != nil {
+			return ErrUnavailable
+		}
+		// Remove only a scratch tree observed to contain no mount. Interrupted
+		// staging remains private, unaddressable by a digest and is never adopted.
+		defer func() {
+			if !absent(stage) && c.host.unmounted(stage) == nil {
+				_ = os.RemoveAll(stage)
+			}
+		}()
+		root := filepath.Join(stage, "rootfs")
+		if os.Mkdir(root, 0700) != nil || c.privateDir(root) != nil {
+			return ErrUnavailable
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err = populate(root); err != nil {
+			return err
+		}
+		info, err := os.Lstat(root)
+		if err != nil || !info.IsDir() || c.privateDir(stage) != nil {
+			return ErrOwnership
+		}
+		children, err := os.ReadDir(stage)
+		if err != nil || len(children) != 1 || children[0].Name() != "rootfs" {
+			return ErrOwnership
+		}
+		m := c.host.guestOwner(info)
+		if expected != m || c.host.ready(ctx, "prepare", m) != nil || c.available(m) != nil {
+			return ErrOwnership
+		}
+		tree, err := c.scan(ctx, root, m, nil, true)
+		if err != nil {
+			return err
+		}
+		dest, err := c.guestParent(m, "")
+		if err != nil {
+			return err
+		}
+		if dest != reserved {
+			return ErrChanged
+		}
+		s := seal{1, NewID(), digest, m, node(info), dest, tree}
+		if err = writeJSON(filepath.Join(stage, "seal.json"), s, false); err != nil {
+			return ErrUnavailable
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The only writer is the local operator holding .lock. The parent is
+		// inaccessible to the mapped guest and the application service.
+		if !absent(target) || os.Rename(stage, target) != nil || syncDirectory(parent) != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+}
+
+func (c *Client) verify(ctx context.Context, r record) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	dir := c.dir(r.ID)
+	if c.privateDir(dir) != nil {
+		return ErrOwnership
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || node(info) != r.Directory {
+		return ErrOwnership
+	}
+	data, key, err := c.privateBytes(filepath.Join(dir, "config"))
+	if err != nil || key != r.Config || !bytes.Equal(data, c.config(r)) {
+		return ErrOwnership
+	}
+	if parent, err := c.guestParent(r.Source.Mapping, r.ID); err != nil || parent != r.Source.GuestParent {
+		return ErrOwnership
+	}
+	root := c.guestRoot(r)
+	info, err = os.Lstat(root)
+	if err != nil || !c.validRoot(info, r.Source.Mapping) || node(info) != r.Source.Root || c.host.unmounted(root) != nil {
+		return ErrOwnership
+	}
+	return nil
+}
+
+// The LXC child opens the directory rootfs after switching to mapped IDs.
+// Keep the metadata tree at 0700. A separate, already-provisioned sibling
+// grants search (not listing or writing) solely to this guest's dedicated GID.
+func (c *Client) guestDir(m Mapping) string {
+	return c.root + "-guest-" + strconv.FormatUint(uint64(m.GIDBase), 10)
+}
+func (c *Client) guestRoot(r record) string { return filepath.Join(c.guestDir(r.Source.Mapping), r.ID) }
+func (c *Client) guestParent(m Mapping, id string) (inode, error) {
+	p := c.guestDir(m)
+	parent, err := os.Lstat(p)
+	if err != nil || !private(parent, c.owner, os.ModeDir|0710) || c.host.guestOwner(parent).GIDBase != m.GIDBase ||
+		!noAttrs(p) || c.host.unmounted(p) != nil {
+		return inode{}, ErrOwnership
+	}
+	top, err := os.Lstat(c.root)
+	if err != nil || node(parent).Dev != node(top).Dev {
+		return inode{}, ErrOwnership
+	}
+	d, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return inode{}, ErrOwnership
+	}
+	defer d.Close()
+	names, err := d.Readdirnames(2)
+	if (err != nil && err != io.EOF) || (id == "" && len(names) != 0) || (id != "" && (len(names) != 1 || names[0] != id)) {
+		return inode{}, ErrOwnership
+	}
+	return node(parent), nil
+}

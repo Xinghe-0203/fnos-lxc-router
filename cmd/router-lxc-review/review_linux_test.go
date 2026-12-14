@@ -1,0 +1,246 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"fnos-router/internal/lxclocal"
+	"fnos-router/internal/lxcreview"
+	"fnos-router/internal/offlinerequest"
+)
+
+const fixtureID = "123456789abcdef0123456789abcdef0"
+const fixtureSHA = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+func TestReviewCLIArgumentsAndNoImplicitPrivilege(t *testing.T) {
+	good := []string{"123", "1001", "1001", fixtureSHA, "create", fixtureID, fixtureSHA, "100000", "100000"}
+	if _, op, err := parse(good); err != nil || op.Mapping.UIDBase != 100000 {
+		t.Fatal("valid local arguments rejected")
+	}
+	for i, replace := range []string{"1", "0", "-1", strings.ToUpper(fixtureSHA), "status", strings.Repeat("0", 32), strings.ToUpper(fixtureSHA), "65535", "4294967295"} {
+		bad := append([]string{}, good...)
+		bad[i] = replace
+		if _, _, err := parse(bad); err == nil {
+			t.Fatal("invalid argument", i)
+		}
+	}
+	for _, v := range []string{"status", "start", "stop"} {
+		one := append([]string{}, good[:6]...)
+		one[4] = v
+		if _, op, err := parse(one); err != nil || op.Action != v {
+			t.Fatal("invalid short form")
+		}
+		if os.Getuid() != 0 {
+			if err := run(t.Context(), one); !errors.Is(err, offlinerequest.ErrUnavailable) {
+				t.Fatal("non-root helper was not rejected")
+			}
+		}
+	}
+	if _, _, err := parse(good[:6]); err == nil {
+		t.Fatal("create requires local source and mappings")
+	}
+	good[1] = "100123"
+	if _, _, err := parse(good); err == nil {
+		t.Fatal("package uid overlaps mapping")
+	}
+}
+
+type fixtureBackend struct {
+	op                lxclocal.Request
+	before            lxclocal.Snapshot
+	fail              string
+	reads, dispatches int
+}
+
+func (f *fixtureBackend) Snapshot(ctx context.Context, op lxclocal.Request) (lxclocal.Snapshot, error) {
+	if op != f.op || ctx.Err() != nil {
+		return lxclocal.Snapshot{}, lxclocal.ErrChanged
+	}
+	f.reads++
+	b := f.before
+	if f.fail == "changed-after-prompt" && f.reads == 3 {
+		b.Revision++
+	}
+	if f.fail == "pending" && f.reads == 1 {
+		return lxclocal.Snapshot{}, lxclocal.ErrPending
+	}
+	return b, nil
+}
+func (f *fixtureBackend) CompareAndRunBefore(ctx context.Context, op lxclocal.Request, s lxclocal.Snapshot, validUntil time.Time) (lxclocal.Status, error) {
+	f.dispatches++
+	if time.Until(validUntil) <= 0 || time.Until(validUntil) > offlinerequest.MaxAge || op != f.op || s != f.before || f.reads != 3 || ctx.Err() != nil {
+		return lxclocal.Status{}, lxclocal.ErrChanged
+	}
+	out := lxclocal.Status{ID: op.ID, Identity: s.Identity, Revision: s.Revision, State: "stopped"}
+	if op.Action != "status" {
+		out.Revision++
+	}
+	if op.Action == "start" {
+		out.State = "running"
+	}
+	switch f.fail {
+	case "wrong-id":
+		out.ID = "other"
+	case "wrong-identity":
+		out.Identity[0]++
+	case "wrong-revision":
+		out.Revision++
+	case "wrong-state":
+		out.State = "stopping"
+	case "lost":
+		return out, lxclocal.ErrPending
+	}
+	return out, nil
+}
+
+func TestOperatorSessionAndReadback(t *testing.T) {
+	for _, test := range []struct {
+		a, fail string
+		calls   int
+	}{
+		{"create", "", 1}, {"start", "", 1}, {"stop", "", 1}, {"status", "", 1},
+		{"start", "wrong-action", 0}, {"start", "changed-after-prompt", 0}, {"start", "pending", 0},
+		{"start", "revoked", 0}, {"start", "denied", 0}, {"start", "disk", 0}, {"start", "duplicate", 0},
+		{"stop", "lost", 1}, {"start", "wrong-id", 1}, {"start", "wrong-identity", 1},
+		{"create", "wrong-revision", 1}, {"stop", "wrong-state", 1}, {"start", "lost-receipt", 1}, {"stop", "manager-changed", 1},
+	} {
+		t.Run(test.a+"/"+test.fail, func(t *testing.T) {
+			dir := t.TempDir()
+			op := lxclocal.Request{Action: test.a, ID: fixtureID}
+			if op.Action == "create" {
+				op.RootfsSHA256 = fixtureSHA
+				op.Mapping = lxclocal.Mapping{UIDBase: 100000, GIDBase: 100000}
+			}
+			state := map[string]string{"create": "create-checked", "start": "stopped", "stop": "running", "status": "bound"}[test.a]
+			f := &fixtureBackend{op: op, before: lxclocal.Snapshot{Identity: [32]byte{42}, Revision: 2, State: state}, fail: test.fail}
+			consumed := false
+			var wire []byte
+			var ticket string
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			term := terminal{backend: f, operation: op, stillSame: func() bool { return test.fail != "manager-changed" || f.dispatches == 0 },
+				rendezvous: func(c context.Context, deadline time.Time, nonce string, process handler) error {
+					if nonce == "" || !deadline.After(time.Now()) || time.Until(deadline) > time.Minute {
+						t.Fatal("missing operator ticket or deadline")
+					}
+					ticket = nonce
+					a := offlinerequest.Action(op.Action)
+					if test.fail == "wrong-action" {
+						a = offlinerequest.Stop
+					}
+					p, _ := offlinerequest.Proposal(nonce, a)
+					if test.fail == "duplicate" {
+						if err := burn(dir, nonce); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var err error
+					wire, err = process(c, p)
+					if test.fail == "lost-receipt" {
+						return lxcreview.ErrUnknown
+					}
+					if _, again := process(c, p); again == nil {
+						t.Fatal("ticket replay permitted")
+					}
+					return err
+				},
+				consume: func(nonce string) error {
+					if test.fail == "disk" {
+						return errors.New("fixture write failure")
+					}
+					if nonce != ticket {
+						t.Fatal("wrong ticket")
+					}
+					if err := burn(dir, nonce); err != nil {
+						return err
+					}
+					consumed = true
+					return nil
+				},
+				confirm: func(c context.Context, item offlinerequest.Review) error {
+					if !consumed || item.Ticket != ticket || string(item.Action) != op.Action ||
+						item.Target.Identity != f.before.Identity || item.Target.Revision != f.before.Revision {
+						t.Fatal("review binding")
+					}
+					if test.fail == "revoked" {
+						cancel()
+					}
+					if test.fail == "denied" {
+						return errors.New("declined")
+					}
+					return nil
+				},
+			}
+			p, err := term.run(ctx)
+			if f.dispatches != test.calls {
+				t.Fatalf("dispatches %d, want %d", f.dispatches, test.calls)
+			}
+			if consumed && burn(dir, ticket) == nil {
+				t.Fatal("reusable ticket after session end")
+			}
+			if test.fail == "manager-changed" && (!errors.Is(err, lxcreview.ErrUnknown) || len(wire) != 0) {
+				t.Fatal("manager changed after dispatch: must not release receipt or allow replay")
+			}
+			if test.fail != "" {
+				if err == nil || p != (proof{}) {
+					t.Fatal("false success")
+				}
+				return
+			}
+			if err != nil || p.Action != op.Action || p.Source != "native-lxc" || len(p.Identity) != 64 || p.ObservedAtMS <= 0 {
+				t.Fatal("missing verified receipt", err)
+			}
+			var observed lxcreview.Receipt
+			if json.Unmarshal(wire, &observed) != nil || string(observed.Action) != op.Action || observed.State != p.State ||
+				bytes.Contains(wire, []byte(ticket)) || bytes.Contains(wire, []byte(fixtureID)) || bytes.Contains(wire, []byte(p.Identity)) {
+				t.Fatal("invalid projection")
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 || len(entries[0].Name()) != 64 {
+				t.Fatal("durable ticket not committed")
+			}
+			name := filepath.Join(dir, entries[0].Name())
+			st, err := os.Stat(name)
+			b, e := os.ReadFile(name)
+			if err != nil || st.Mode() != 0600 || e != nil || string(b) != "consumed\n" {
+				t.Fatal("tombstone format")
+			}
+		})
+	}
+}
+
+type fixtureTTY struct {
+	bytes.Buffer
+	answer string
+}
+
+func (f *fixtureTTY) SetReadDeadline(time.Time) error { return nil }
+func (f *fixtureTTY) Read(b []byte) (int, error) {
+	text := f.answer
+	if text == "expected" {
+		_, rest, _ := strings.Cut(f.String(), "请逐字输入：")
+		text, _, _ = strings.Cut(rest, "\n")
+	}
+	return copy(b, []byte(text+"\n")), nil
+}
+
+func TestInteractivePromptBindsActionTargetAndChallenge(t *testing.T) {
+	op := lxclocal.Request{Action: "stop", ID: fixtureID}
+	for _, answer := range []string{"YES", "stop " + fixtureID, "expected"} {
+		tty := &fixtureTTY{answer: answer}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err := prompt(ctx, tty, op, offlinerequest.Review{Action: "stop"})
+		cancel()
+		if (err == nil) != (answer == "expected") || !strings.Contains(tty.String(), fmt.Sprintf("stop %s ", op.ID)) {
+			t.Fatal("exact interaction required")
+		}
+	}
+}

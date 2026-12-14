@@ -23,6 +23,7 @@ import (
 	"fnos-router/internal/downloads"
 	"fnos-router/internal/guest"
 	"fnos-router/internal/lxcprobe"
+	"fnos-router/internal/lxcreview"
 	"fnos-router/internal/panel"
 	"fnos-router/internal/runtimevm"
 )
@@ -79,6 +80,7 @@ type Server struct {
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
 	panelRead  func() guestObservation
+	review     reviewGate
 	lxcProbe   func(context.Context) lxcprobe.Report
 	lxcBridges func(context.Context) ([]string, error)
 	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
@@ -112,6 +114,7 @@ func NewServer(cfg Config) (*Server, error) {
 		jobContext: jobContext, cancelJobs: cancelJobs}
 	if cfg.fpk {
 		s.panelRead = readPanelObservation
+		s.review.client = lxcreview.Client{}
 		reader := lxcprobe.ForFPK()
 		s.lxcProbe, s.lxcPreview = reader.Preflight, reader.PreviewNetwork
 	}
@@ -127,10 +130,14 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/verify", s.verifyArtifact)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/import", s.importArtifact)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/download", s.downloadRuby24)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/verify", s.verifyRuby24)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.job)
 	s.mux.HandleFunc("GET /api/v1/exports", s.listExports)
 	s.mux.HandleFunc("GET /api/v1/exports/{id}", s.exportFile)
 	s.mux.HandleFunc("GET /api/v1/instances", s.instances)
+	s.mux.HandleFunc("GET /api/v1/lxc/review", s.lxcReview)
+	s.mux.HandleFunc("POST /api/v1/lxc/review", s.lxcReview)
 	s.mux.HandleFunc("POST /api/v1/instances", s.createInstance)
 	s.mux.HandleFunc("POST /api/v1/instances/{id}/{action}", s.action)
 	s.mux.HandleFunc("POST /api/v1/import", s.importInstance)
@@ -514,8 +521,12 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
 			failure(w, http.StatusBadRequest, "实例状态不接受指定目标或参数")
 			return
 		}
-		jsonOut(w, http.StatusOK, map[string]any{"runtime": "lxc", "instances": []Instance{},
-			"instanceControl": "unavailable", "guest": s.lxcObservation()})
+		view := map[string]any{"runtime": "lxc", "instances": []Instance{},
+			"instanceControl": "unavailable", "guest": s.lxcObservation()}
+		if s.reviewAllowed() {
+			view["reviewProtocol"] = lxcreview.Protocol
+		}
+		jsonOut(w, http.StatusOK, view)
 		return
 	}
 	data := s.entries()

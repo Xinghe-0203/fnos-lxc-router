@@ -1,6 +1,6 @@
 package main
 
-const lxcNoControl = "LXC 面板未接入容器控制，不支持实例操作、控制台脚本或整机导入"
+const lxcNoControl = "LXC 不接受直接操作、控制台脚本或整机导入；单次核对须由本机管理员发起"
 
 // Not an Instance: no script, trial, network identity, or action handle.
 // An absent observation says nothing about whether a guest exists.

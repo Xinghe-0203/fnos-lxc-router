@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"fnos-router/internal/lxclocal"
+	"fnos-router/internal/lxcreview"
+	"fnos-router/internal/offlinerequest"
+)
+
+const reviewDir = "/var/lib/fnos-router-lxc/reviews"
+
+type backend interface {
+	Snapshot(context.Context, lxclocal.Request) (lxclocal.Snapshot, error)
+	CompareAndRunBefore(context.Context, lxclocal.Request, lxclocal.Snapshot, time.Time) (lxclocal.Status, error)
+}
+
+// Production passes only fixed protected paths. No tombstone is an
+// executable job. A failed write or fsync permanently consumes the slot.
+func burn(dir, ticket string) error {
+	sum := sha256.Sum256([]byte("fnos-router/local-once/v1\x00" + ticket))
+	d, err := os.Open(dir)
+	if err != nil {
+		return offlinerequest.ErrUnavailable
+	}
+	defer d.Close()
+	file, err := os.OpenFile(filepath.Join(dir, hex.EncodeToString(sum[:])), os.O_CREATE|os.O_WRONLY|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return offlinerequest.ErrUnavailable
+	}
+	_, err = file.WriteString("consumed\n")
+	if errors.Join(err, file.Sync(), file.Close()) != nil || d.Sync() != nil {
+		return offlinerequest.ErrUnavailable
+	}
+	return nil
+}
+
+type handler func(context.Context, []byte) ([]byte, error)
+
+type terminal struct {
+	backend    backend
+	operation  lxclocal.Request
+	rendezvous func(context.Context, time.Time, string, handler) error
+	consume    func(string) error
+	confirm    func(context.Context, offlinerequest.Review) error
+	// Re-check the originally selected manager after the user interaction.
+	stillSame func() bool
+}
+
+// Proof is local to the administrator. The API receives only a receipt,
+// never this subject commitment, target ID or revision.
+type proof struct {
+	Source       string `json:"source"`
+	Action       string `json:"action"`
+	State        string `json:"state"`
+	Identity     string `json:"identity"`
+	Revision     uint64 `json:"revision"`
+	ObservedAtMS int64  `json:"observedAtMs"`
+}
+
+func (t *terminal) run(ctx context.Context) (proof, error) {
+	ctx, cancel := context.WithTimeout(ctx, lxcreview.MaxWait-5*time.Second)
+	defer cancel()
+	op := t.operation
+	action := offlinerequest.Action(op.Action)
+	var first lxclocal.Snapshot
+	local := offlinerequest.Local{
+		Read: func(ctx context.Context, a offlinerequest.Action) (offlinerequest.Snapshot, error) {
+			if a != action {
+				return offlinerequest.Snapshot{}, offlinerequest.ErrInvalid
+			}
+			s, err := t.backend.Snapshot(ctx, op)
+			if err != nil {
+				return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
+			}
+			// Preserve the original opaque backend snapshot. Never reconstruct
+			// the backend's unexported binding from public/local observation fields.
+			if first.Revision == 0 {
+				first = s
+			} else if first != s {
+				return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
+			}
+			return offlinerequest.Snapshot{Identity: s.Identity, Revision: s.Revision, State: s.State,
+				NoPending: true, Unheld: true}, nil
+		},
+		Ask: func(ctx context.Context, r offlinerequest.Review) (offlinerequest.Decision, error) {
+			if !t.stillSame() || t.confirm(ctx, r) != nil {
+				return offlinerequest.Decision{}, offlinerequest.ErrDeclined
+			}
+			return offlinerequest.Decision{Item: r, Confirmed: true}, nil
+		},
+	}
+	issued := time.Now()
+	slot, ticket, err := offlinerequest.Open(ctx, action, local)
+	if err != nil {
+		return proof{}, err
+	}
+	deadline := issued.Add(offlinerequest.MaxAge)
+	var result proof
+	err = t.rendezvous(ctx, deadline, ticket, func(ctx context.Context, raw []byte) ([]byte, error) {
+		if slot.Submit(raw) != nil || ctx.Err() != nil || t.consume(ticket) != nil {
+			return nil, offlinerequest.ErrUnavailable
+		}
+		if err := slot.Validate(ctx); err != nil {
+			return nil, err
+		}
+		// The only dispatch occurs inside this one accepted exchange, with
+		// a newly verified peer and independent comparison under backend lock.
+		if !t.stillSame() {
+			return nil, offlinerequest.ErrUnavailable
+		}
+		now := time.Now()
+		if ctx.Err() != nil || now.Before(issued) || !now.Before(deadline) ||
+			now.Round(0).Before(issued.Round(0)) || !now.Round(0).Before(deadline.Round(0)) {
+			return nil, offlinerequest.ErrUnavailable
+		}
+		targetRevision := first.Revision
+		if action != offlinerequest.Status {
+			targetRevision++
+			if targetRevision == 0 {
+				return nil, offlinerequest.ErrUnavailable
+			}
+		}
+		status, err := t.backend.CompareAndRunBefore(ctx, op, first, deadline)
+		observed := time.Now()
+		if err != nil || ctx.Err() != nil || status.ID != op.ID || status.Identity != first.Identity ||
+			status.Revision != targetRevision || !t.stillSame() || ctx.Err() != nil || time.Since(observed) >= 30*time.Second {
+			return nil, lxcreview.ErrUnknown
+		}
+		when := observed.UnixMilli()
+		reply, err := lxcreview.Encode(raw, lxcreview.Receipt{Action: action, State: status.State, ObservedAtMS: when})
+		if err != nil {
+			return nil, lxcreview.ErrUnknown
+		}
+		result = proof{"native-lxc", op.Action, status.State, hex.EncodeToString(status.Identity[:]), status.Revision, when}
+		return reply, nil
+	})
+	if err != nil {
+		return proof{}, err
+	}
+	return result, nil
+}

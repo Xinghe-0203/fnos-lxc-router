@@ -59,6 +59,10 @@ go build -trimpath -o ./dist/openclash-check ./cmd/openclash-check
 2. 插件：取得能由目标系统既有信任链验证的发布物，并独立核实发布者来源。[OpenClash 构建流程](https://github.com/vernesong/OpenClash/blob/v0.48.002/.github/workflows/compile_new_ipk.yml#L192-L235)列出的散列不足以补上这条链。不要关闭验签或临时添加公钥。
 3. 核心：独立固定版本、架构、文件摘要及可信签名或构建证明；[Mihomo 构建流程](https://github.com/MetaCubeX/mihomo/blob/bc76c13/.github/workflows/build.yml#L310-L350)生成的同源校验和不是独立认证。没有上述证据时，不安装、不运行，不把缓存标成可用。
 
+## 缓存与来宾安装分开
+
+管理器现在能[批量缓存或核对 24 版 11 个 Ruby 候选 IPK](../../internal/downloads/README.md#24-版-ruby-依赖组)。这不会改变离线清单的缺项。独立的[来宾一次性交接代码](../../internal/openclashmeta/provision.zh-CN.md)没有启用；当前没有获准的插件、核心与签名组合。此命令仍是只读工具，不提供安装或信任覆盖选项。
+
 ## 回归测试
 
 ```bash

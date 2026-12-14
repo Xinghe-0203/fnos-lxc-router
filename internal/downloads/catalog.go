@@ -63,7 +63,7 @@ func (a Artifact) limit() int64 {
 func releases() []Artifact {
 	const firmware = "https://fw.koolcenter.com/iStoreOS/x86_64/"
 	const openclash = "https://github.com/vernesong/OpenClash/releases/download/v0.48.002/"
-	return []Artifact{
+	base := []Artifact{
 		// https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums
 		// Upstream OpenWrt user space, not iStoreOS. The distribution's COPYING
 		// identifies GPL-2.0-only with additional component licenses possible.
@@ -89,6 +89,8 @@ func releases() []Artifact {
 		{ID: "local-x86-64", Name: "本地镜像 (.img.gz)", Kind: "image", Arch: "x86_64", Version: "自备", Format: "img.gz"},
 		{ID: "local-raw-x86-64", Name: "本地镜像 (.img)", Kind: "image", Arch: "x86_64", Version: "自备", Format: "img"},
 	}
+	ruby := Ruby24Packages()
+	return append(base, ruby[:]...)
 }
 
 type Manager struct {
@@ -98,6 +100,7 @@ type Manager struct {
 	mu     sync.Mutex
 	busy   map[string]bool
 
+	ruby24Mu sync.Mutex // Explicit group cache operations only; never an install lock.
 	verifyMu sync.Mutex // One explicit cache scan at a time; no waiting queue.
 }
 

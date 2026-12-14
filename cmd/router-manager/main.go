@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"fnos-router/internal/lxcreview"
 )
 
 func main() {
@@ -35,6 +37,19 @@ func run() (result error) {
 	flag.BoolVar(&cfg.Live, "enable-live", false, "allow owned KVM domain operations on a verified host")
 	flag.StringVar(&cfg.Runtime, "runtime", "lxc", "lxc (capability and plan preview) or kvm (prototype)")
 	flag.Parse()
+	instance, fpk := os.LookupEnv("FNOS_MANAGER_INSTANCE")
+	var account lxcreview.Account
+	if fpk {
+		// A marked package must never silently fall back to a standalone
+		// listener, a different key source or an experimental runtime.
+		if !validFPKLaunch(flag.CommandLine, instance, cfg, socket) {
+			return errFPKMode
+		}
+		account = lxcreview.SelfAccount()
+		if !packageAccount(os.Getuid(), os.Geteuid(), os.Getgid(), os.Getegid()) || account == lxcreview.UnsafeAccount {
+			return errors.New("FPK 管理器须为无额外权限的专用非 root 包账户，请核实四组身份、附加组和进程能力")
+		}
+	}
 	if cfg.Runtime != "lxc" && cfg.Runtime != "kvm" {
 		return errors.New("runtime must be lxc or kvm")
 	}
@@ -55,8 +70,7 @@ func run() (result error) {
 	if err = os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	instance := os.Getenv("FNOS_MANAGER_INSTANCE")
-	fpk := socket != "" && cfg.Prefix != "" && instance != ""
+
 	serving := false
 	if fpk {
 		state := filepath.Join(root, ".manager")
@@ -80,6 +94,12 @@ func run() (result error) {
 	h, err := NewServer(cfg)
 	if err != nil {
 		return err
+	}
+	if fpk {
+		h.restrictReview(account)
+		if account == lxcreview.DisplayOnly {
+			log.Print("内核未提供 CapAmb，仅保留非特权面板功能。本次启动不开放本机核对。")
+		}
 	}
 	var l net.Listener
 	if !cfg.Gateway {
@@ -113,6 +133,39 @@ func run() (result error) {
 		return serveFPK(ctx, l, h, h.stopJobs, cfg.Root, instance)
 	}
 	return serveManager(ctx, l, h, h.stopJobs)
+}
+
+// Run before serving. A missing credential cannot be repaired or waived via
+// the UI, and subsequent checks cannot promote a display-only launch.
+func (s *Server) restrictReview(account lxcreview.Account) {
+	if account != lxcreview.ReviewAccount {
+		s.review.client = nil
+	}
+}
+
+var errFPKMode = errors.New("FPK 须由应用入口使用固定的 LXC 模式、独立数据目录和本机网关启动")
+
+func validFPKLaunch(flags *flag.FlagSet, instance string, cfg Config, socket string) bool {
+	if instance == "" || cfg.Runtime != "lxc" || cfg.Demo || cfg.Live || cfg.Prefix != "/app/fnos-router" ||
+		!filepath.IsAbs(cfg.Root) || !filepath.IsAbs(socket) || filepath.Clean(socket) != socket ||
+		filepath.Base(socket) != "app.sock" || flags.NArg() != 0 || flags.NFlag() != 4 {
+		return false
+	}
+	// The verified FPK launcher always passes these four flags. Standalone
+	// options, even empty ones, are not part of the package contract.
+	valid := true
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "runtime", "socket", "gateway-prefix", "data-dir":
+		default:
+			valid = false
+		}
+	})
+	return valid
+}
+
+func packageAccount(uid, euid, gid, egid int) bool {
+	return uid > 0 && gid > 0 && uid == euid && gid == egid
 }
 
 func managementKey(path string) (string, error) {

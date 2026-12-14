@@ -9,8 +9,10 @@ python3 -OB tests/test_docs.py
 python3 -OB tests/test_fpk.py
 python3 -OB tests/test_openwrt_metadata.py
 python3 -OB tests/test_vm_closeout.py
+python3 -IB tests/test_helper_pair.py
 for script in packaging/fpk/{*.sh,src/cmd/*}; do bash -n "$script"; done
 for script in internal/panel/static/*.js; do node --check "$script"; done
+node --test tests/ruby_cache_ui.js tests/local_review.test.js
 go vet ./...
 go test -count=1 -race -timeout 4m ./...
 temp=$(mktemp -d)

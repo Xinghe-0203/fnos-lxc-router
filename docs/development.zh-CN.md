@@ -201,7 +201,9 @@ PY
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
 | `POST /dependencies/{id}/verify` | 空请求体，手动重读已缓存的固定发布物。同步返回 `id`、`size`、`sha256`；仅通过结构检查的根文件系统和系统盘另有 `structure`（`rootfs` 或 `image`）。不联网、不验签、不安装。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
-| `GET /instances`（LXC） | `runtime=lxc`、`instanceControl=unavailable`。不枚举 KVM 文件；`instances=[]` 只说明面板没有可操作的容器，不能据此判断宿主上没有来宾。`guest.state=unknown` 不是已关机。 |
+| `GET /instances`（LXC） | `runtime=lxc`、`instanceControl=unavailable`。不枚举 KVM 文件；`instances=[]` 只说明面板不直接列出受管容器，不能据此判断宿主上没有来宾。`guest.state=unknown` 不是已关机。 |
+| `GET /lxc/review` | 仅启动身份已核实的非演示 FPK。由 `GET /instances` 的 `reviewProtocol=local-once/v1` 标识。手动查询候选窗口，不主动连接。`reason` 为 `not-configured`、`untrusted`、`busy` 或 `local-review-required`，仅最后一个返回 `available=true`，不等于已授权。 |
+| `POST /lxc/review` | 严格匹配[一次性请求](../internal/offlinerequest/README.md)，`application/json`，最多 128 字节。仅[本机 root 终端](native-review.zh-CN.md)明确确认且后端核实最终状态才返回 200 和 `source=local-terminal`、`action`、`state`、`observedAtMs`。409 未能交接，429 请求忙，502 结果未确认。错误不自动重试。 |
 | `POST /lxc/plan` | 仅 LXC 模式，只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空；非空需为清单中的 rootfs 编号，不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 

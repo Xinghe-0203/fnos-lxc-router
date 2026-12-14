@@ -42,6 +42,9 @@ let bridges = []
 let entries = []
 const jobs = new Map()
 const network = networkView(node)
+const review = localReview({ $, api, fresh: () =>
+  !!key && !!snapshot?.review && !snapshot.stale && !snapshot.outdated && snapshotAge() < 2 * minute
+})
 const transfers = transferView({ node, item, button, fetchAuth, notice, stale: () => !snapshot || snapshot.stale })
 const stateLabel = {
   running: '运行中',
@@ -585,7 +588,10 @@ function overview() {
     issue(down + unknown === bridges.length ? '网络计划未就绪' : '部分网桥需复核',
       detail + '。可在「实例与网络」继续检查，未验证来宾转发。')
   }
-  if (isLxc() && !demo)
+  if (snapshot.review)
+    issue('离线操作需本机核对', '在「实例与网络」提交单次票号。只有本机管理员可以确认动作，不接入网桥。', 'info',
+      () => go('network'))
+  else if (isLxc() && !demo)
     issue('容器控制未接入', '可管理依赖、核对网络计划。面板不能创建或启停容器，也不会接入网桥。', 'info')
   if (instanceError) issue('实例状态不完整', instanceError)
   if (!demo && !report?.ready) {
@@ -655,7 +661,8 @@ function renderMoveCache() {
   ])
 }
 function renderStatus() {
-  const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : '实例只读'
+  review.render(snapshot.review)
+  const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.review ? '需本机核对' : '实例只读'
   $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '预览 LXC 网络计划' : '创建独立实例'
@@ -752,6 +759,13 @@ function updateDownloadButtons() {
   if (checking) pending.add(checking.id)
   for (const job of jobs.values())
     if (job.kind === 'download' && job.status === 'running') pending.add(job.artifact)
+  const rubyBusy = pending.has(ruby24ID)
+  for (const control of $$('#artifacts [data-ruby]')) {
+    control.disabled = rubyBusy || !!checking || snapshot.stale === true || snapshot.outdated === true
+    if (control.dataset.ruby === 'verify')
+      control.textContent = checking?.id === ruby24ID ? '核对中…' : '核对整组'
+    else control.textContent = rubyBusy ? '处理中…' : '缓存或修复整组'
+  }
   for (const control of $$('#artifacts [data-download]')) {
     const busy = pending.has(control.dataset.download)
     control.disabled = busy || snapshot.stale === true || snapshot.outdated === true
@@ -859,6 +873,100 @@ function artifactRow(a, expanded) {
   row.append(detail)
   return row
 }
+const ruby24ID = 'openwrt-24-ruby'
+const ruby24Path = 'dependency-sets/openwrt-24-ruby/'
+function ruby24Notice(report, members) {
+  if (report?.scope !== 'openwrt-24.10.8-ruby-cache-only' ||
+      report.indexSHA256 !== 'd514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a' ||
+      !Array.isArray(report.files) || report.files.length !== 11 || members.length !== 11)
+    throw new Error('整组结果与清单不符，请刷新后复核。')
+  const missing = [], bad = []
+  for (const [i, a] of members.entries()) {
+    const f = report.files[i]
+    const current = snapshot?.files.get(a.id)
+    if (!f || f.id !== a.id || f.size !== a.size || f.sha256 !== a.sha256 ||
+        current?.sha256 !== a.sha256 || current?.size !== a.size ||
+        !['matched', 'missing', 'mismatch', 'unreadable'].includes(f.state))
+      throw new Error('整组结果与清单不符，请刷新后复核。')
+    if (f.state === 'missing') missing.push(a.name)
+    else if (f.state !== 'matched') bad.push(a.name)
+  }
+  const message = ['Ruby 依赖：本次逐项核对，' + (11 - missing.length - bad.length) + '/11 个文件与固定摘要相符。']
+  if (missing.length) message.push('缺少：' + missing.join('、') + '。')
+  if (bad.length) message.push('不符或不可读：' + bad.join('、') + '。')
+  message.push('未检查来宾兼容性，不代表已安装。')
+  notice(message.join(''), bad.length > 0)
+  $('#notice').scrollIntoView({ block: 'nearest' })
+}
+async function ruby24Action(mode, members) {
+  if (!snapshot || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute ||
+      checking || queued.has(ruby24ID) || info.demo || !isLxc() ||
+      [...jobs.values()].some((j) => j.artifact === ruby24ID && j.status === 'running'))
+    throw new Error('请等待操作完成或刷新清单。')
+  const current = session
+  const scan = { id: ruby24ID, controller: new AbortController() }
+  if (mode === 'verify') checking = scan
+  else queued.add(ruby24ID)
+  notice('')
+  updateDownloadButtons()
+  const timer = setTimeout(() => scan.controller.abort(), 125000)
+  try {
+    const result = await api(ruby24Path + mode, { method: 'POST', signal: scan.controller.signal })
+    if (current !== session) return
+    if (scan.controller.signal.aborted) throw new Error()
+    if (mode === 'verify') ruby24Notice(result, members)
+    else if (result?.kind === 'download' && result.status === 'running' && /^[0-9a-f]{24}$/.test(result.id))
+      track(result, 'Ruby 依赖缓存 · 24.10.8', ruby24ID)
+    else throw new Error('未确认缓存任务，先刷新核实，不要直接重复提交。')
+  } catch (err) {
+    if (current === session)
+      throw scan.controller.signal.aborted ? new Error('请求超时，先核实缓存和任务状态。') : err
+  } finally {
+    clearTimeout(timer)
+    if (current === session) {
+      if (checking === scan) checking = null
+      queued.delete(ruby24ID)
+      updateDownloadButtons()
+    }
+  }
+}
+function ruby24Row(members, expanded) {
+  const valid = members.length === 11 && new Set(members.map((a) => a.id)).size === 11 &&
+    members.every((a) => /^owrt24-[a-z0-9-]+$/.test(a.id) && a.kind === 'package' && a.arch === 'x86_64' &&
+      a.format === 'ipk' && typeof a.cached === 'boolean' && /^[0-9a-f]{64}$/.test(a.sha256) &&
+      Number.isSafeInteger(a.size) && a.size > 0)
+  if (!valid) return item('Ruby 依赖清单不完整', '请刷新后再核对，不会自动下载。')
+  const detail = node('details')
+  detail.dataset.artifact = ruby24ID
+  detail.open = expanded.has(ruby24ID)
+  detail.append(node('summary', 'OpenWrt 24.10.8 · Ruby 依赖（11 个 IPK）'))
+  detail.append(node('p', '仅适用于 24 版 x86_64 候选依赖，不适用于 25 版 APK。整组共 ' +
+    transfers.sizeLabel(members.reduce((n, a) => n + a.size, 0)) +
+    '。缓存时会补齐缺项、重新下载并替换损坏文件；核对只读本地。不会安装软件或修改来宾。', 'caption'))
+  if (!info.demo) {
+    const verify = button('核对整组', () => ruby24Action('verify', members))
+    const fetch = button('缓存或修复整组', () => ruby24Action('download', members))
+    verify.dataset.ruby = 'verify'
+    fetch.dataset.ruby = 'download'
+    const group = node('div', null, 'actions')
+    group.append(verify, fetch)
+    detail.append(group)
+  }
+  for (const a of members) {
+    const entry = node('details')
+    entry.dataset.artifact = a.id
+    entry.open = expanded.has(a.id)
+    const summary = node('summary', a.name + ' · ' + a.version + ' · ')
+    const state = node('span', info.demo ? '不下载' : cacheLabel(a))
+    if (!info.demo) state.dataset.cacheState = ''
+    summary.append(state)
+    const meta = node('dl')
+    meta.append(node('dt', '固定来源'), node('dd', a.url), node('dt', '预期 SHA-256'), node('dd', a.sha256))
+    entry.append(summary, meta)
+    detail.append(entry)
+  }
+  return detail
+}
 function renderArtifacts(all) {
   const pick = all.filter((a) => a.cached === true && (isLxc() ? a.kind === 'rootfs' : a.kind === 'image'))
   if (info.demo)
@@ -873,8 +981,11 @@ function renderArtifacts(all) {
     return
   }
   const expanded = new Set($$('#artifacts details[open]').map((el) => el.dataset.artifact))
+  const isRuby = (a) => typeof a.id === 'string' && a.id.startsWith('owrt24-')
+  const ruby = all.filter(isRuby)
   $('#artifacts').replaceChildren(
-    ...all.filter((a) => a.kind !== (isLxc() ? 'image' : 'rootfs')).map((a) => artifactRow(a, expanded))
+    ...all.filter((a) => !isRuby(a) && a.kind !== (isLxc() ? 'image' : 'rootfs')).map((a) => artifactRow(a, expanded)),
+    ...(isLxc() && ruby.length ? [ruby24Row(ruby, expanded)] : [])
   )
   updateDownloadButtons()
 }
@@ -897,6 +1008,7 @@ function markOutdated() {
   $('#freshness').hidden = false
   if (!snapshot.outdated) {
     snapshot.outdated = true
+    review.render(snapshot.review)
     if (isLxc()) renderGuest()
     fileState()
     renderMoveCache()
@@ -992,6 +1104,8 @@ async function load(background = false) {
       bridgeError,
       dependencyError: a.status === 'rejected' ? a.reason.message : '',
       instanceError: i.status === 'rejected' ? i.reason.message : i.value.warning || '',
+      review: isLxc() && !info.demo && !info.live && i.value?.runtime === 'lxc' &&
+        i.value.instanceControl === 'unavailable' && !i.value.warning && i.value.reviewProtocol === 'local-once/v1',
       guest: isLxc() && i.value?.runtime === 'lxc' && i.value.instanceControl === 'unavailable'
         ? i.value.guest : undefined,
       archives: transfers.readIndex(e.value),
@@ -1060,7 +1174,7 @@ function renderInstances(rows) {
   }
   if (!rows.length || isLxc()) {
     el.replaceChildren(
-      node('p', snapshot.instanceError || (isLxc() ? '面板不能创建、启停或接入容器。此处仅显示本次网络计划。' : '尚无实例。'), 'muted')
+      node('p', snapshot.instanceError || (snapshot.review ? '未直接管理容器。原生 LXC 的本机核对与网络计划、Incus 快照相互独立。' : isLxc() ? '面板不能创建、启停或接入容器。此处仅显示本次网络计划。' : '尚无实例。'), 'muted')
     )
     return
   }
@@ -1471,6 +1585,7 @@ function lock() {
   queued.clear()
   checking?.controller.abort()
   checking = null
+  review.reset()
   transfers.lock()
   info = {}
   entries = []

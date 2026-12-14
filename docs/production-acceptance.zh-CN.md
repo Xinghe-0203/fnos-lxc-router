@@ -1,6 +1,6 @@
 # 生产发布验收单
 
-**结论：不放行。** [2bf7147](https://github.com/Xinghe-0203/fnos-lxc-router/commit/2bf714788e51c89e32c0acda647487dc860b61e3) 的[离线检查](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49285542968)已通过，但 FPK **不支持从创建 LXC 到接网、转发、换机恢复的完整流程**。执行入口尚未接通。请勿把家庭网关或 DNS 指向候选地址。
+**结论：不放行。** [2bf7147](https://github.com/Xinghe-0203/fnos-lxc-router/commit/2bf714788e51c89e32c0acda647487dc860b61e3) 的[离线检查](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49285542968)已通过，但 FPK **不支持从创建 LXC 到接网、转发、换机恢复的完整流程**。当前源码新增默认关闭的[本机 root 核对入口](native-review.zh-CN.md)，网页仍使用普通包账户；离线模拟通过不等于飞牛运行时验收。请勿把家庭网关或 DNS 指向候选地址。
 
 ## 先辨认操作入口
 
@@ -17,7 +17,7 @@
 
 - [ ] **测试机维护者：先确认上一轮退出。** [冷启动记录](validation.zh-CN.md#018-隔离副本冷启动服务自动恢复桌面入口未确认)仍缺完整关机证据。按[退出核对单](vm-closeout.zh-CN.md)核实同轮来宾正常关机、虚拟机进程与控制器正常退出、两份租约释放。缺一项就不再开机，不动原盘或锁。
 - [ ] **发布与界面：验证实际安装包。** 在应用中心核对首装、冷启桌面入口、权限拒绝、浅深色与减少透明度、窄屏大字、过期数据提示。另用不同版本号和独立确认字段，验证停机、升级、失败回退和独立测试副本上的卸载重装。
-- [ ] **运行时：打通面板到受限执行器。** 复用 [Incus 离线执行器](../internal/incuslocal/README.md)的归属检查，不给包用户 Incus 管理套接字。用已核实来源的 iStoreOS 镜像，实测非特权断网创建、启停、重启持久化与异常对账。[Debian 的 OpenWrt 实测](offline-incus.zh-CN.md)不能代替飞牛上的 iStoreOS。
+- [ ] **运行时：在飞牛验证面板到受限执行器。** 先按[调试包与本机工具配对](helper-pair.zh-CN.md)核对同一份装包和独立助手。按[隔离验收流程](fnos-lxc-acceptance.zh-CN.md)先用可信 OpenWrt 根文件系统实测原生非特权 LXC 的断网创建、启动、运行状态独立读回和正常关机，后续验证重启与异常对账。不给包用户宿主运行时的管理权限。[Debian / Incus 的历史实测](offline-incus.zh-CN.md)不替代原生 LXC 验收；iStoreOS 整盘镜像不可当作容器根文件系统。
 - [ ] **依赖：从空缓存走完按需获取和安装。** FPK 不夹带固件或第三方依赖。核对[缺失包](../cmd/openclash-check/ruby.zh-CN.md)、[插件信任与核心来源](../cmd/openclash-check/README.md)，再验证来宾内安装、核心启动、规则加载和重启。25 版样本的 APK 签名者 ID 未匹配来宾公钥，不跳过验签。
 - [ ] **网络：单终端证明旁路由有效。** 先确认来宾不发放 DHCP 租约或 IPv6 路由通告。只接已有隔离 OVS，核实独立 IP、实际 DNS 路径、跨网段转发、直连与 OpenClash 规则、隔离网内测试订阅更新。按[故障撤回顺序](network-and-acceptance.zh-CN.md#5-单终端试接和故障撤回)断链复测，管理终端始终可达，宿主路由与 DNS 不变。
 - [ ] **迁移：在第二台兼容目标恢复。** 核实目标服务端和客户端的[复制导入能力](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/internal/lxcmigrate/plan.go#L29-L33)，[已核对的 7.7.0 服务端源码](migration.md#开发版客户端已验证帮助选项仍不能恢复)缺少 `backup_import_copy`。停机导出，保留源机；目标以新身份断网恢复，对照根盘、卷、配置、插件、规则和测试数据。重选桥与地址后复测，验证能退回源机。外部存储须另行备份和回读。结果不明时[先隔离、核对，不重试](migration.md#4-恢复与验收)。
