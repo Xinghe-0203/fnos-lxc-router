@@ -377,6 +377,44 @@ def check_refresh_dialog(page, status, calls):
         page.set_viewport_size(original)
 
 
+def check_bridge_evidence(page, data):
+    # A visible bridge is still inspectable when no local link is ready for review.
+    report = data["status"]["report"]
+    issues = page.locator("#issues")
+    option = page.locator('#create [name=bridge] option[value="test-lan"]')
+    up = {"bridge": "test-lan", "status": "up", "operState": "up", "carrier": "on"}
+    down = dict(up, status="down", operState="down", carrier="unknown")
+    report["bridgeLinks"] = [down, dict(up, bridge="removed")]
+    refresh(page)
+    expect(page.locator("#bridge-count")).to_have_text("1 个可见")
+    expect(page.locator("#verdict")).to_have_text("必要项通过")
+    expect(issues).to_contain_text("网络计划未就绪")
+    expect(issues).to_contain_text("1 个不可用")
+    expect(issues).to_contain_text("未验证来宾转发")
+    expect(option).to_contain_text("链路不可用")
+    expect(option).to_be_enabled()
+    expect(page.locator("#create button")).to_be_enabled()
+    for signals in (None, [], [dict(up, bridge="removed")], [down, up], [dict(up, carrier="off")]):
+        report["bridgeLinks"] = signals
+        refresh(page)
+        expect(issues).to_contain_text("1 个待核实")
+        expect(issues).not_to_contain_text("1 个不可用")
+        expect(option).to_contain_text("链路待核实")
+        expect(page.locator("#links")).to_contain_text("链路待核实")
+    data["bridges"] = ["test-lan", "test-down", "test-new"]
+    report["bridgeLinks"] = [up, dict(down, bridge="test-down")]
+    refresh(page)
+    expect(issues).to_contain_text("部分网桥需复核")
+    expect(issues).to_contain_text("1 个不可用，1 个待核实")
+    expect(option).to_have_text("test-lan")
+    data["bridges"] = ["test-lan"]
+    refresh(page)
+    expect(issues).not_to_contain_text("部分网桥需复核")
+    expect(issues).not_to_contain_text("网络计划未就绪")
+    expect(page.locator("#addresses")).to_contain_text("仅预览，不接入网络")
+    del report["bridgeLinks"]
+
+
 def check_readouts(page):
     # Only the page shell is real. No request to the manager is needed here,
     # including when exercising responses shaped like KVM live mode.
@@ -411,6 +449,7 @@ def check_readouts(page):
     expect(page.locator("#freshness")).to_be_hidden()
     check_package_cache(page, data)
     check_refresh_dialog(page, status, calls)
+    check_bridge_evidence(page, data)
     data["bridges"] = 503
     refresh(page)
     expect(page.locator("#bridge-count")).to_have_text("读取失败")

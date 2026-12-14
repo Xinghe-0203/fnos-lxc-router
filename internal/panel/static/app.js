@@ -478,7 +478,11 @@ function overview() {
     '#uptime',
     managerUptimeSeconds == null ? '未上报运行时间' : '服务运行 ' + duration(managerUptimeSeconds)
   )
-  metric('#bridge-count', bridgeError ? '读取失败' : bridges.length || '未检出', bridges.length ? '' : 'wait')
+  const down = snapshot.links.filter((link) => link.status === 'down').length
+  const unknown = snapshot.links.filter((link) => link.status === 'unknown').length
+  const caution = !demo && down + unknown > 0
+  metric('#bridge-count', bridgeError ? '读取失败' : bridges.length || '未检出',
+    bridges.length && !caution ? '' : 'wait')
   if (bridges.length) $('#bridge-count').append(node('small', ' 个可见'))
   metric(
     '#bridge-names',
@@ -539,6 +543,11 @@ function overview() {
       'wait',
       () => showChecks(['ovs'])
     )
+  else if (caution) {
+    const detail = [down && down + ' 个不可用', unknown && unknown + ' 个待核实'].filter(Boolean).join('，')
+    issue(down + unknown === bridges.length ? '网络计划未就绪' : '部分网桥需复核',
+      detail + '。可在「实例与网络」继续检查，未验证来宾转发。')
+  }
   if (instanceError) issue('实例状态不完整', instanceError)
   if (!demo && !report?.ready) {
     if (isLxc() && !report?.backend)
@@ -666,15 +675,32 @@ function renderStatus() {
   $('#import [name=file]').disabled = isLxc() || !active() || $('#import').hasAttribute('data-uploading')
   $('#import button').disabled = isLxc() || !active() || $('#import button').hasAttribute('aria-busy')
 }
-function chooseBridges() {
+// Match the earlier probe to the later OVS list by name. A missing or
+// ambiguous sample must not inherit another bridge's local link state.
+function visibleLinks() {
   const signals = info.report?.bridgeLinks
-  const links = isLxc() && Array.isArray(signals)
-    ? signals.filter((link) => link && bridges.includes(link.bridge))
-    : []
-  network.links($('#links'), links, info.demo)
+  if (!isLxc() || (info.demo && !Array.isArray(signals))) return []
+  const samples = new Map()
+  for (const link of Array.isArray(signals) ? signals : []) {
+    if (link?.bridge) samples.set(link.bridge, samples.has(link.bridge) ? null : link)
+  }
+  return bridges.map((bridge) => {
+    const link = samples.get(bridge)
+    if (link?.status === 'up' && link.operState === 'up' && link.carrier === 'on') return link
+    if (link?.status === 'down' &&
+        (link.carrier === 'off' || ['down', 'lowerlayerdown', 'notpresent'].includes(link.operState))) return link
+    return { ...link, bridge, status: 'unknown' }
+  })
+}
+function chooseBridges() {
+  network.links($('#links'), snapshot.links, info.demo)
   setChoices(
     $('#create [name=bridge]'),
-    bridges.map((v) => [v, v]),
+    bridges.map((v, i) => {
+      const status = snapshot.links[i]?.status
+      if (!status || info.demo || status === 'up') return [v, v]
+      return [v, v + (status === 'down' ? ' · 链路不可用' : ' · 链路待核实')]
+    }),
     '选择已有 OVS 网桥'
   )
 }
@@ -865,6 +891,7 @@ async function load(background = false) {
     const images = artifacts.filter((v) => v.kind === (isLxc() ? 'rootfs' : 'image'))
     snapshot = {
       sampled,
+      links: visibleLinks(),
       files: new Map(artifacts.map((file) => [file.id, file])),
       bridgeError,
       dependencyError: a.status === 'rejected' ? a.reason.message : '',

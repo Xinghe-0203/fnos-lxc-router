@@ -222,6 +222,15 @@ func TestPreviewUnknownsNeverPass(t *testing.T) {
 			} else {
 				f[path].Data = []byte(tc.value)
 			}
+			// A healthy host can list a single bridge whose local link cannot
+			// be used. Keep it inspectable, but never promote a plan to review.
+			s.listOVS = func(context.Context, string) (string, error) { return "lan0\n", nil }
+			r := s.probe(t.Context())
+			check(t, r, "ovs", available)
+			if !r.Ready || len(r.Bridges) != 1 || r.Bridges[0] != "lan0" ||
+				len(r.BridgeLinks) != 1 || r.BridgeLinks[0].Bridge != "lan0" {
+				t.Fatal("lost host or bridge evidence", r)
+			}
 			e := networkPlan(t, s, candidate()).Network
 			if e.Link.Status != tc.state || e.Verdict != "blocked" || strings.Contains(e.Link.OperState, "<") {
 				t.Fatal(e)
