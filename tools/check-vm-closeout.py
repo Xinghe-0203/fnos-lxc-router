@@ -62,6 +62,8 @@ def check(stream, expected, pending):
             or not all(fingerprint(start[k]) for k in (*IDENTITIES, "package_sha256"))
             or len({start[k] for k in (*IDENTITIES, "package_sha256")}) != 6):
         raise Hold("invalid_launch")
+    # Launch evidence cannot stand in for an independent event receipt.
+    reserved = {expected, *(start[k] for k in (*IDENTITIES, "package_sha256"))}
     receipts = set()
     for seq in range(1, len(REQUIRED) + 1):
         line = stream.readline(LIMIT + 1)
@@ -74,6 +76,8 @@ def check(stream, expected, pending):
         receipt = row["receipt_sha256"]
         if not fingerprint(receipt) or receipt in receipts:
             raise Hold("missing_or_reused_receipt")
+        if receipt in reserved:
+            raise Hold("receipt_aliases_launch_evidence")
         receipts.add(receipt)
         kind, subject = row["kind"], row["subject"]
         if kind == "SHUTDOWN":

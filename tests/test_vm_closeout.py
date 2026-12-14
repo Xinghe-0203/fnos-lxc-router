@@ -120,6 +120,18 @@ class Closeout(unittest.TestCase):
         self.rows[-1]["receipt_sha256"] = self.rows[-2]["receipt_sha256"]
         self.cli()
 
+    def test_receipt_cannot_be_a_launch_fingerprint(self):
+        reserved = [self.pin, *(self.start[k] for k in (*MOD["IDENTITIES"], "package_sha256"))]
+        for index, row in enumerate(self.rows):
+            genuine = row["receipt_sha256"]
+            for value in reserved:
+                with self.subTest(index=index, value=value):
+                    row["receipt_sha256"] = value
+                    report = self.cli()
+                    self.assertEqual(report["reason"], "receipt_aliases_launch_evidence")
+                    self.assertEqual(report["unconfirmed"], list(MOD["REQUIRED"][index:]))
+            row["receipt_sha256"] = genuine
+
     def test_reordered_cutoff_and_contradictions(self):
         raw = self.wire()
         self.cli(raw[:-1])
