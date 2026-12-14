@@ -9,7 +9,7 @@
 | 能力 | 已验证和待验 |
 | --- | --- |
 | 飞牛管理后台 | 隔离 x86-64 fnOS 虚拟机验证了历史调试包的安装、原位升级、密钥与缓存保留。面板显示真实采集结果和最近刷新时间，数据过期或未探测时直接提示。当前源码的全部入口、权限、重装和回退仍待实测。 |
-| LXC 创建与启停 | 独立 Debian 虚拟机曾用 Incus 验证非特权 OpenWrt 的无网卡启停。当前原生 LXC 源码另加了[一次性本机 root 核对助手](docs/native-review.zh-CN.md)，网页保持非 root；端到端仅完成离线模拟，已离线验证[固定版本 OpenWrt 根文件系统的制作和回读](internal/lxcseed/README.md)，本机准备入口与飞牛真机流程仍待验。 |
+| LXC 创建与启停 | 独立 Debian 虚拟机曾用 Incus 验证非特权 OpenWrt 的无网卡启停。当前原生 LXC 源码另加了[一次性本机 root 核对助手](docs/native-review.zh-CN.md)，网页保持非 root；端到端仅完成离线模拟，[本机准备工具](cmd/router-lxc-seed/README.md)已离线验证固定版本 OpenWrt 根文件系统的制作和回读，实际飞牛上的准备、创建和启停仍待验。 |
 | 独立 IP、接桥与回退 | 已隔离测试 OVS 只读检查、IP/MAC 冲突提示和断开端口的到期撤回。飞牛上的实际接桥、单终端 DNS、转发和故障回退未通过验收。 |
 | iStoreOS / OpenClash | 管理器可检查和缓存列出的依赖，不会自动安装。离线核对已识别样本缺失的依赖；还没有验证 iStoreOS 容器启动、OpenClash 核心运行、规则生效或订阅更新。 |
 | 备份与换机 | 隔离 OpenWrt 已验证停机原生导出；原生 LXC 的[本机签名冷备工具](cmd/router-lxc-cold/README.md)已在临时目录完成导出、验签和恢复读回，尚未接入面板。跨设备导入、启动、配置及数据回读仍待验收。 |

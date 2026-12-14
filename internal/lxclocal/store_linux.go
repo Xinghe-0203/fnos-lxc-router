@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 )
 
@@ -150,31 +149,6 @@ func (c *Client) readJSON(path string, v any) error {
 }
 
 func overlap(a, b uint32) bool { return uint64(a) < uint64(b)+65536 && uint64(b) < uint64(a)+65536 }
-func (c *Client) available(m Mapping) error {
-	d, err := os.Open(filepath.Join(c.root, "records"))
-	if err != nil {
-		return ErrOwnership
-	}
-	defer d.Close()
-	names, err := d.Readdirnames(1025)
-	if (err != nil && err != io.EOF) || len(names) > 1024 {
-		return ErrOwnership
-	}
-	for _, name := range names {
-		id, ok := strings.CutSuffix(name, ".json")
-		if !ok || !validHex(id, 32) {
-			return ErrOwnership
-		}
-		var other record
-		if c.readJSON(c.meta(id, ".json"), &other) != nil || other.ID != id || !other.Source.valid() {
-			return ErrOwnership
-		}
-		if overlap(other.Source.Mapping.UIDBase, m.UIDBase) || overlap(other.Source.Mapping.GIDBase, m.GIDBase) {
-			return ErrOwnership
-		}
-	}
-	return nil
-}
 
 // WithPreparedMapping stages only an already authenticated local source. The
 // trusted importer MUST verify digest over its exact source stream or a complete
@@ -192,7 +166,7 @@ func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase
 		if !absent(target) {
 			return ErrOwnership
 		}
-		if c.host.ready(ctx, "prepare", expected) != nil || c.available(expected) != nil {
+		if c.host.ready(ctx, "prepare", expected) != nil || c.available(ctx, expected, allocation{}) != nil {
 			return ErrOwnership
 		}
 		reserved, err := c.guestParent(expected, "")
@@ -204,15 +178,27 @@ func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase
 		if err != nil {
 			return ErrUnavailable
 		}
-		// Remove only a scratch tree observed to contain no mount. Interrupted
-		// staging remains private, unaddressable by a digest and is never adopted.
+		// Hold a reference until cleanup so an unlinked stage inode cannot be
+		// recycled by a replacement with the same temporary name.
+		opened, err := os.OpenFile(stage, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+		if err != nil {
+			return ErrOwnership
+		}
+		defer opened.Close()
+		created, err := opened.Stat()
+		if err != nil || c.privateDir(stage) != nil {
+			return ErrOwnership
+		}
+		pin := scratchPin{filepath.Base(stage), node(created)}
+		// Remove only the exact directory allocated here, never a replacement.
+		// Interrupted staging is private and never adopted as a verified source.
 		defer func() {
-			if !absent(stage) && c.host.unmounted(stage) == nil {
+			if c.sameScratch(pin) && c.host.unmounted(stage) == nil {
 				_ = os.RemoveAll(stage)
 			}
 		}()
 		root := filepath.Join(stage, "rootfs")
-		if os.Mkdir(root, 0700) != nil || c.privateDir(root) != nil {
+		if !c.sameScratch(pin) || os.Mkdir(root, 0700) != nil || c.privateDir(root) != nil {
 			return ErrUnavailable
 		}
 		if ctx.Err() != nil {
@@ -221,16 +207,19 @@ func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase
 		if err = populate(root); err != nil {
 			return err
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		info, err := os.Lstat(root)
-		if err != nil || !info.IsDir() || c.privateDir(stage) != nil {
+		if err != nil || !info.IsDir() || !c.sameScratch(pin) {
 			return ErrOwnership
 		}
-		children, err := os.ReadDir(stage)
-		if err != nil || len(children) != 1 || children[0].Name() != "rootfs" {
+		children, err := boundedNames(stage, 1)
+		if err != nil || len(children) != 1 || children[0] != "rootfs" {
 			return ErrOwnership
 		}
 		m := c.host.guestOwner(info)
-		if expected != m || c.host.ready(ctx, "prepare", m) != nil || c.available(m) != nil {
+		if expected != m || c.host.ready(ctx, "prepare", m) != nil || c.available(ctx, m, allocation{scratch: pin}) != nil {
 			return ErrOwnership
 		}
 		tree, err := c.scan(ctx, root, m, nil, true)
@@ -241,7 +230,7 @@ func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase
 		if err != nil {
 			return err
 		}
-		if dest != reserved {
+		if dest != reserved || c.available(ctx, m, allocation{scratch: pin}) != nil {
 			return ErrChanged
 		}
 		s := seal{1, NewID(), digest, m, node(info), dest, tree}
@@ -253,7 +242,7 @@ func (c *Client) WithPreparedMapping(ctx context.Context, digest string, uidBase
 		}
 		// The only writer is the local operator holding .lock. The parent is
 		// inaccessible to the mapped guest and the application service.
-		if !absent(target) || os.Rename(stage, target) != nil || syncDirectory(parent) != nil {
+		if !c.sameScratch(pin) || !absent(target) || os.Rename(stage, target) != nil || syncDirectory(parent) != nil {
 			return ErrUnavailable
 		}
 		return nil

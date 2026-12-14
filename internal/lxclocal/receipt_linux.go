@@ -16,9 +16,9 @@ type Prepared struct {
 	Receiver     [32]byte
 }
 
-// receiver is called only within the same private .lock lease. Do not include
+// receiverLocation is called only within the same private .lock lease. Do not include
 // timestamps or directory sizes: creating a temporary stage changes both.
-func (c *Client) receiver(ctx context.Context, m Mapping) ([32]byte, error) {
+func (c *Client) receiverLocation(ctx context.Context, m Mapping) ([32]byte, error) {
 	var empty [32]byte
 	if !m.valid() {
 		return empty, ErrInvalid
@@ -26,7 +26,7 @@ func (c *Client) receiver(ctx context.Context, m Mapping) ([32]byte, error) {
 	if ctx.Err() != nil {
 		return empty, ctx.Err()
 	}
-	if c.host.ready(ctx, "prepare", m) != nil || c.available(m) != nil {
+	if c.host.ready(ctx, "prepare", m) != nil {
 		return empty, ErrOwnership
 	}
 	guest, err := c.guestParent(m, "")
@@ -56,13 +56,21 @@ func (c *Client) receiver(ctx context.Context, m Mapping) ([32]byte, error) {
 	}{"fnos-lxc-receiver/v1", m, keys}), nil
 }
 
-// Receiver pins the currently available, dedicated receiving allocation. It
-// must be combined with separate local operator and workstation verification.
+// Receiver identifies a dedicated local destination. For a single exact
+// unconsumed allocation this stays readable so the operator can verify the
+// original receipt. It never grants availability or reserves future space.
 func (c *Client) Receiver(ctx context.Context, uidBase, gidBase uint32) ([32]byte, error) {
 	var out [32]byte
 	err := c.locked(ctx, func(ctx context.Context) error {
 		var err error
-		out, err = c.receiver(ctx, Mapping{uidBase, gidBase})
+		m := Mapping{uidBase, gidBase}
+		if !m.valid() {
+			return ErrInvalid
+		}
+		if err = c.available(ctx, m, allocation{locationOnly: true}); err != nil {
+			return err
+		}
+		out, err = c.receiverLocation(ctx, m)
 		return err
 	})
 	if err != nil {
@@ -80,7 +88,7 @@ func (c *Client) WithReviewedMapping(ctx context.Context, digest string, uidBase
 	}
 	m := Mapping{uidBase, gidBase}
 	return c.WithPreparedMapping(ctx, digest, uidBase, gidBase, func(root string) error {
-		before, err := c.receiver(ctx, m)
+		before, err := c.receiverLocation(ctx, m)
 		if err != nil {
 			return err
 		}
@@ -90,7 +98,7 @@ func (c *Client) WithReviewedMapping(ctx context.Context, digest string, uidBase
 		if err = populate(root); err != nil {
 			return err
 		}
-		after, err := c.receiver(ctx, m)
+		after, err := c.receiverLocation(ctx, m)
 		if err != nil {
 			return err
 		}
@@ -110,7 +118,10 @@ func (c *Client) CheckPrepared(ctx context.Context, digest string, uidBase, gidB
 	}
 	var out Prepared
 	err := c.locked(ctx, func(ctx context.Context) error {
-		receiver, err := c.receiver(ctx, m)
+		if err := c.available(ctx, m, allocation{approved: digest}); err != nil {
+			return err
+		}
+		receiver, err := c.receiverLocation(ctx, m)
 		if err != nil {
 			return err
 		}
@@ -118,8 +129,8 @@ func (c *Client) CheckPrepared(ctx context.Context, digest string, uidBase, gidB
 		if c.privateDir(src) != nil {
 			return ErrOwnership
 		}
-		entries, err := os.ReadDir(src)
-		if err != nil || len(entries) != 2 || entries[0].Name() != "rootfs" || entries[1].Name() != "seal.json" {
+		entries, err := boundedNames(src, 2)
+		if err != nil || len(entries) != 2 || entries[0] != "rootfs" || entries[1] != "seal.json" {
 			return ErrOwnership
 		}
 		meta := filepath.Join(src, "seal.json")
@@ -135,8 +146,8 @@ func (c *Client) CheckPrepared(ctx context.Context, digest string, uidBase, gidB
 			return err
 		}
 		var saved seal
-		fresh, err := c.receiver(ctx, m)
-		if err != nil || receiver != fresh || c.readJSON(meta, &saved) != nil || saved != s {
+		fresh, err := c.receiverLocation(ctx, m)
+		if err != nil || receiver != fresh || c.available(ctx, m, allocation{approved: digest}) != nil || c.readJSON(meta, &saved) != nil || saved != s {
 			return ErrChanged
 		}
 		if ctx.Err() != nil {

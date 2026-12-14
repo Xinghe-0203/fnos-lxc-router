@@ -323,7 +323,7 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 		if !absent(c.meta(op.ID, ".json")) || !absent(c.dir(op.ID)) {
 			return checked{}, ErrOwnership
 		}
-		if c.available(op.Mapping) != nil {
+		if c.available(ctx, op.Mapping, allocation{approved: op.RootfsSHA256}) != nil {
 			return checked{}, ErrOwnership
 		}
 		if err := c.host.ready(ctx, op.Action, op.Mapping); err != nil {
@@ -341,6 +341,11 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 		tree, err = c.tree(ctx, filepath.Join(src, "rootfs"), op.Mapping, &r.Source)
 		if err != nil {
 			return checked{}, err
+		}
+		var current seal
+		if c.available(ctx, op.Mapping, allocation{approved: op.RootfsSHA256}) != nil ||
+			c.readJSON(filepath.Join(src, "seal.json"), &current) != nil || current != r.Source {
+			return checked{}, ErrChanged
 		}
 		r.ID = op.ID
 		r.Revision = 1

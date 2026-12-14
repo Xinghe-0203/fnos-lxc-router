@@ -226,7 +226,7 @@ func TestExactSubordinateRanges(t *testing.T) {
 		t.Fatal("incorrect range adjacency")
 	}
 	c, h, op := created(t)
-	if c.available(shifted) == nil || len(h.writes()) != 1 || c.available(Mapping{196608, 327680}) != nil {
+	if c.available(t.Context(), shifted, allocation{}) == nil || len(h.writes()) != 1 || c.available(t.Context(), Mapping{196608, 327680}, allocation{}) != nil {
 		t.Fatal("mapping reuse not excluded")
 	}
 	var saved record
