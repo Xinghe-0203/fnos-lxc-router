@@ -20,7 +20,7 @@ import (
 const limit = 2048
 
 var (
-	ErrPending = errors.New("有未完成或结果不确定的操作，仅允许检查，不会重试")
+	ErrPending = errors.New("有未完成或结果不确定的操作，请先检查并由管理员复核，不会重试")
 	ErrStore   = errors.New("无法安全读写离线执行器的私有操作记录")
 	idPattern  = regexp.MustCompile("^[0-9a-f]{32}$")
 )
@@ -40,6 +40,7 @@ type state struct {
 
 type intent struct {
 	Action string `json:"action"`
+	Nonce  string `json:"nonce,omitempty"`
 }
 
 type Store struct {
@@ -160,18 +161,27 @@ func readObject(path string, target any) error {
 }
 
 func readIntent(path string) (string, error) {
+	i, err := loadIntent(path)
+	return i.Action, err
+}
+
+func loadIntent(path string) (intent, error) {
 	var v intent
 	if err := readObject(path, &v); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			return intent{}, nil
 		}
-		return "", err
+		return intent{}, err
+	}
+	// Existing journals predate per-operation nonces.
+	if v.Nonce != "" && !idPattern.MatchString(v.Nonce) {
+		return intent{}, ErrStore
 	}
 	switch v.Action {
 	case "create", "start", "stop":
-		return v.Action, nil
+		return v, nil
 	default:
-		return "", ErrStore
+		return intent{}, ErrStore
 	}
 }
 
@@ -274,9 +284,11 @@ func ReadStatus(root, id string) (LocalStatus, error) {
 }
 
 type Result struct {
-	Status  incuslocal.Status `json:"status"`
-	Binding string            `json:"binding,omitempty"`
-	Pending string            `json:"pending,omitempty"`
+	Status     incuslocal.Status `json:"status"`
+	Binding    string            `json:"binding,omitempty"`
+	Pending    string            `json:"pending,omitempty"`
+	Review     string            `json:"review,omitempty"`
+	Reconciled string            `json:"reconciled,omitempty"`
 }
 
 // An unbound reservation may be inspected after interrupted creation, but a
@@ -312,7 +324,7 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 	}
 	path, _ := s.recordPath(id)
 	pendingPath := path + ".pending"
-	pending, err := readIntent(pendingPath)
+	pending, err := loadIntent(pendingPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -327,9 +339,13 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 		if st.State != "running" && st.State != "stopped" {
 			return Result{}, incuslocal.ErrState
 		}
-		return Result{Status: st, Binding: v.binding(), Pending: pending}, nil
+		out := Result{Status: st, Binding: v.binding(), Pending: pending.Action}
+		if pending.Action != "" && st.State == pending.target() && (pending.Action == "create" || v.Record.UUID != "") {
+			out.Review = pending.review(v.Record, st.UUID)
+		}
+		return out, nil
 	}
-	if pending != "" {
+	if pending.Action != "" {
 		return Result{}, ErrPending
 	}
 	if (action == "create") != (v.Record.UUID == "") {
@@ -359,7 +375,7 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	if err := s.write(pendingPath, intent{Action: action}, true); err != nil {
+	if err := s.write(pendingPath, newIntent(action), true); err != nil {
 		return Result{}, err
 	}
 	var st incuslocal.Status

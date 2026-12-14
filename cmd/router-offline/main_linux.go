@@ -21,8 +21,9 @@ const help = `用法（独立 Linux 测试机的本地管理员）：
   router-offline reserve <已验证的 Incus 镜像指纹> <本地存储池>
   router-offline status <预留 ID>（只读本地日志，不查实时状态）
   router-offline inspect|create|start|stop <预留 ID>
+  router-offline reconcile <预留 ID> <create|start|stop> <已核对的 UUID> <inspect 返回的 review>
 仅允许关机创建与离线启停，不接网、不安装或删除资源。
-出现待处理操作时仅允许 status 或 inspect，不能用重试掩盖未知结果。`
+待处理时先用 status 和 inspect 核查。reconcile 只读核对 Incus、更新本机记录，不重发操作。`
 
 const ledger = "/var/lib/fnos-router-helper"
 
@@ -43,6 +44,10 @@ func execute(args []string) error {
 		if len(args) != 3 {
 			return errors.New(help)
 		}
+	case "reconcile":
+		if len(args) != 5 {
+			return errors.New(help)
+		}
 	case "status", "inspect", "create", "start", "stop":
 		if len(args) != 2 {
 			return errors.New(help)
@@ -55,6 +60,13 @@ func execute(args []string) error {
 	}
 	if args[0] == "status" {
 		return writeStatus(os.Stdout, ledger, args[1])
+	}
+	cancelCtx, cancelSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancelSignal()
+	ctx, cancel := context.WithTimeout(cancelCtx, 2*time.Minute)
+	defer cancel()
+	if args[0] == "reconcile" {
+		return reconcile(ctx, os.Stdout, ledger, args, incuslocal.New().InspectSettled)
 	}
 	s, err := offlinejournal.Open(ledger)
 	if err != nil {
@@ -70,10 +82,6 @@ func execute(args []string) error {
 			ID string `json:"id"`
 		}{ID: id})
 	}
-	cancelCtx, cancelSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancelSignal()
-	ctx, cancel := context.WithTimeout(cancelCtx, 2*time.Minute)
-	defer cancel()
 	res, e := s.Run(ctx, args[1], args[0], incuslocal.New())
 	if e != nil {
 		if res.Pending != "" {
@@ -90,4 +98,12 @@ func writeStatus(out io.Writer, root, id string) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(st)
+}
+
+func reconcile(ctx context.Context, out io.Writer, root string, args []string, probe offlinejournal.Probe) error {
+	result, err := offlinejournal.Reconcile(ctx, root, args[1], args[2], args[3], args[4], probe)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(result)
 }
