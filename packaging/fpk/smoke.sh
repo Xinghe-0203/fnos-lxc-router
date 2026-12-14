@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Only use your own output from build.sh. No appcenter-cli or host-network mutation.
 set -euo pipefail
+umask 077
 [[ $EUID != 0 && $# -ge 1 && $# -le 2 && ( -f $1 || -d $1 ) && ${2:---socket} =~ ^--(offline|socket)$ ]] ||
     { echo "usage (non-root): $0 own-build.fpk [--offline|--socket]" >&2; exit 2; }
 pkg=$(realpath "$1")
@@ -42,24 +43,77 @@ TRIM_APPNAME=other expect 1 cmd/main start
 TRIM_APPDEST="$TRIM_PKGVAR" expect 1 cmd/main stop
 expect 3 cmd/main status
 expect 1 cmd/main typo
-printf '%s 123\n' "$$" > "$state/pid"
-cmd/main stop
-[[ ! -e $state/pid ]]
-# A non-networked stand-in tests exact process ownership even when the sandbox
-# doesn't support Unix sockets. Never signal an unrelated process.
+# Never classify a legacy install, a missing state or a foreign PID as a
+# normal stop. Each rejection uses synthetic files, not a real package.
+(
+    export TRIM_PKGVAR="$temp/old/fnos-router/var"
+    mkdir -p "$TRIM_PKGVAR"
+    cp "$keyfile" "$TRIM_PKGVAR/management.key"
+    expect 1 cmd/install_callback
+    [[ ! -e "$TRIM_PKGVAR/.manager" ]]
+    mkdir -m700 "$TRIM_PKGVAR/.manager"
+    echo old > "$TRIM_PKGVAR/.manager/manager.log"
+    expect 1 cmd/install_callback
+    expect 1 cmd/main stop
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
+    [[ ! -e "$TRIM_PKGVAR/.manager/lifecycle" && $(<"$TRIM_PKGVAR/management.key") == "$key" ]]
+)
+# Invalid synthetic input fails before any listener can be opened. Allow
+# another start of the same package, but no stop/upgrade/uninstall shortcut.
+(
+    export TRIM_PKGVAR="$temp/unserved/fnos-router/var"
+    mkdir -p "$TRIM_PKGVAR"
+    cmd/install_callback
+    state="$TRIM_PKGVAR/.manager"
+    echo invalid > "$TRIM_PKGVAR/management.key"
+    previous=""
+    for attempt in 1 2; do
+        expect 1 cmd/main start
+        launch=$(<"$state/lifecycle")
+        [[ $launch == "launch "* && $launch != "$previous" && $(<"$state/stop.ack") == "unserved ${launch#launch }" ]]
+        previous=$launch
+        expect 1 cmd/main stop
+        TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
+        wizard_confirm_remove_0_1_8=REMOVE-0.1.8 expect 1 cmd/uninstall_init
+    done
+)
 bin="$TRIM_APPDEST/server/router-manager"
 mv "$bin" "$temp/manager"
 cp /bin/sleep "$bin"
-"$bin" 12 &
-child=$!
-stamp=$(awk '{print $22}' "/proc/$child/stat")
-printf '%s 0\n' "$child" > "$state/pid"
-cmd/main stop
-kill -0 "$child"
-printf '%s %s\n' "$child" "$stamp" > "$state/pid"
-cmd/main stop
-if kill -0 "$child" 2>/dev/null; then echo 'owned process not stopped' >&2; exit 1; fi
-wait "$child" 2>/dev/null || :
+(
+    export TRIM_PKGVAR="$temp/negative/fnos-router/var"
+    mkdir -p "$TRIM_PKGVAR"
+    cmd/install_callback
+    state="$TRIM_PKGVAR/.manager"
+    printf '%s 123\n' "$$" > "$state/pid"
+    expect 1 cmd/main stop
+    "$bin" 12 &
+    child=$!
+    stamp=$(awk '{print $22}' "/proc/$child/stat")
+    instance="$(</proc/sys/kernel/random/boot_id) $(</proc/sys/kernel/random/uuid) $child $stamp"
+    printf 'active %s\n' "$instance" > "$state/lifecycle"
+    printf '%s 0\n' "$child" > "$state/pid"
+    expect 1 cmd/main stop
+    kill -0 "$child"
+    printf '%s %s\n' "$child" "$stamp" > "$state/pid"
+    # The matching process exits on TERM but cannot attest a clean drain.
+    expect 1 cmd/main stop
+    if kill -0 "$child" 2>/dev/null; then echo 'owned process not stopped' >&2; exit 1; fi
+    wait "$child" 2>/dev/null || :
+    request=$(<"$state/lifecycle")
+    [[ $request == "stop $instance "* ]]
+    expect 1 cmd/main stop
+    expect 1 cmd/main start
+    expect 1 cmd/install_callback
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
+    wizard_confirm_remove_0_1_8=REMOVE-0.1.8 expect 1 cmd/uninstall_init
+    [[ $(<"$state/lifecycle") == "$request" && ! -e $state/stop.ack ]]
+    printf 'failed %s\n' "${request#stop }" > "$state/stop.ack"
+    expect 1 cmd/main stop
+    printf 'ok %s %s\n' "$instance" "$(</proc/sys/kernel/random/uuid)" > "$state/stop.ack"
+    expect 1 cmd/main stop
+    [[ $(<"$state/lifecycle") == "$request" ]]
+)
 mv "$temp/manager" "$bin"
 ln -s "$keyfile" "$state/pid"
 expect 1 cmd/main stop

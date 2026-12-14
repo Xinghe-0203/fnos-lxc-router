@@ -23,7 +23,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (result error) {
 	var cfg Config
 	var listen, socket, tokenFile string
 	flag.StringVar(&listen, "listen", "127.0.0.1:8975", "local HTTP listener (standalone only)")
@@ -54,6 +54,20 @@ func run() error {
 	cfg.Root = root
 	if err = os.MkdirAll(root, 0700); err != nil {
 		return err
+	}
+	instance := os.Getenv("FNOS_MANAGER_INSTANCE")
+	fpk := socket != "" && cfg.Prefix != "" && instance != ""
+	serving := false
+	if fpk {
+		state := filepath.Join(root, ".manager")
+		if err := validateLaunch(state, instance); err != nil {
+			return err
+		}
+		defer func() {
+			if !serving && result != nil {
+				result = errors.Join(result, writeReceipt(state, "unserved "+instance))
+			}
+		}()
 	}
 	if tokenFile == "" {
 		tokenFile = filepath.Join(root, "management.key")
@@ -93,6 +107,10 @@ func run() error {
 	log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if fpk {
+		serving = true
+		return serveFPK(ctx, l, h, h.stopJobs, cfg.Root, instance)
+	}
 	return serveManager(ctx, l, h, h.stopJobs)
 }
 
