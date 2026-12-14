@@ -1,6 +1,6 @@
 # 生产发布验收单
 
-**结论：不放行。** [原生 LXC 候选 `8fcf235`](https://github.com/Xinghe-0203/fnos-lxc-router/commit/8fcf235123082ed2063ad677360f49d504c8706d) 的 [CI](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49316314151) 已通过。候选包含 [root 本机根盘准备工具](../cmd/router-lxc-seed/README.md)、[独立 root 核对入口](native-review.zh-CN.md)和 [OVS 只读预检](../internal/lxcnic/activation.zh-CN.md)。网页面板仍以普通包账户运行；预检不会接网。隔离飞牛上的原生启停、实际转发和换机恢复均未通过产品验收。请勿把家庭网关或 DNS 指向候选地址。
+**结论：不放行。** [候选 `6f5fef8`](https://github.com/Xinghe-0203/fnos-lxc-router/commit/6f5fef80ffbf45aabce6be35077daf2d9b99eef8) 的 [源代码 CI](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49370444149) 已通过；在云端以两种不同的构建权限掩码生成无签名 FPK，归档权限与助手载荷核对通过。这不是应用中心验签或飞牛安装结果。候选包含 [root 本机根盘准备工具](../cmd/router-lxc-seed/README.md)、[独立 root 核对入口](native-review.zh-CN.md)和 [OVS 只读预检](../internal/lxcnic/activation.zh-CN.md)。网页面板以普通包账户运行，预检不接网。飞牛上的原生启停、实际转发和换机恢复仍未验证；请勿把家庭网关或 DNS 指向候选地址。
 
 ## 先辨认操作入口
 
@@ -11,6 +11,15 @@
 | 本机管理员原生 LXC 工具 | `router-lxc-seed` 准备新的 OpenWrt 根盘；`router-lxc-review` 对同一隔离实例逐次核准创建、启动和正常停止；两者不在 FPK 内。 | [隔离验收](fnos-lxc-acceptance.zh-CN.md)仍待执行。不能用 OpenWrt 代替 iStoreOS，不能用 OVS 预检或下载缓存代替转发和 OpenClash 运行实测。 |
 | 独立 KVM 实验 | [创建、导出、导入的开关](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/cmd/router-manager/http.go#L222)仅适用于 KVM 演示或显式开启的实验模式。真实操作核对[归属与设备](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/internal/runtimevm/domain.go#L270-L281)。 | [导入副本](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/cmd/router-manager/http.go#L1061-L1079)仍待网络或固件复核。不是 LXC 恢复；[LXC 模式拒绝执行开关](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/cmd/router-manager/main.go#L35-L43)。 |
 | 本机管理员离线工具 | [router-offline](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/cmd/router-offline/main_linux.go#L21-L31)仅对受管实例执行断网创建、核查、启停与对账。启停时核对[归属标记](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/internal/incuslocal/record_linux.go#L102-L112)和独立 UUID。 | [当前只允许根盘](https://github.com/Xinghe-0203/fnos-lxc-router/blob/2bf714788e51c89e32c0acda647487dc860b61e3/internal/incuslocal/policy_linux.go#L203-L225)，不带网卡、TUN 或额外卷。[router-verify](../cmd/router-verify/README.md)只验包。两者均不是面板操作。 |
+
+## 放行顺序与交接
+
+| 阶段 | 可交付证据 | 失败或缺证时 |
+| --- | --- | --- |
+| 离线准备（可并行） | 同一提交的单测、构建、无签名 FPK 验包；插件出处和可信根确认 | 可以继续修复和回归，不制作生产标签 |
+| 隔离运行 | 同一轮飞牛环境与同一包摘要，先断网启停，再用隔离客户端核对独立 IP、转发、DNS 与回退 | 不改宿主网络；原虚拟机退出不明时不启动下一轮 |
+| 冷迁移与升级 | 目标重新选择地址，数据指纹相符；升级失败时能保住数据并按流程恢复 | 保存源机和备份，不拼接不同轮次的通过记录 |
+| 正式签名与最终复测 | 持证人签名，平台验证，使用同一签名包复跑首装、核心功能和回滚 | 仅交接候选与缺项，不称作生产包 |
 
 ## 按顺序验收
 

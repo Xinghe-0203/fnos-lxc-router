@@ -23,6 +23,11 @@ class StageTests(unittest.TestCase):
             item.chmod(0o755 if name in verify["SCRIPTS"] or
                        name == "app/" + verify["BINARY"] else 0o644)
 
+        # Fixture permissions must not depend on the caller's umask.
+        for item in self.stage.rglob("*"):
+            if item.is_dir():
+                item.chmod(0o755)
+
     def test_expected_stage(self):
         outer, inner = self.payload(self.stage)
         self.assertEqual(set(outer), verify["OUTER"])
@@ -56,6 +61,49 @@ class StageTests(unittest.TestCase):
                 exe.chmod(mode)
                 with self.assertRaisesRegex(SystemExit, reason):
                     self.payload(self.stage)
+
+    def test_stage_modes_match_signer_input(self):
+        for name, mode, reason in (
+            (".", 0o755, "private stage directory"),
+            ("app/ui", 0o700, "unexpected directory mode"),
+            ("cmd", 0o777, "unexpected directory mode"),
+            ("app/ui/images/icon_64.png", 0o600, "unexpected file mode"),
+            ("config/privilege", 0o666, "unexpected file mode"),
+            ("wizard/install", 0o755, "unexpected file mode"),
+            ("app/" + verify["BINARY"], 0o700, "unsafe executable"),
+        ):
+            with self.subTest(name=name, mode=oct(mode)):
+                item = self.stage / name
+                before = item.stat().st_mode & 0o7777
+                try:
+                    item.chmod(mode)
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        self.payload(self.stage)
+                finally:
+                    item.chmod(before)
+
+    def test_debug_archive_modes_match_helper_pair(self):
+        for name, mode, reason in (
+            ("app.tgz", 0o600, "unexpected file mode"),
+            ("app.tgz", 0o666, "unexpected file mode"),
+            ("ui/images/icon_256.png", 0o600, "unexpected file mode"),
+            ("ui/", 0o700, "unexpected directory mode"),
+            ("ui/", 0o777, "unexpected directory mode"),
+            (verify["BINARY"], 0o700, "unsafe executable"),
+        ):
+            with self.subTest(name=name, mode=oct(mode)):
+                blob = io.BytesIO()
+                with tarfile.open(fileobj=blob, mode="w") as archive:
+                    info = tarfile.TarInfo(name)
+                    if name.endswith("/"):
+                        info.type = tarfile.DIRTYPE
+                    info.mode = mode
+                    archive.addfile(info)
+                blob.seek(0)
+                with tarfile.open(fileobj=blob) as archive:
+                    expected = {"ui/config"} if name.endswith("/") else {name}
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        verify["unpack"](archive, expected)
 
     def test_archive_executable_requires_safe_permissions(self):
         blob = io.BytesIO()

@@ -41,10 +41,16 @@ def parent_dirs(names):
     return {str(p) for n in names for p in Path(n).parents if str(p) != "."}
 
 
-def verify_mode(name, mode, executable):
+def verify_mode(name, mode, *, directory=False):
+    # Enforce the same canonical modes as the helper-pair and return gates,
+    # including too-restrictive modes that can break package-user access.
     require(not mode & 0o7000, f"special permission bits: {name}")
-    if executable:
-        require(mode & 0o100 and not mode & 0o022, f"unsafe executable: {name}")
+    if directory:
+        require(mode == 0o755, f"unexpected directory mode: {name}")
+    elif name in SCRIPTS or name in (BINARY, "app/" + BINARY):
+        require(mode == 0o755, f"unsafe executable: {name}")
+    else:
+        require(mode == 0o644, f"unexpected file mode: {name}")
 
 
 def verify_confirmations(wizard, fields):
@@ -69,7 +75,7 @@ def unpack(archive, expected):
         name = member.name
         require(name not in seen, f"duplicate member: {name}")
         seen.add(name)
-        verify_mode(name, member.mode, name in SCRIPTS or name == BINARY)
+        verify_mode(name, member.mode, directory=member.isdir())
         if member.isdir():
             require(name in allowed_dirs, f"unexpected directory: {name}")
             continue
@@ -82,6 +88,7 @@ def unpack(archive, expected):
 def payload(path):
     require(not path.is_symlink(), "package input must not be a symbolic link")
     if path.is_dir():
+        require(stat.S_IMODE(path.lstat().st_mode) == 0o700, "private stage directory required")
         allowed = OUTER | {"app/" + n for n in INNER}
         directories = parent_dirs(allowed)
         files = set()
@@ -90,11 +97,11 @@ def payload(path):
             info = entry.lstat()
             if stat.S_ISDIR(info.st_mode):
                 require(name in directories, f"unexpected stage directory: {name}")
-                verify_mode(name, info.st_mode, False)
+                verify_mode(name, stat.S_IMODE(info.st_mode), directory=True)
                 continue
             require(name in allowed and stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
                     f"unexpected stage file: {name}")
-            verify_mode(name, info.st_mode, name in SCRIPTS or name == "app/" + BINARY)
+            verify_mode(name, stat.S_IMODE(info.st_mode))
             files.add(name)
         require(files == allowed, f"missing stage files: {allowed - files}")
         outer = {n: (path / n).read_bytes() for n in OUTER}
