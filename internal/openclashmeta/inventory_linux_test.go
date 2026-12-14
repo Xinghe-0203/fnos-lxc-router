@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func inventory(ctx context.Context, src io.Reader, p profile) (map[string]string, error) {
+	return readInventory(ctx, src, p, make(map[string][]byte))
+}
 
 func sampleFiles(p profile) map[string][]byte {
 	rel, rev, _ := strings.Cut(p.version, "-")

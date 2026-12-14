@@ -183,9 +183,13 @@ func (v *Verified) Restore(ctx context.Context, a Approval, probe Probe, run Nat
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
+	// The earlier hash protects entry into the importer, not a later disk
+	// read. Check the bytes the adapter actually consumes without another
+	// read pass. On mismatch it may already have written to the target.
+	h.Reset()
 	stdin := &io.LimitedReader{R: stream(), N: m.NativeBytes}
-	got, err := run(ctx, argv, stdin)
-	if err != nil || stdin.N != 0 || ctx.Err() != nil {
+	got, err := run(ctx, argv, io.TeeReader(stdin, h))
+	if err != nil || stdin.N != 0 || ctx.Err() != nil || hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
 		return Identity{}, ErrReconcile
 	}
 	return r.check(got, m)

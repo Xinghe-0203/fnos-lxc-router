@@ -16,7 +16,7 @@ import (
 
 const usage = `用法：openclash-check --cache-dir <离线 downloads 目录的绝对路径> --rootfs-sha256 <已审查的派生包摘要>
 仅核对固定 iStoreOS 样本与 OpenClash 0.48.002 的软件包记录，不安装、不启动、不接网。
-只输出清单：0 无缺项，3 存在缺项；1 核验失败，2 参数错误。任何结果都不表示服务可用。`
+只输出清单：0 未发现缺项，3 缺包或 APK 来宾密钥核验未通过；1 核验失败，2 参数错误。任何结果均不放行安装。`
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -52,7 +52,7 @@ func run(ctx context.Context, args []string, out, diag io.Writer) int {
 		fmt.Fprintln(diag, "无法写出清单")
 		return 1
 	}
-	if len(r.MissingDeclared)+len(r.MissingFirewall4) > 0 {
+	if r.HasGaps() {
 		return 3
 	}
 	return 0

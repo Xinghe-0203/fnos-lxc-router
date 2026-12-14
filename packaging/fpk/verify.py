@@ -124,8 +124,7 @@ def verify_ui_config(raw):
             "admin gateway metadata mismatch")
 
 
-def verify(path, binary):
-    outer, inner = payload(path)
+def verify_contents(outer, inner):
     meta = manifest(outer["manifest"])
     meta.pop("checksum", None)
     require(meta == manifest((ROOT / "src/manifest").read_bytes()), "manifest differs from source")
@@ -165,7 +164,6 @@ def verify(path, binary):
         require(outer[f"{icon}.PNG"] == inner[f"ui/images/icon_{size}.png"]
                 == (ROOT / f"assets/{icon}.png").read_bytes(), f"unexpected icon: {icon}")
     manager = inner[BINARY]
-    require(manager == binary.read_bytes(), "binary mismatch")
     static = ROOT.parents[1] / "internal/panel/static"
     assets = {static / name for name in ("index.html", "style.css", "app.js")}
     assets.update(p for p in static.rglob("*") if p.suffix in (".css", ".html", ".js"))
@@ -173,6 +171,12 @@ def verify(path, binary):
         require(not source.is_symlink() and source.is_file() and source.stat().st_size
                 and source.read_bytes() in manager,
                 f"missing or stale embedded UI: {source.relative_to(static)}; rebuild the Go manager")
+
+
+def verify(path, binary):
+    outer, inner = payload(path)
+    require(inner[BINARY] == binary.read_bytes(), "binary mismatch")
+    verify_contents(outer, inner)
     print("OK: manifest, lifecycle, admin gateway, exact binary with UI, no extra payload")
 
 

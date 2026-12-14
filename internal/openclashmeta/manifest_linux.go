@@ -63,7 +63,7 @@ func member(b []byte, name string) ([]byte, error) {
 
 // Narrow APK v3 reader for this pin only. See apk-tools src/adb.h and
 // src/apk_adb.h. ADBd = raw DEFLATE; ADB.pckg starts with one ADB metadata
-// block. No content, script or signature block is needed for this comparison.
+// block. Inspect only its metadata signature and the first DATA header.
 func apk(b []byte) (Manifest, error) {
 	if !bytes.HasPrefix(b, []byte("ADBd")) {
 		return Manifest{}, errPlugin
@@ -102,6 +102,11 @@ func apk(b []byte) (Manifest, error) {
 		}
 		m.Depends = append(m.Depends, db.text(entry[1]))
 	}
+	sig, err := readAPKSignature(r, "pckg", db)
+	if err != nil {
+		return Manifest{}, err
+	}
+	m.apkSignature = sig
 	return m, nil
 }
 

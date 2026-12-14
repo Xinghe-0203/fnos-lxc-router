@@ -48,6 +48,7 @@
 
 - 持有迁移锁调用 `v.Restore(ctx, approval, freshProbe, importAdapter)`。先重读同一匿名文件的 SHA-256，再进行只读的目标复查。确认绑定目标身份、参数、存储和网桥 UUID，桥同名重建也必须重新预检。合法确认只消费一次，并发调用和句柄副本共享状态。
 - 唯一会写入目标的边界是受信的 `importAdapter`。适配器先持久化预留记录，再将同一文件的字节送入[本机 Incus import](https://github.com/lxc/incus/blob/main/cmd/incus/import.go)，使用 `--copy`、新所有权标记、`boot.autostart=false`，有网卡时按[上游桥接 NIC 定义](https://linuxcontainers.org/incus/docs/main/reference/devices_nic/)同时强制 `attached=false`（未插入）和 `connected=false`（链路关闭）、重映射目标桥并清空旧的显式 MAC、IPv4 和 IPv6。不得把带有标记的原始参数表写入日志。
+- 导入时再次流式计算适配器实际读取的原生字节摘要，不额外遍历暂存文件。即使适配器返回成功、字节数相同，摘要不符也返回 `ErrReconcile`，不绑定新身份。此时数据可能已写入，不能据此认定已经回滚或目标内容正确。
 - 适配器必须独立回读实例、卷和快照，返回经过生命周期策略检查的 `Instance`。只有核实新 UUID、标记、停机状态、断网、挂载点和全部卷后，才能绑定新记录。若返回 `ErrReconcile`，可能已产生部分数据，保持离线，保留记录，先对账，**不自动重试或删除**。
 - 另行核对来宾文件摘要、UID/GID、权限、ACL、xattr、OpenClash 版本以及静态地址、DHCP 和 IPv6 RA。新宿主身份不会改写来宾内的静态 IP。接网和开机不属于本授权，复用旧地址时源机须保持离线。
 

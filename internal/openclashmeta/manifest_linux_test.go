@@ -93,7 +93,13 @@ func apkFixture(t *testing.T, m Manifest, withConstraint bool) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := z.Write(append(block, db...)); err != nil {
+	// A synthetic signature-shaped record and one DATA header, not a valid signature.
+	block = append(block, db...)
+	block = append(block, make([]byte, (-len(block))&7)...)
+	block = append(block, signatureBlock()...)
+	block = le.AppendUint32(block, 2<<30|5)
+	block = append(block, 1, 0, 0, 0)
+	if _, err := z.Write(block); err != nil {
 		t.Fatal(err)
 	}
 	if err := z.Close(); err != nil {

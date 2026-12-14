@@ -35,7 +35,7 @@ func (r cancellable) Read(b []byte) (int, error) {
 
 // Manager.OpenRootFS already checked the tar layout. This second pass keeps
 // only the metadata below, never follows links or writes extracted files.
-func inventory(ctx context.Context, src io.Reader, p profile) (map[string]string, error) {
+func readInventory(ctx context.Context, src io.Reader, p profile, keyFiles map[string][]byte) (map[string]string, error) {
 	hash := sha256.New()
 	in := &io.LimitedReader{R: io.TeeReader(src, hash), N: downloads.MaxCompressedBytes + 1}
 	gz, err := gzip.NewReader(in)
@@ -59,19 +59,27 @@ func inventory(ctx context.Context, src io.Reader, p profile) (map[string]string
 		}
 		name := strings.TrimPrefix(h.Name, "./")
 		var limit int64
+		dest := files
 		switch name {
 		case opkgDB, apkDB:
 			limit = 4 << 20
 		case releasePath, apkArch:
 			limit = 16 << 10
 		default:
-			continue
+			if p.manager != "apk" || !strings.HasPrefix(name, guestKeyDir) || name == guestKeyDir {
+				continue
+			}
+			if !guestPEM(name) {
+				return nil, errGuestKeys
+			}
+			dest = keyFiles
+			limit = 1 << 10
 		}
-		if h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > limit || files[name] != nil {
+		if h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > limit || dest[name] != nil {
 			return nil, errDB
 		}
-		files[name] = make([]byte, h.Size)
-		if _, err = io.ReadFull(tr, files[name]); err != nil {
+		dest[name] = make([]byte, h.Size)
+		if _, err = io.ReadFull(tr, dest[name]); err != nil {
 			return nil, errRoot
 		}
 	}

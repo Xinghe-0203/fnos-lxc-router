@@ -166,6 +166,14 @@ func TestPinnedOfflineCopies(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 				t.Fatal(err)
 			}
+			if tc.manager == "apk" {
+				if report.GuestAPK == nil || report.GuestAPK.KeyCount != 3 || report.GuestAPK.Status != "no-matching-guest-key" || report.GuestAPK.SignerID != "6106a7dc78ca3a7f9de126f4b12ecc77" ||
+					!slices.Contains(report.NotChecked, "publisher-signature") {
+					t.Fatal("guest key evidence missing or inappropriate trust assertion")
+				}
+			} else if report.GuestAPK != nil {
+				t.Fatal("IPK cannot inherit APK key status")
+			}
 			missing := []string{"ruby", "ruby-yaml"}
 			if report.Scope != "offline-inventory-only" || report.RootSHA != tc.pin || report.Manager != tc.manager ||
 				report.GuestArch != "x86_64" || !strings.HasPrefix(report.GuestKernel, tc.kernel) || report.Records != tc.count ||

@@ -45,6 +45,22 @@ bash packaging/fpk/build.sh packaging/fpk/.work/router-manager --prepare-signer
 2. 只有应用归属和签名授权确认后，才按[官方签名流程](https://developer.fnnas.com/docs/quick-started/app-signing/)在签名机上使用飞牛开发者中心为该开发者签发的有效证书及匹配私钥。申请证书只上传 CSR。已在本机配置证书的持证人先检查 `fnpack cert status`，再在解包目录运行核对过来源和版本的 `fnpack build`，不可使用 `--nosign`。
 3. 记录最终 FPK 自己的 SHA-256。工具生成的 `META-INF` 不能手工补写。这里的 `verify.py` 只接受暂存目录和原有调试包，**不验正式签名**。本地证书检查也不能确认平台注销状态或应用归属。仍需按[官方测试说明](https://developer.fnnas.com/docs/quick-started/test-application)对同一份签名包做安装校验和功能验收；任何内容改动均须重新交接、签名、复测。签名不改变当前容器和网络功能的限制。
 
+## 签名机回传后的载荷比对（不验签）
+
+在**独立、可信的复核机**上，使用与送签时相同的已审查源码树和 Python 3.9+。将签名前审核人记录的交接 tar、管理器两个 SHA-256，以及持证人独立交付的最终 FPK 和批准使用的公开证书文件两个 SHA-256 填入以下环境变量。均为 64 位小写十六进制。最后一个是**包内公开证书文件的预期原始字节摘要**，不是 X.509 指纹。不要从待检查包本身反推批准值；没有可信记录时停止。复核机不需要私钥或单独的证书文件。
+
+```sh
+python3 -OB packaging/fpk/compare_return.py "$HANDOFF_TAR" "$RETURNED_FPK" \
+  --handoff-sha256 "$APPROVED_HANDOFF_SHA256" \
+  --manager-sha256 "$TESTED_MANAGER_SHA256" \
+  --package-sha256 "$RETURNED_PACKAGE_SHA256" \
+  --certificate-sha256 "$APPROVED_CERTIFICATE_FILE_SHA256"
+```
+
+工具不联网、不解包到磁盘、不执行包内脚本。它核对交接和回传两份归档、管理器与证书文件的摘要，比较生命周期脚本、配置、向导、图标、界面和管理器，清单只允许 fnpack 的空格对齐和 `checksum`。只接受当前交接格式与 fnpack 1.3.4 使用的短名 USTAR 子集，限制每份输入和各层解压后大小为 32 MiB；拒绝未知成员、链接、冲突配置及隐藏尾部内容。只按[官方文档](https://developer.fnnas.com/docs/quick-started/app-signing/)检查三项 `META-INF` 文件的存在性、范围及 JSON 语法，**不解释签名算法，也不核验平台信任关系**。工具、格式或证书字节变化时需重新确认，不手工修改包。
+
+退出码 0 和 JSON 的 `payload_match_only` 仅表示文件内容比对通过；`signature_verified`、`platform_accepted`、`release_authorized` 恒为 `false`。非零时停止交接。回归覆盖无安装能力的合成数据，尚未取得官方签名实包用于兼容性验证。必须另行由飞牛平台验证证书、签名及归属，对具有同一最终摘要的包执行隔离安装、升级、卸载、数据和网络验收。不要用本命令的成功退出码触发发布。
+
 ## 不依赖 fnpack 的检查
 
 仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过演示管理器回环检查和 Unix 套接字检查，Go 测试仍可能启动本机模拟服务。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、GNU tar、Python 3.9+ 与下述系统工具。

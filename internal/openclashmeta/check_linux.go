@@ -68,6 +68,8 @@ type Report struct {
 	OpenClashRecord  bool     `json:"openClashRecord"`
 	MihomoRecord     bool     `json:"mihomoRecord"`
 	NotChecked       []string `json:"notChecked"`
+
+	GuestAPK *GuestAPKCheck `json:"guestAPKCheck,omitempty"`
 }
 
 type Manifest struct {
@@ -77,6 +79,8 @@ type Manifest struct {
 	Arch    string   `json:"arch"`
 	SHA     string   `json:"sha256"`
 	Depends []string `json:"depends"`
+
+	apkSignature apkSignature
 }
 
 // Check only reads an existing cache. Manager.New is inert. OpenRootFS checks
@@ -104,7 +108,8 @@ func check(ctx context.Context, cache *downloads.Manager, p profile) (Report, er
 		return Report{}, errRoot
 	}
 	defer root.Close()
-	records, err := inventory(ctx, root, p)
+	keyFiles := make(map[string][]byte)
+	records, err := readInventory(ctx, root, p, keyFiles)
 	if err != nil {
 		return Report{}, err
 	}
@@ -132,7 +137,16 @@ func check(ctx context.Context, cache *downloads.Manager, p profile) (Report, er
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	return summarize(p, manifest, records), nil
+	report := summarize(p, manifest, records)
+	if p.manager == "apk" {
+		keys, err := parseGuestKeys(keyFiles)
+		if err != nil {
+			return Report{}, err
+		}
+		result := manifest.apkSignature.inspect(keys)
+		report.GuestAPK = &result
+	}
+	return report, nil
 }
 
 func sum(data []byte) string {

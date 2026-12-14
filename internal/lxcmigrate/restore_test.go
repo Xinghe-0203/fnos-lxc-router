@@ -299,3 +299,36 @@ func TestRootOnlyAArch64CanChangePoolWithoutNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A successful staging digest and target probe cannot vouch for a later
+// disk read. Simulate a same-length readback fault after the import begins.
+func TestRestoreChecksActualImportStream(t *testing.T) {
+	f := newFixture(t)
+	v := f.verified(t)
+	a := approved(t, v)
+	stage := v.state.f
+	calls := 0
+	run := func(_ context.Context, _ []string, in io.Reader) (Instance, error) {
+		calls++
+		var first [1]byte
+		if _, err := io.ReadFull(in, first[:]); err != nil || first[0] != f.native[0] {
+			t.Fatal("unexpected first byte", err)
+		}
+		last := len(f.native) - 1
+		if _, err := stage.WriteAt([]byte{f.native[last] ^ 1}, int64(last)); err != nil {
+			t.Fatal(err)
+		}
+		rest, err := io.ReadAll(in)
+		if err != nil || len(rest) != last || rest[last-1] == f.native[last] {
+			t.Fatal("did not exercise a full-length, changed import stream", err)
+		}
+		return restored(), nil // Adapter reports success despite changed bytes.
+	}
+	if id, err := v.Restore(t.Context(), a, probe, run); err != ErrReconcile || id != (Identity{}) {
+		t.Fatal("accepted a changed import stream", err)
+	}
+	if _, err := v.Restore(t.Context(), a, probe, run); err != ErrApproval || calls != 1 {
+		t.Fatal("retried an uncertain import")
+	}
+	assertEmpty(t, f.store)
+}

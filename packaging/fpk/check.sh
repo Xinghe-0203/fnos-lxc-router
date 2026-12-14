@@ -8,6 +8,7 @@ python3 -OB tools/check-docs.py
 python3 -OB tests/test_docs.py
 python3 -OB tests/test_fpk.py
 python3 -OB tests/test_openwrt_metadata.py
+python3 -OB tests/test_vm_closeout.py
 for script in packaging/fpk/{*.sh,src/cmd/*}; do bash -n "$script"; done
 for script in internal/panel/static/*.js; do node --check "$script"; done
 go vet ./...
@@ -40,6 +41,7 @@ inputs=("$temp/handoff"/fnos-router-signer-input.*.tar)
 grep -Fxq "$(sha256sum -- "${inputs[0]}")" "$temp/handoff.log"
 env -u TAR_OPTIONS tar --no-same-owner --same-permissions -xf "${inputs[0]}" -C "$temp/unpacked"
 python3 -OB packaging/fpk/verify.py "$temp/unpacked" "$temp/router-manager"
+python3 -OB tests/test_fpk_return.py
 mode=${1:---socket}
 if [[ $mode == --socket ]]; then
     python3 tools/check-preview.py "$temp/router-manager"

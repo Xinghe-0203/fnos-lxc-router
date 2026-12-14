@@ -1238,22 +1238,35 @@ def check_network(page, output):
         data["report"]["bridgeLinks"] = [up, down, {"bridge": "removed"}]
         route.fulfill(json=data)
 
+    # A stale manager can still return "review" without the new comparison.
+    gateway = "conflict"
+    static_cases = [
+        (None, "待核实", "保持断网"),
+        ("unknown", "待核实", "保持断网"),
+        ("not_applicable", "待核实", "保持断网"),
+        ("not_seen", "未见匹配", "仍需人工复核"),
+    ]
+
     def plan(route):
         data = route.fetch().json()
         dhcp = route.request.post_data_json["addressMode"] == "dhcp"
+        blocked = not dhcp and gateway == "conflict"
+        ip = "not_applicable" if dhcp else "not_seen"
         data.update({
             "network": {"link": up, "addressMode": "dhcp" if dhcp else "static",
                         "mac": "02:ab:cd:44:55:66", "scope": scope,
-                        "hostIP": "not_applicable" if dhcp else "conflict", "hostMAC": "not_seen",
-                        "arpIP": "not_applicable" if dhcp else "unknown", "arpMAC": "not_seen",
-                        "verdict": "review" if dhcp else "blocked"},
+                        "hostIP": "conflict" if blocked else ip, "hostMAC": "not_seen",
+                        "arpIP": "unknown" if blocked else ip, "arpMAC": "not_seen",
+                        "verdict": "blocked" if blocked else "review"},
             "rollback": ["发生异常时断开本实例网卡，不移除已有网桥。"],
             "warnings": [scope, "模拟数据，不执行实际操作。"]
         })
+        if dhcp or gateway is not None:
+            data["network"]["hostGateway"] = "not_applicable" if dhcp else gateway
         route.fulfill(json=data)
 
     page.route("**/api/v1/status", status, times=1)
-    page.route("**/api/v1/lxc/plan", plan, times=2)
+    page.route("**/api/v1/lxc/plan", plan, times=2 + len(static_cases))
     refresh(page)
     navigate(page, "network")
     expect(page.locator("#links .link-card")).to_have_count(2)
@@ -1268,6 +1281,8 @@ def check_network(page, output):
     body = page.locator("#modalBody")
     for value in ("02:ab:cd:44:55:66", "保持断网", "有冲突", "待核实", "未见匹配", "回退预案"):
         expect(body).to_contain_text(value)
+    gateway_cells = body.locator(".comparison tbody tr").filter(has_text="网关与本机").locator("td")
+    expect(gateway_cells).to_have_text(["有冲突", "不适用"])
     assert body.text_content().count(scope) == 1
     capture(page, output, "fixture-network-blocked", full=False)
     page.locator("#close").click()
@@ -1281,10 +1296,16 @@ def check_network(page, output):
         body.evaluate("el => { el.scrollTop = el.scrollHeight }")
         expect(page.locator("#close")).to_be_in_viewport()
     page.locator("#close").click()
+    for gateway, label, verdict in static_cases:
+        page.locator("#create button").click()
+        expect(gateway_cells).to_have_text([label, "不适用"])
+        expect(body).to_contain_text(verdict)
+        expect(body).not_to_contain_text("有冲突")
+        page.locator("#close").click()
     page.select_option("#create [name=addressMode]", "dhcp")
     page.locator("#create button").click()
     expect(body).to_contain_text("仍需人工复核")
-    expect(body).to_contain_text("不适用")
+    expect(gateway_cells).to_have_text(["不适用", "不适用"])
     expect(body).not_to_contain_text("有冲突")
     page.locator("#close").click()
     refresh(page)

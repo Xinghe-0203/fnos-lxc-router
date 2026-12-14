@@ -35,7 +35,7 @@ function networkView(node) {
     return dl
   }
 
-  function comparison(net) {
+  function comparison(net, gateway) {
     const table = node('table', null, 'comparison')
     const head = table.createTHead().insertRow()
     for (const text of ['比对范围', 'IPv4', 'MAC']) {
@@ -46,6 +46,7 @@ function networkView(node) {
     const body = table.createTBody()
     for (const [label, ip, mac] of [
       ['本机接口', net.hostIP, net.hostMAC],
+      ['网关与本机', gateway, 'not_applicable'],
       ['桥上 ARP', net.arpIP, net.arpMAC]
     ]) {
       const row = body.insertRow()
@@ -77,7 +78,14 @@ function networkView(node) {
     const content = [header, facts(rows)]
     if (net) {
       const verdict = node('div', null, 'row')
-      const review = net.verdict === 'review'
+      // Older plans may say review without the upstream gateway comparison.
+      // Keep a reported conflict, but never infer a match state from the verdict.
+      const gatewayKnown = net.addressMode === addressMode && (
+        (addressMode === 'static' && net.hostGateway === 'not_seen') ||
+        (addressMode === 'dhcp' && net.hostGateway === 'not_applicable')
+      )
+      const gateway = gatewayKnown || net.hostGateway === 'conflict' ? net.hostGateway : 'unknown'
+      const review = net.verdict === 'review' && gatewayKnown
       verdict.append(
         node('h3', '本地比对'),
         node('span', review ? '仍需人工复核' : '保持断网', 'badge ' + (review ? 'wait' : 'bad'))
@@ -89,7 +97,7 @@ function networkView(node) {
         link.append(state, node('span', detail, 'caption'))
         content.push(link)
       }
-      content.push(comparison(net))
+      content.push(comparison(net, gateway))
       content.push(node('p', net.scope || '未见匹配不代表地址可用。请先核对主路由和离线设备。', 'caption'))
     }
     function instructions(label, values, warning = false) {

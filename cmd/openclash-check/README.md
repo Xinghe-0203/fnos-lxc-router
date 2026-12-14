@@ -32,20 +32,32 @@ go build -trimpath -o ./dist/openclash-check ./cmd/openclash-check
 
 | 退出码 | 含义 |
 | --- | --- |
-| `3` | 输出 JSON，发现缺项。**两份真实样本的预期结果。** |
+| `3` | 输出 JSON，发现缺包或 APK 来宾密钥核验未通过。**两份真实样本的预期结果。** |
 | `0` | 清单未发现缺项，或只查看帮助。不能据此判定可运行。 |
 | `1` | 不支持的摘要、缓存缺失、校验失败、记录含混、取消或输出错误。不要继续推断兼容性。 |
 | `2` | 参数错误。使用 `--help` 查看格式。 |
 
 ## 如何解读结果
 
-报告中的 `scope: offline-inventory-only` 表示只核对离线清单。面板的[“已缓存”](../../internal/downloads/README.md#故障与维护)只说明文件存在且大小符合要求；本工具另行核对插件包的摘要和声明。两者都不能证明插件已安装、核心已启动、订阅能更新或流量能转发。
+报告中的 `scope: offline-inventory-only` 表示只核对离线清单及限定的 APK 元数据。面板的[“已缓存”](../../internal/downloads/README.md#故障与维护)只说明文件存在且大小符合要求；本工具另行核对插件包的摘要和声明。两者都不能证明插件已安装、核心已启动、订阅能更新或流量能转发。
 
 - `verifiedArtifact` 只说明缓存中的插件字节与固定摘要、名称、版本、格式、架构和依赖声明相符。IPK 从两层 gzip/tar 中读取 `control`；APK 从 `ADBd` 中读取 [ADB 元数据](https://github.com/alpinelinux/apk-tools/blob/master/src/apk_adb.h)。解析器只针对这两个已核对的文件。
 - `missingDeclared` 列出插件直接声明的缺项，`missingFirewall4` 列出 Firewall4 清单的缺项。**统计时按包名去重，不要把两个数组的长度相加。** 对每份样本，两个数组都只有 `ruby` 和 `ruby-yaml`，合计缺 2 个包名。另有 9 个间接缺项来自[独立索引核对](ruby.zh-CN.md)，不在这两个数组中。
 - 工具从 `/usr/lib/opkg/status` 或 `/lib/apk/db/installed` 读取记录，按完整包名比对，不把文件名、依赖文本或虚拟提供项当作已装包。遇到双数据库、重复记录、异常状态或不匹配的架构会停止。
 - `openClashRecord`、`mihomoRecord` 均为 `false`，表示两份来宾数据库中没有相应包名。它们不是核心文件或进程探测。独立检查两个插件的文件清单，也未找到上游约定的 `/etc/openclash/core/clash_meta`。断网且未另外备好可信核心和依赖时，首次使用应停在核验阶段，不要将“已缓存”显示成“已启动”。
 - `guestKernelPackageVersion` 来自来宾的 `kernel` 包。LXC 共享 fnOS 内核，来宾中的 `kmod-tun`、`kmod-inet-diag`、`kmod-nft-tproxy` 记录无法证明宿主具备对应能力。勿将来宾模块加载到宿主。`notChecked` 列出本次没有验证的项目。
+
+## 25 版插件与来宾密钥
+
+**即使补齐 Ruby 依赖，这份 APK 仍不能放行。** 25 版的 `guestAPKCheck` 显示 `keyCount: 3`、`signerKeyID: 6106a7dc78ca3a7f9de126f4b12ecc77`、`status: no-matching-guest-key`。这是插件签名记录自报的 ID，在这份来宾的三把公钥中没有对应项。不能据此判断签名本身无效、插件恶意或其他版本一定失败。24 版 IPK 不适用这项检查，不输出该字段。
+
+只读核验限于固定的 25 版派生包，从 `/etc/apk/keys/` 读取原有的 `istore.pem`、`openwrt-25.12.pem` 和 `public-key.pem`。不取用本机公钥，也不接受额外密钥。按 apk-tools 3.0.5 的 [mbedTLS 公钥指纹](https://github.com/alpinelinux/apk-tools/blob/v3.0.5/src/crypto_mbedtls.c#L191-L209)和 [ADB v0 验签规则](https://github.com/alpinelinux/apk-tools/blob/v3.0.5/src/adb.c#L1301-L1385)，仅当 ID 命中时验证 P-256 元数据签名。命中但验签不通过是 `invalid-metadata-signature`；通过也只是 `metadata-signature-only`，没有核验包内数据块、固件信任根或发布者身份。来宾密钥缺失、重复、格式不符或签名结构不支持时停止，不降级为只检查包名。
+
+发布前需要分别取得以下证据，不能互相替代：
+
+1. 依赖包：按对应发行版的[已签名索引](ruby.zh-CN.md)核对每份实际包和架构，在隔离来宾中核对 ABI、冲突及事务结果。索引中的 11 个缺项不是 11 份已验证的安装包。
+2. 插件：取得能由目标系统既有信任链验证的发布物，并独立核实发布者来源。[OpenClash 构建流程](https://github.com/vernesong/OpenClash/blob/v0.48.002/.github/workflows/compile_new_ipk.yml#L192-L235)列出的散列不足以补上这条链。不要关闭验签或临时添加公钥。
+3. 核心：独立固定版本、架构、文件摘要及可信签名或构建证明；[Mihomo 构建流程](https://github.com/MetaCubeX/mihomo/blob/bc76c13/.github/workflows/build.yml#L310-L350)生成的同源校验和不是独立认证。没有上述证据时，不安装、不运行，不把缓存标成可用。
 
 ## 回归测试
 
@@ -58,4 +70,12 @@ GOTOOLCHAIN=local GOPROXY=off go test -race -count=1 ./internal/openclashmeta ./
 ```bash
 GOTOOLCHAIN=local GOPROXY=off FNOS_OPENCLASH_FIXTURES=/测试副本所在目录 \
   go test -count=1 -run TestPinnedOfflineCopies -v ./cmd/openclash-check
+```
+
+另外可用[固定索引快照](ruby.zh-CN.md#核验依据)作正对照，把已独立核对摘要和分离签名的 25 版三个原始索引分别命名为 `25-packages-packages.adb`、`25-base-packages.adb`、`25-core-packages.adb`。测试要求三份 ADB 元数据签名均能由来宾内置的 OpenWrt 公钥验证，同时拒绝改动后的元数据和不匹配的 ID。此测试不联网、不修改快照，不对插件赋予索引的信任。
+
+```bash
+GOTOOLCHAIN=local GOPROXY=off FNOS_OPENCLASH_FIXTURES=/测试副本所在目录 \
+  FNOS_OPENCLASH_SIGNED_INDEXES=/固定索引所在目录 \
+  go test -count=1 -run TestPinnedGuestIndexSignatures -v ./internal/openclashmeta
 ```

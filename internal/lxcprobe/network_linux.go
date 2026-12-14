@@ -29,6 +29,7 @@ type NetworkEvidence struct {
 	AddressMode string     `json:"addressMode"`
 	MAC         string     `json:"mac"`
 	HostIP      string     `json:"hostIP"`
+	HostGateway string     `json:"hostGateway"`
 	HostMAC     string     `json:"hostMAC"`
 	ARPIP       string     `json:"arpIP"`
 	ARPMAC      string     `json:"arpMAC"`
@@ -41,7 +42,7 @@ type NetworkEvidence struct {
 func (s source) network(ctx context.Context, link BridgeLink, n guest.Network) (NetworkEvidence, error) {
 	e := NetworkEvidence{
 		Link: link, AddressMode: n.AddressMode, MAC: strings.ToLower(n.MAC),
-		HostIP: notApplicable, ARPIP: notApplicable, HostMAC: unknown, ARPMAC: unknown,
+		HostIP: notApplicable, HostGateway: notApplicable, ARPIP: notApplicable, HostMAC: unknown, ARPMAC: unknown,
 		Verdict: "blocked",
 		Scope:   "只比对当前网络命名空间的本机接口和所选桥的 IPv4 ARP 缓存。不主动探测，未发现匹配不代表地址可用。",
 	}
@@ -53,10 +54,11 @@ func (s source) network(ctx context.Context, link BridgeLink, n guest.Network) (
 	if n.AddressMode == "static" {
 		p, _ := netip.ParsePrefix(n.Address)
 		ip = p.Addr()
-		e.HostIP, e.ARPIP = unknown, unknown
+		e.HostIP, e.HostGateway, e.ARPIP = unknown, unknown, unknown
 		if s.addresses != nil {
 			addrs, err := s.addresses()
-			e.HostIP = addressMatch(addrs, err, ip)
+			gateway, _ := netip.ParseAddr(n.Gateway)
+			e.matchAddresses(addrs, err, ip, gateway)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -76,12 +78,17 @@ func (s source) network(ctx context.Context, link BridgeLink, n guest.Network) (
 		if table, err := s.boundedText("proc/net/arp", maxARPBytes); err == nil {
 			e.matchARP(table, ip, mac)
 		}
-		if s.bridgeIndex(link.Bridge) != link.index {
-			// Never attribute a replaced bridge's neighbor data to this plan.
+		// An unchanged ifindex does not guarantee an unchanged link. Compare
+		// against the initial sysfs observation, not the administrative
+		// downgrade in e.Link. Never promote a mixed sample to review.
+		if after := s.bridgeLink(link.Bridge); after != link {
 			e.Link = BridgeLink{Bridge: link.Bridge, OperState: unknown, Carrier: unknown, Status: unknown}
-			e.ARPMAC = unknown
-			if ip.IsValid() {
-				e.ARPIP = unknown
+			if after.index != link.index {
+				// Never attribute a replacement interface's neighbors to this bridge.
+				e.ARPMAC = unknown
+				if ip.IsValid() {
+					e.ARPIP = unknown
+				}
 			}
 		}
 	}
@@ -89,16 +96,17 @@ func (s source) network(ctx context.Context, link BridgeLink, n guest.Network) (
 		return NetworkEvidence{}, err
 	}
 	if e.Link.Status == "up" && e.HostMAC == notSeen && e.ARPMAC == notSeen &&
-		(n.AddressMode == "dhcp" || (ip.Is4() && e.HostIP == notSeen && e.ARPIP == notSeen)) {
+		(n.AddressMode == "dhcp" || (ip.Is4() && e.HostIP == notSeen && e.HostGateway == notSeen && e.ARPIP == notSeen)) {
 		e.Verdict = "review"
 	}
 	return e, nil
 }
 
-func addressMatch(addrs []net.Addr, err error, ip netip.Addr) string {
-	state := notSeen
-	if err != nil || len(addrs) == 0 || len(addrs) > maxAddresses {
-		state = unknown
+// This topology requires a separate upstream router. Check both the guest
+// and its configured next hop in one bounded pass over the same inventory.
+func (e *NetworkEvidence) matchAddresses(addrs []net.Addr, err error, ip, gateway netip.Addr) {
+	if err == nil && len(addrs) != 0 && len(addrs) <= maxAddresses && ip.Is4() && gateway.Is4() {
+		e.HostIP, e.HostGateway = notSeen, notSeen
 	}
 	for _, addr := range addrs[:min(len(addrs), maxAddresses)] {
 		var raw net.IP
@@ -112,13 +120,19 @@ func addressMatch(addrs []net.Addr, err error, ip netip.Addr) string {
 				raw = a.IP
 			}
 		}
-		if v, ok := netip.AddrFromSlice(raw); !ok {
-			state = unknown
-		} else if v.Unmap() == ip {
-			return conflict
+		v, ok := netip.AddrFromSlice(raw)
+		if !ok {
+			uncertain(&e.HostIP)
+			uncertain(&e.HostGateway)
+			continue
+		}
+		switch v.Unmap() {
+		case ip:
+			e.HostIP = conflict
+		case gateway:
+			e.HostGateway = conflict
 		}
 	}
-	return state
 }
 
 func validEthernetMAC(hw net.HardwareAddr) bool {
@@ -230,10 +244,13 @@ func (e NetworkEvidence) warnings() []string {
 	if e.HostIP == conflict || e.HostMAC == conflict {
 		warnings = append(warnings, "候选 IP 或 MAC 与本机接口冲突。更换冲突项后重新预览。")
 	}
+	if e.HostGateway == conflict {
+		warnings = append(warnings, "上游网关与本机地址重合。保持断网；请核对独立主路由地址，不要把飞牛自身设为来宾网关。")
+	}
 	if e.ARPIP == conflict || e.ARPMAC == conflict {
 		warnings = append(warnings, "所选网桥的 ARP 缓存含相同 IP 或 MAC。记录可能已过期，核实前不要接桥。")
 	}
-	if e.HostIP == unknown || e.HostMAC == unknown || e.ARPIP == unknown || e.ARPMAC == unknown {
+	if e.HostIP == unknown || e.HostGateway == unknown || e.HostMAC == unknown || e.ARPIP == unknown || e.ARPMAC == unknown {
 		warnings = append(warnings, "本机接口或 ARP 证据不完整，不能排除冲突；请保持断网。")
 	}
 	if e.AddressMode == "dhcp" {
