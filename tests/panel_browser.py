@@ -335,6 +335,48 @@ def check_package_cache(page, data):
     unlock(page, "synthetic-dashboard-fixture-only-123")
 
 
+def check_refresh_dialog(page, status, calls):
+    # A gateway can expire after the user opens display settings while a
+    # keyboard refresh is pending. A valid reply must not steal focus.
+    original = page.viewport_size
+    page.set_viewport_size({"width": 320, "height": 880})
+    settings = page.locator("#appearance")
+    refresh_control = page.locator("#refresh")
+    for expired in (False, True):
+        pending = []
+        before = len(calls)
+        page.route("**/api/v1/status", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/api/v1/status") as request:
+            refresh_control.press("Enter")
+        expect(refresh_control).to_be_disabled()
+        page.locator("#display").press("Enter")
+        expect(settings).to_be_visible()
+        expect(settings.locator(":focus")).to_have_count(1)
+        assert request.value.method == "GET" and len(pending) == 1
+        if not expired:
+            pending[0].fulfill(json=status)
+            expect(refresh_control).to_be_enabled()
+            expect(settings).to_be_visible()
+            expect(settings.locator(":focus")).to_have_count(1)
+            assert calls[before:] == ["GET"] * 3
+            page.keyboard.press("Escape")
+            expect(page.locator("#display")).to_be_focused()
+            continue
+        pending[0].fulfill(status=200, content_type="text/plain", body="invalid token")
+        expect(page.locator("#notice.error")).to_contain_text("重新登录飞牛")
+        expect(page.locator("dialog[open]")).to_have_count(0)
+        expect(page.locator("#workspace")).to_be_hidden()
+        expect(page.locator("#file-state")).to_be_empty()
+        expect(page.locator("#move-cache")).to_be_empty()
+        expect(page.locator("#key")).to_have_value("")
+        expect(page.locator("#key")).to_be_focused()
+        assert len(calls) == before  # No further probes or replay while locked.
+        unlock(page, "synthetic-dashboard-fixture-only-123")
+        expect(refresh_control).to_be_enabled()
+    if original:
+        page.set_viewport_size(original)
+
+
 def check_readouts(page):
     # Only the page shell is real. No request to the manager is needed here,
     # including when exercising responses shaped like KVM live mode.
@@ -368,6 +410,7 @@ def check_readouts(page):
     refresh(page)
     expect(page.locator("#freshness")).to_be_hidden()
     check_package_cache(page, data)
+    check_refresh_dialog(page, status, calls)
     data["bridges"] = 503
     refresh(page)
     expect(page.locator("#bridge-count")).to_have_text("读取失败")
