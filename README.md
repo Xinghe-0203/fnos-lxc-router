@@ -1,61 +1,34 @@
-# 飞牛旁路由管理器 · fnos-router
+# 飞牛旁路由管理器
 
-一个给飞牛 fnOS 用的 **LXC 旁路由预检与规划工具**。目标是让 iStoreOS 共享 NAS 的 Linux 内核，通过已有的 Open vSwitch（OVS）网桥取得独立局域网 IP，再由你选择哪些设备使用它。
+**让飞牛 NAS 承载一台有独立局域网 IP 的旁路由。** 项目采用非特权 LXC，复用飞牛的 Linux 内核，面向 iStoreOS 与 OpenClash。网络设计复用已有的 Open vSwitch（OVS）网桥，按设备选择是否走旁路由，不要求改全家的默认网关。迁移设计将来宾配置与数据同目标设备的网桥、地址分开，换机时可以重新核对网络，而不必重配来宾里的全部设置。
 
-> **当前是开发预览版，不是可用的旁路由。** FPK 可检查宿主环境、按需缓存文件、预览网络计划。不能创建或启动真实 LXC 容器、接桥、安装 OpenClash 或迁移容器。请勿把终端的网关或 DNS 改成预览中的地址。
+> **生产发布尚未放行。** 当前没有经过签名和完整验收的正式 FPK。不要在承担上网的 NAS 安装调试包，也不要把局域网设备的网关或 DNS 指向测试地址。下表列出什么已实测、什么还不能用。
 
-![飞牛旁路由运行仪表盘：LXC 环境预检](docs/images/manager-preview.webp)
+## 能力与验收
 
-*真实管理程序的 Chromium 截屏，运行于隔离演示模式；画面不代表已接桥或开启代理。* [Linux 只读探测](docs/images/manager-readonly.webp) · [手机仪表盘](docs/images/manager-mobile.webp) · [深色仪表盘](docs/images/manager-dark.webp) · [OVS 计划预览](docs/images/ovs-plan-preview.webp)
-
-**在飞牛里实际跑过吗？** 在隔离的 fnOS 1.2.1202 虚拟机上，[0.1.7 → 0.1.8 原位更新](docs/upgrade.zh-CN.md#版本记录)后能用原管理密钥打开仪表盘和[只读换机核对单](docs/validation.zh-CN.md#018-更新后复测)。宿主预检仍只通过 5/13 项，网桥查询失败，面板明确提示待核实。这是未签名调试包的结果，不是正式安装版。
-
-**容器启动过吗？** 在断网的 Debian 虚拟机上，[独立工具复测](docs/offline-incus.zh-CN.md#复测确认正常关机)完成了 OpenWrt 非特权容器的创建、启动和正常关机。容器只有回环接口；这不代表飞牛上已能运行 iStoreOS。
-
-**接桥和换机验证到哪一步？** 在隔离 Debian 中实测了 [OVS 只读探测和 IP / MAC 冲突提示](docs/offline-ovsdb.zh-CN.md#第二轮真实内核接口与冲突预览)，没有上联或转发；另在离线副本上完成了一次 [OpenWrt 原生停机导出](docs/migration.md#第三轮只验证了原生导出)，原容器保持关机、身份不变。没有验证真正接桥、OpenClash 转发或导入恢复。
-
-## 现在能做什么
-
-| 操作 | 实际效果 |
+| 能力 | 已验证和待验 |
 | --- | --- |
-| 查看运行仪表盘 | 显示管理器在线时长、最近探测时间、宿主能力和可读的 OVS 网桥。计划 IP 不等于已分配地址；LXC 预览不报告来宾运行、OpenClash 流量或备份历史。 |
-| 调整显示 | 默认玻璃质感与大圆角，可跟随系统或手动选亮色、深色，并可降低透明度。面板在浏览器里只保存显示偏好，不保存管理密钥。 |
-| 检查运行环境 | 只读检查原生 LXC 或已有的本机 Incus、命名空间、cgroup、OVS、TUN 和透明代理相关内核能力。权限不足时可能只得到“待确认”。 |
-| 准备依赖 | 非演示模式可下载固定版本的 OpenWrt x86-64 rootfs、OpenClash 插件包，或导入自备的 rootfs。会写入应用私有缓存，不会安装。 |
-| 预览网络 | 选择已存在的网桥，填写独立 MAC、静态 IPv4 或上游 DHCP 客户端参数，查看隔离步骤与缺项。不会修改宿主路由、DNS、DHCP 或网桥。 |
-| 评估换机 | 「LXC 换机核对单」只读展示宿主预检、可见网桥和应用缓存。面板[不能跨设备恢复 iStoreOS 或 OpenClash](docs/migration.md)，KVM 归档也不适用于 LXC。 |
+| 飞牛管理后台 | 隔离 x86-64 fnOS 虚拟机验证了历史调试包的安装、原位升级、密钥与缓存保留。面板显示真实采集结果和最近刷新时间，数据过期或未探测时直接提示。当前源码的全部入口、权限、重装和回退仍待实测。 |
+| LXC 创建与启停 | 独立 Debian 虚拟机已验证非特权 OpenWrt 无网卡启动和正常停机。独立工具由本机管理员运行，且在创建和启停时复核实例归属；FPK 尚未接入这条执行链。 |
+| 独立 IP、接桥与回退 | 已隔离测试 OVS 只读检查、IP/MAC 冲突提示和断开端口的到期撤回。飞牛上的实际接桥、单终端 DNS、转发和故障回退未通过验收。 |
+| iStoreOS / OpenClash | 管理器可检查和缓存列出的依赖，不会自动安装。离线核对已识别样本缺失的依赖；还没有验证 iStoreOS 容器启动、OpenClash 核心运行、规则生效或订阅更新。 |
+| 备份与换机 | 隔离 OpenWrt 已验证停机原生导出；签名样本通过离线验签和恢复预检。跨设备导入、启动、配置及数据回读仍待验收。 |
 
-FPK 只带管理器、内嵌网页及飞牛集成文件，不带系统镜像、插件、代理核心、LXC 或 Incus。选用 **OpenWrt 并不会得到 iStoreOS**。当前没有内置可信的 iStoreOS 容器下载源。iStoreOS 的 `.img.gz` 是整盘固件，不能直接用作容器根文件系统。开发者可在 Linux 上[从两份固定版本固件离线准备测试归档](docs/istoreos-offline.zh-CN.md)，但尚未据此验证容器启动。
+FPK 不打包固件、插件、代理核心或虚拟化运行时。固定来源的依赖按需下载，或由管理员离线导入并核对摘要。OpenWrt 与 iStoreOS 不是同一个系统；iStoreOS 的整盘固件也不能直接当作 LXC 根文件系统。详见[依赖管理](internal/downloads/README.md)、[iStoreOS 离线准备](docs/istoreos-offline.zh-CN.md)和 [OpenClash 依赖核对](cmd/openclash-check/README.md)。
 
-**OpenClash 还缺什么？** iStoreOS 24.10.8 和 25.12.6 的[已装包清单](cmd/openclash-check/README.md)都缺直接依赖 `ruby`、`ruby-yaml`。按[已验签的 OpenWrt 索引快照](cmd/openclash-check/ruby.zh-CN.md)追踪，两份样本各另缺 9 个间接依赖。这里只核对包名，未验证二进制兼容性、安装或运行。
+## 运行界面
 
-## 不用 NAS，先看演示
+![飞牛旁路由管理器：隔离 fnOS 测试机的仪表盘](docs/images/fnos-vm-dashboard-0.1.4.webp)
 
-在 Linux x86-64 和 Go 1.24+ 环境中，从项目根目录运行。用普通用户即可，无须安装虚拟化运行时、Node.js 或 fnpack。
+*上图来自隔离 fnOS 虚拟机的历史调试包，展示管理界面，不代表旁路由已接网。* [深色实拍](docs/images/fnos-vm-dark-0.1.5.png) · [窄屏实拍](docs/images/fnos-vm-mobile320-0.1.5.png)
 
-```sh
-demo=$(mktemp -d)
-printf '演示目录：%s\n' "$demo"
-go run ./cmd/router-manager --demo --runtime lxc \
-  --listen 127.0.0.1:8975 --data-dir "$demo"
-```
+仪表盘把管理服务、宿主环境、网桥、应用缓存分开显示。OpenClash 有安装包缓存，不等于来宾里的插件已安装或正在运行。界面支持浅色、深色和降低透明度，浏览器只保留显示偏好，不保存管理密钥。
 
-1. 在同一台电脑访问 <http://127.0.0.1:8975/>。在另一个本机终端读取上面输出目录里的 `management.key`，仅在面板输入它。
-2. 打开「实例与网络」，选择模拟网桥、演示镜像和「由上游 DHCP 分配」，预览计划。**模拟结果不代表 NAS 可用**，也不会下载真实依赖。
-3. 用 `Ctrl+C` 停止。目录仍保留管理密钥，勿上传或与其他模式共用。
+## 安装与维护
 
-## 在隔离的飞牛测试机上预检
+1. **正式部署**：等签名 FPK 与对应验收记录发布后，再按支持范围部署。当前没有正式安装入口。历史测试只覆盖隔离的 x86-64 fnOS，不据此宣称支持 ARM 或实体设备。
+2. **隔离测试**：开发者按[构建与校验说明](packaging/fpk/README.md)准备测试包，只在隔离环境安装。用飞牛管理员入口打开，设置独立管理密钥，不开放额外局域网端口。独立的[断网 LXC 工具](docs/offline-incus.zh-CN.md#断网启停与安装的边界)不由网页调用。
+3. **升级或回退**：先核对原包版本、摘要和独立备份，再按[升级与恢复手册](docs/upgrade.zh-CN.md)操作。没有本次正常停机回执时，不自动覆盖或卸载。旧调试包不能直接套用新版本的停机结论。
+4. **接网与换机**：以[网络验收顺序](docs/network-and-acceptance.zh-CN.md)和[迁移与回退手册](docs/migration.md)为准，先断网核对，再做单终端试接。验签通过不是恢复成功，也不能代替目标设备上的数据回读。
 
-目标为 x86-64，安装清单要求 fnOS ≥ 1.1.3100。未签名包只适合开发调试；请先看 [构建、校验与安装](packaging/fpk/README.md)，不要在承担家庭网络的设备上试装。
-
-1. 校验自己构建的 FPK 与摘要。通过飞牛安装向导设置独立管理密钥，或留空让应用生成。
-2. 管理员通过飞牛应用入口 `/app/fnos-router/` 打开面板。没有额外的 LAN 监听端口。密钥的授权读取方法见打包说明。
-3. 先看「运行概览」。若运行时、网桥或内核能力缺失，记录检查结果并暂停网络规划，**不要为通过预检而给应用 root 权限**。
-4. 若已有可核实的 OVS 网桥，可在「实例与网络」选择「暂不选择，仅预览网络」，先看地址比对和回退预案，不用下载 rootfs。即使选中缓存，**网络预览也不验证镜像**。
-5. 需要准备文件时，再到「依赖」下载或导入。自备 rootfs 必须是 x86-64 `.tar.gz`，并提供最终上传文件的可信 SHA-256，不能填转换前的整盘摘要。
-
-**验证边界：** 单元与竞态测试、浏览器演示、离线打包检查都不能证明 fnOS 网关、非特权容器、真实转发、资源占用或跨机恢复可用。[隔离网络验收](docs/network-and-acceptance.zh-CN.md)列出后续硬件测试要求，未测项不视为通过。
-
-## 继续阅读
-
-[文档目录与排障](docs/README.md) · [架构与数据范围](docs/architecture.zh-CN.md) · [开发、测试与 API](docs/development.zh-CN.md) · [迁移边界](docs/migration.md)
+[使用与维护手册](docs/README.md) · [逐轮实测记录](docs/validation.zh-CN.md) · [架构与权限](docs/architecture.zh-CN.md) · [源码构建、测试及本机演示](docs/development.zh-CN.md)
