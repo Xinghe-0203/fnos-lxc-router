@@ -114,6 +114,16 @@ def payload(path):
     return outer, inner
 
 
+def verify_ui_config(raw):
+    require(raw == (ROOT / "src/app/ui/config").read_bytes(), "ui/config differs from source")
+    entries = json.loads(raw)[".url"]
+    conf = entries["fnos-router.Application"]
+    require(len(entries) == 1 and conf["gatewayPrefix"] == conf["url"] == "/app/fnos-router"
+            and conf["gatewaySocket"] == "app.sock" and conf["allUsers"] is False
+            and conf["control"]["accessPerm"] == "readonly" and "port" not in conf,
+            "admin gateway metadata mismatch")
+
+
 def verify(path, binary):
     outer, inner = payload(path)
     meta = manifest(outer["manifest"])
@@ -150,12 +160,7 @@ def verify(path, binary):
             verify_confirmations(wizard, {
                 "wizard_confirm_remove_" + suffix: "^REMOVE-" + exact_version + "$",
             })
-    entries = json.loads(inner["ui/config"])[".url"]
-    conf = entries["fnos-router.Application"]
-    require(len(entries) == 1 and conf["gatewayPrefix"] == conf["url"] == "/app/fnos-router"
-            and conf["gatewaySocket"] == "app.sock" and conf["allUsers"] is False
-            and conf["control"]["accessPerm"] == "readonly" and "port" not in conf,
-            "admin gateway metadata mismatch")
+    verify_ui_config(inner["ui/config"])
     for icon, size in (("ICON", 64), ("ICON_256", 256)):
         require(outer[f"{icon}.PNG"] == inner[f"ui/images/icon_{size}.png"]
                 == (ROOT / f"assets/{icon}.png").read_bytes(), f"unexpected icon: {icon}")

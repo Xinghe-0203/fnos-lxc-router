@@ -4,6 +4,8 @@
 
 应用中心和桌面入口使用「飞牛旁路由管理器」。应用 ID、桌面启动键和统一网关路径不变。名称不表示通过生产验收；调试包仍按下文处理。
 
+**管理器可复现，不等于整包可复现。** 2026-12-14 从[同一源码提交](https://github.com/Xinghe-0203/fnos-lxc-router/commit/e195d585cf60522bd72813fa069f4d914e07bac4)在两个本地目录用固定版本的 Go 和 fnpack 各构建一次。管理器及包内业务文件一致，但 fnpack 写入了不同的归档成员时间，连带改变内层归档和外层校验字段，导致两份 FPK 的 SHA-256 不同。每个包单独校验，不能互用摘要或将旧包的安装结果套到新包。这两份都是未签名、未发布的调试产物，不代表生产版签名或安装验收。
+
 ## 本地构建
 
 在仓库根目录，用 Go 1.24+、Linux、Bash、binutils、Python 3、GNU coreutils、cmp 和[官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)：

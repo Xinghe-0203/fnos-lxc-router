@@ -28,6 +28,14 @@ class StageTests(unittest.TestCase):
         self.assertEqual(set(outer), verify["OUTER"])
         self.assertEqual(set(inner), verify["INNER"])
 
+    def test_ui_config_must_match_packaged_source(self):
+        source = (verify["ROOT"] / "src/app/ui/config").read_bytes()
+        old_title = source.replace("飞牛旁路由管理器".encode(), "旁路由管理器".encode())
+        self.assertNotEqual(old_title, source)
+        verify["verify_ui_config"](source)
+        with self.assertRaisesRegex(SystemExit, "ui/config differs from source"):
+            verify["verify_ui_config"](old_title)
+
     def test_unexpected_empty_directory(self):
         (self.stage / "leftovers").mkdir()
         with self.assertRaisesRegex(SystemExit, "unexpected stage directory: leftovers"):
