@@ -336,3 +336,23 @@ func TestPreviouslyReservedNamesAreNotAdopted(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckCreateOnlyReadsAndCannotAuthorizeDrift(t *testing.T) {
+	c, d := setup(t, false)
+	if err := c.CheckCreate(t.Context(), bound()); !errors.Is(err, ErrRecord) || d.requests != 0 {
+		t.Fatalf("bound reservation: %v, calls=%d", err, d.requests)
+	}
+	r := reservation()
+	if err := c.CheckCreate(t.Context(), r); err != nil || d.requests != 6 || len(d.changes) != 0 || d.exists {
+		t.Fatalf("invalid preflight: %v, calls=%d, changes=%v", err, d.requests, d.changes)
+	}
+	// The original availability result is stale. The actual creation must
+	// independently detect the newly occupied managed root volume.
+	d.volume = true
+	if _, err := c.CreateOffline(t.Context(), r); !errors.Is(err, ErrConflict) || len(d.changes) != 0 {
+		t.Fatalf("stale approval: %v, changes=%v", err, d.changes)
+	}
+	if err := c.CheckCreate(t.Context(), r); !errors.Is(err, ErrConflict) || len(d.changes) != 0 {
+		t.Fatalf("collision was ignored: %v, changes=%v", err, d.changes)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -18,9 +19,10 @@ import (
 
 const help = `用法（独立 Linux 测试机的本地管理员）：
   router-offline reserve <已验证的 Incus 镜像指纹> <本地存储池>
+  router-offline status <预留 ID>（只读本地日志，不查实时状态）
   router-offline inspect|create|start|stop <预留 ID>
 仅允许关机创建与离线启停，不接网、不安装或删除资源。
-出现待处理操作时仅允许 inspect，不能用重试掩盖未知结果。`
+出现待处理操作时仅允许 status 或 inspect，不能用重试掩盖未知结果。`
 
 const ledger = "/var/lib/fnos-router-helper"
 
@@ -41,7 +43,7 @@ func execute(args []string) error {
 		if len(args) != 3 {
 			return errors.New(help)
 		}
-	case "inspect", "create", "start", "stop":
+	case "status", "inspect", "create", "start", "stop":
 		if len(args) != 2 {
 			return errors.New(help)
 		}
@@ -50,6 +52,9 @@ func execute(args []string) error {
 	}
 	if os.Geteuid() != 0 || os.Getuid() != 0 {
 		return errors.New("只能由隔离测试机的本地管理员运行，不向普通 FPK 用户授权")
+	}
+	if args[0] == "status" {
+		return writeStatus(os.Stdout, ledger, args[1])
 	}
 	s, err := offlinejournal.Open(ledger)
 	if err != nil {
@@ -77,4 +82,12 @@ func execute(args []string) error {
 		return e
 	}
 	return out.Encode(res)
+}
+
+func writeStatus(out io.Writer, root, id string) error {
+	st, err := offlinejournal.ReadStatus(root, id)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(st)
 }

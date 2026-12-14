@@ -29,6 +29,14 @@ func New() *Client {
 	}
 }
 
+// CheckCreate runs only the read-side checks for a fresh reservation. It
+// neither allocates a guest nor authorizes a later write: CreateOffline
+// still repeats all checks after the journal has recorded the intent.
+func (c *Client) CheckCreate(ctx context.Context, r Record) error {
+	_, err := c.run(ctx, r, "check-create")
+	return err
+}
+
 // CreateOffline creates a stopped persistent container from an already
 // verified local image. It never starts, deletes or replaces an instance.
 func (c *Client) CreateOffline(ctx context.Context, r Record) (Status, error) {
@@ -103,7 +111,8 @@ func (c *Client) observe(ctx context.Context, r Record, arch string) (Status, er
 }
 
 func (c *Client) run(ctx context.Context, r Record, action string) (result Status, err error) {
-	if r.Validate() != nil || action == "create" && r.UUID != "" || (action == "start" || action == "stop") && r.UUID == "" {
+	creating := action == "create" || action == "check-create"
+	if r.Validate() != nil || creating && r.UUID != "" || (action == "start" || action == "stop") && r.UUID == "" {
 		return Status{}, ErrRecord
 	}
 	if !c.mu.TryLock() {
@@ -131,9 +140,12 @@ func (c *Client) run(ctx context.Context, r Record, action string) (result Statu
 	if err != nil {
 		return Status{}, err
 	}
-	if action == "create" {
+	if creating {
 		if err := c.checkCreate(ctx, r, arch); err != nil {
 			return Status{}, err
+		}
+		if action == "check-create" {
+			return Status{}, nil
 		}
 		if err := c.mutate(ctx, http.MethodPost, "/instances", r.createBody(), r); err != nil {
 			return Status{}, err

@@ -18,6 +18,10 @@ type backendTest struct {
 	on func(string, incuslocal.Record) (incuslocal.Status, error)
 }
 
+func (b backendTest) CheckCreate(_ context.Context, r incuslocal.Record) error {
+	_, err := b.on("check-create", r)
+	return err
+}
 func (b backendTest) CreateOffline(_ context.Context, r incuslocal.Record) (incuslocal.Status, error) {
 	return b.on("create", r)
 }
@@ -63,13 +67,14 @@ func TestLifecycleBindsIdentityAndWritesIntentFirst(t *testing.T) {
 	b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
 		calls = append(calls, a)
 		want := a
-		if a == "inspect" {
+		if a == "inspect" || a == "check-create" {
 			want = ""
 		}
 		if pending, e := readIntent(record + ".pending"); e != nil || pending != want {
 			t.Fatalf("not durable before action: %s %v", pending, e)
 		}
-		if (a == "create" && r.UUID != "") || (a != "create" && r.UUID != testUUID) {
+		creating := a == "create" || a == "check-create"
+		if (creating && r.UUID != "") || (!creating && r.UUID != testUUID) {
 			t.Fatal("wrong record UUID")
 		}
 		return healthy(a, r)
@@ -89,7 +94,7 @@ func TestLifecycleBindsIdentityAndWritesIntentFirst(t *testing.T) {
 	}
 	// Stop must retain its dedicated safety checks: ordinary Inspect can
 	// reject a running guest whose isolation could not be verified.
-	if !slices.Equal(calls, []string{"create", "inspect", "start", "stop"}) {
+	if !slices.Equal(calls, []string{"check-create", "create", "inspect", "start", "stop"}) {
 		t.Fatalf("unexpected backend order: %v", calls)
 	}
 }
@@ -219,7 +224,7 @@ func TestUncertainResultStaysReadOnlyAcrossReopen(t *testing.T) {
 	s, id := reserveTest(t)
 	n := 0
 	b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
-		if a == "inspect" {
+		if a == "inspect" || a == "check-create" {
 			return healthy(a, r)
 		}
 		n++
@@ -287,5 +292,64 @@ func TestUnsafeAndLockedFilesAreRejected(t *testing.T) {
 	}
 	if _, e := s.Run(ctx, "../outside", "create", b); !errors.Is(e, incuslocal.ErrRecord) {
 		t.Fatal(e)
+	}
+}
+
+func TestCreatePreflightCannotQuarantineOrBypassLock(t *testing.T) {
+	for _, cause := range []error{incuslocal.ErrUnavailable, incuslocal.ErrNotFound, incuslocal.ErrConflict, incuslocal.ErrPolicy, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			s, id := reserveTest(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
+				calls++
+				if a != "check-create" || r.ID != id || r.UUID != "" {
+					t.Fatalf("unexpected operation: %s", a)
+				}
+				if _, err := ReadStatus(s.root, id); !errors.Is(err, incuslocal.ErrBusy) {
+					t.Fatalf("preflight is not holding the journal lock: %v", err)
+				}
+				if cause == context.Canceled {
+					cancel()
+					return incuslocal.Status{}, nil
+				}
+				return incuslocal.Status{}, cause
+			}}
+			if _, err := s.Run(ctx, id, "create", b); !errors.Is(err, cause) || errors.Is(err, ErrPending) || calls != 1 {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+			st, err := ReadStatus(s.root, id)
+			if err != nil || st.Binding != "reserved" || st.Pending != "" {
+				t.Fatalf("read-only refusal left intent: %+v %v", st, err)
+			}
+			// A new, explicit request still performs the entire creation
+			// sequence. The journal must not have consumed the reservation.
+			if _, err := s.Run(t.Context(), id, "create", backendTest{healthy}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCreateChangedAfterPreflightRemainsQuarantined(t *testing.T) {
+	s, id := reserveTest(t)
+	var calls []string
+	b := backendTest{func(a string, r incuslocal.Record) (incuslocal.Status, error) {
+		calls = append(calls, a)
+		if a == "check-create" {
+			return incuslocal.Status{}, nil
+		}
+		return incuslocal.Status{}, incuslocal.ErrConflict
+	}}
+	if _, err := s.Run(t.Context(), id, "create", b); !errors.Is(err, ErrPending) || !errors.Is(err, incuslocal.ErrConflict) {
+		t.Fatalf("missing quarantine: %v", err)
+	}
+	s, err := Open(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(t.Context(), id, "create", b); !errors.Is(err, ErrPending) || !slices.Equal(calls, []string{"check-create", "create"}) {
+		t.Fatalf("duplicate creation: %v %v", err, calls)
 	}
 }

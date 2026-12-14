@@ -26,6 +26,8 @@ var (
 )
 
 type Backend interface {
+	// CheckCreate must never send a mutating request.
+	CheckCreate(context.Context, incuslocal.Record) error
 	CreateOffline(context.Context, incuslocal.Record) (incuslocal.Status, error)
 	Inspect(context.Context, incuslocal.Record) (incuslocal.Status, error)
 	StartOffline(context.Context, incuslocal.Record) (incuslocal.Status, error)
@@ -45,6 +47,10 @@ type Store struct {
 }
 
 func Open(root string) (*Store, error) {
+	return openRoot(root, true)
+}
+
+func openRoot(root string, create bool) (*Store, error) {
 	if filepath.Clean(root) != root || !filepath.IsAbs(root) || root == "/" {
 		return nil, ErrStore
 	}
@@ -57,15 +63,19 @@ func Open(root string) (*Store, error) {
 	if err != nil || !pinfo.IsDir() || !owned(pinfo) || pinfo.Mode().Perm()&0022 != 0 {
 		return nil, ErrStore
 	}
-	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, ErrStore
+	if create {
+		if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, ErrStore
+		}
 	}
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 || !owned(info) {
 		return nil, ErrStore
 	}
-	if err := syncDirectory(parent); err != nil {
-		return nil, err
+	if create {
+		if err := syncDirectory(parent); err != nil {
+			return nil, err
+		}
 	}
 	return &Store{root: root}, nil
 }
@@ -84,7 +94,11 @@ func privateFile(f *os.File) bool {
 }
 
 func (s *Store) lock() (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(s.root, ".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	return s.acquire(os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+}
+
+func (s *Store) acquire(flags, how int) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(s.root, ".lock"), flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, ErrStore
 	}
@@ -92,7 +106,7 @@ func (s *Store) lock() (*os.File, error) {
 		f.Close()
 		return nil, ErrStore
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, incuslocal.ErrBusy
@@ -218,9 +232,61 @@ func (s *Store) Reserve(fingerprint, pool string) (string, error) {
 	return r.ID, nil
 }
 
+// LocalStatus describes the private journal only. It is never proof of a
+// guest's current state, health, or ownership in the daemon.
+type LocalStatus struct {
+	Source  string `json:"source"`
+	Runtime string `json:"runtime"`
+	ID      string `json:"id"`
+	Binding string `json:"binding"`
+	Pending string `json:"pending,omitempty"`
+}
+
+func (v state) binding() string {
+	if v.Record.UUID == "" {
+		return "reserved"
+	}
+	return "bound"
+}
+
+// ReadStatus neither opens the Incus socket nor creates a missing ledger
+// or lock file. Read both files in the same snapshot as the writer's lock.
+func ReadStatus(root, id string) (LocalStatus, error) {
+	s, err := openRoot(root, false)
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	l, err := s.acquire(os.O_RDONLY, syscall.LOCK_SH)
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	defer l.Close()
+	v, err := s.read(id)
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	path, _ := s.recordPath(id)
+	pending, err := readIntent(path + ".pending")
+	if err != nil {
+		return LocalStatus{}, err
+	}
+	return LocalStatus{Source: "local-journal", Runtime: "not-checked", ID: id, Binding: v.binding(), Pending: pending}, nil
+}
+
 type Result struct {
 	Status  incuslocal.Status `json:"status"`
+	Binding string            `json:"binding,omitempty"`
 	Pending string            `json:"pending,omitempty"`
+}
+
+// An unbound reservation may be inspected after interrupted creation, but a
+// valid observed UUID must never be adopted as a side effect of that read.
+func matches(r incuslocal.Record, st incuslocal.Status) bool {
+	if st.ID != r.ID || st.Name != r.Name() || st.UUID == "" || (r.UUID != "" && r.UUID != st.UUID) {
+		return false
+	}
+	r.UUID = st.UUID
+	return r.Validate() == nil
 }
 
 // Run never replays an operation written as pending. A read-only Inspect can
@@ -251,8 +317,17 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 		return Result{}, err
 	}
 	if action == "inspect" {
-		st, e := backend.Inspect(ctx, v.Record)
-		return Result{Status: st, Pending: pending}, e
+		st, err := backend.Inspect(ctx, v.Record)
+		if err != nil {
+			return Result{}, err
+		}
+		if !matches(v.Record, st) {
+			return Result{}, incuslocal.ErrOwnership
+		}
+		if st.State != "running" && st.State != "stopped" {
+			return Result{}, incuslocal.ErrState
+		}
+		return Result{Status: st, Binding: v.binding(), Pending: pending}, nil
 	}
 	if pending != "" {
 		return Result{}, ErrPending
@@ -260,23 +335,29 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 	if (action == "create") != (v.Record.UUID == "") {
 		return Result{}, incuslocal.ErrRecord
 	}
-	// Reject a stale start under the lock before recording intent. The
-	// backend still rechecks before mutation. Don't gate stop on Inspect:
+	// A missing image or name collision is not an uncertain write. Check
+	// creation and stale starts under the lock before recording intent.
+	// The backend still rechecks before mutation. Don't gate stop on Inspect:
 	// it may reject a running guest that needs a safe shutdown.
+	if action == "create" {
+		if err := backend.CheckCreate(ctx, v.Record); err != nil {
+			return Result{}, err
+		}
+	}
 	if action == "start" {
 		before, err := backend.Inspect(ctx, v.Record)
 		if err != nil {
 			return Result{}, err
 		}
-		if before.ID != id || before.Name != v.Record.Name() || before.UUID != v.Record.UUID {
+		if !matches(v.Record, before) {
 			return Result{}, incuslocal.ErrOwnership
 		}
 		if before.State != "stopped" {
 			return Result{}, incuslocal.ErrState
 		}
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	if err := s.write(pendingPath, intent{Action: action}, true); err != nil {
 		return Result{}, err
@@ -293,16 +374,12 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 	if err != nil {
 		return Result{}, errors.Join(ErrPending, err)
 	}
-	if st.ID != id || st.Name != v.Record.Name() || st.UUID == "" ||
-		(v.Record.UUID != "" && v.Record.UUID != st.UUID) ||
+	if !matches(v.Record, st) ||
 		(action == "start" && st.State != "running") ||
 		(action != "start" && st.State != "stopped") {
 		return Result{}, ErrPending
 	}
 	v.Record.UUID = st.UUID
-	if v.Record.Validate() != nil {
-		return Result{}, ErrPending
-	}
 	// The completed identity must be durable before the pending marker can
 	// disappear. A crash before marker removal keeps the record quarantined.
 	if err := s.write(path, v, false); err != nil {
