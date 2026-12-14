@@ -26,7 +26,21 @@ stage=$(mktemp -d "$root/.work/stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 mkdir -p app/{server,ui/images} config cmd wizard
-install -m755 "$manager" app/server/router-manager
+# Comparing the packaged executable only to the caller's input cannot detect
+# a stale backend whose embedded panel is unchanged. Stage an offline rebuild
+# of THIS checkout, and require the caller's tested artifact to match it.
+(
+    cd "$root/../.."
+    GOENV=off GOWORK=off GOFLAGS= GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off \
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 \
+        go build -trimpath -buildvcs=false -ldflags '-s -w' \
+        -o "$stage/app/server/router-manager" ./cmd/router-manager
+)
+cmp -s -- "$manager" app/server/router-manager || {
+    echo 'manager differs from source rebuild; rebuild with the documented Go toolchain and flags' >&2
+    exit 1
+}
+chmod 755 app/server/router-manager
 for item in manifest config/{privilege,resource} app/ui/config wizard/{install,upgrade,uninstall}; do
     install -m644 "$root/src/$item" "$item"
 done

@@ -14,8 +14,22 @@ go vet ./...
 go test -count=1 -race -timeout 4m ./...
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '-s -w' \
-    -o "$temp/router-manager" ./cmd/router-manager
+build_manager() {
+    GOENV=off GOWORK=off GOFLAGS= CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 \
+        go build -trimpath -buildvcs=false -ldflags "$2" -o "$1" ./cmd/router-manager
+}
+build_manager "$temp/router-manager" '-s -w'
+# A valid Linux/amd64 executable with the exact UI but a different build ID
+# must not reach packaging or be accepted merely because the UI is current.
+build_manager "$temp/other-manager" '-s -w -buildid=different-build-fixture'
+if bash packaging/fpk/build.sh "$temp/other-manager" --check-offline >"$temp/check.log" 2>&1; then
+    echo 'unexpected acceptance of a different manager build' >&2
+    exit 1
+fi
+grep -Fq 'manager differs from source rebuild' "$temp/check.log" || {
+    cat "$temp/check.log" >&2
+    exit 1
+}
 mode=${1:---socket}
 if [[ $mode == --socket ]]; then
     python3 tools/check-preview.py "$temp/router-manager"

@@ -11,12 +11,13 @@ go version
 go vet ./...
 go test -race -count=1 ./...
 mkdir -p dist
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '-s -w' \
+GOENV=off GOWORK=off GOFLAGS= GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off \
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags '-s -w' \
   -o dist/router-manager ./cmd/router-manager
 dist/router-manager --help
 ```
 
-完整的本机检查还需要普通用户、Bash、Node.js、binutils、Python 3.9+、GNU coreutils 及飞牛脚本依赖。根据环境选一条：
+完整的本机检查还需要普通用户、Bash、Node.js、binutils、Python 3.9+、GNU coreutils、cmp 及飞牛脚本依赖。根据环境选一条：
 
 ```sh
 bash packaging/fpk/check.sh           # 含本地 Unix 套接字检查
