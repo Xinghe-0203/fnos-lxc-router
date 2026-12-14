@@ -83,7 +83,7 @@ func releases() []Artifact {
 		{ID: "openclash-ipk", Name: "OpenClash · opkg", Kind: "package", Arch: "all", Version: "0.48.002", Format: "ipk",
 			URL:    openclash + "luci-app-openclash_0.48.002_all.ipk",
 			SHA256: "f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e", Size: 10710754},
-		{ID: "openclash-apk", Name: "OpenClash · apk", Kind: "package", Arch: "all", Version: "0.48.002", Format: "apk",
+		{ID: "openclash-apk", Name: "OpenClash · apk", Kind: "package", Arch: "noarch", Version: "0.48.002", Format: "apk",
 			URL:    openclash + "luci-app-openclash-0.48.002.apk",
 			SHA256: "f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b", Size: 10702048},
 		{ID: "local-x86-64", Name: "本地镜像 (.img.gz)", Kind: "image", Arch: "x86_64", Version: "自备", Format: "img.gz"},

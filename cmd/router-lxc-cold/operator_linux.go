@@ -95,7 +95,7 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 			if !v.room(j.plan.Size+m.DataBytes, m.Entries) {
 				return denied
 			}
-			j.receiver, err = c.Receiver(ctx, r.UID, r.GID)
+			j.receiver, err = c.FreshReceiver(ctx, r.Rootfs, r.UID, r.GID)
 			if err != nil || j.receiver == [32]byte{} {
 				return denied
 			}

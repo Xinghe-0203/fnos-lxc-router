@@ -1,7 +1,9 @@
 #!/bin/bash
 # Refuse a binary replacement while the manager is still running.
 action=stop
-if [[ ${wizard_confirm_backup:-} != BACKUP ||
+if [[ ${TRIM_APP_STATUS:-} != UPGRADE ]]; then
+    action=reject-operation
+elif [[ ${wizard_confirm_backup:-} != BACKUP ||
       ${wizard_confirm_upgrade_0_1_8:-} != UPDATE-0.1.8 ]]; then
     action=reject-upgrade
 fi

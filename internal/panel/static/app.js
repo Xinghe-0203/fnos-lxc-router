@@ -1010,6 +1010,17 @@ function markOutdated() {
     snapshot.outdated = true
     review.render(snapshot.review)
     if (isLxc()) renderGuest()
+    if (isLxc() && !info.demo) {
+      metric('#readiness', '待刷新', 'wait')
+      $('.gauge').setAttribute('hidden', '')
+      metric('#bridge-count', '待刷新', 'wait')
+      metric('#bridge-names', '网桥可见性与链路状态未确认')
+      // Keep the selected bridge for editing; discard all live link evidence.
+      snapshot.links = bridges.map((bridge) => ({ bridge, status: 'unknown' }))
+      chooseBridges()
+      facts('#move-host', [['必查项', '待刷新'], ['OVS 网桥', '待刷新']])
+      metric('#move-result', '本机状态已过期，请先刷新再核对迁移条件。', 'caption wait')
+    }
     fileState()
     renderMoveCache()
     // Keep focus and open digest disclosures intact while expiring the
@@ -1028,12 +1039,17 @@ function markOutdated() {
 }
 function scheduleDashboard() {
   clearTimeout(dashboardTimer)
-  if (!key || !snapshot || snapshot.stale || document.hidden || $('#refresh').disabled) return
+  if (!key || !snapshot || snapshot.stale || document.hidden) return
   const age = snapshotAge()
   if (age >= 2 * minute) {
     $('#freshness').textContent = '这份数据已超过 2 分钟。请先刷新，再核对缓存、网络或实例状态。'
     markOutdated()
     metric('#service', '待刷新', 'wait dot')
+  }
+  // A pending refresh cannot extend the life of the previous snapshot.
+  if ($('#refresh').disabled) {
+    if (age < 2 * minute) dashboardTimer = setTimeout(scheduleDashboard, 2 * minute - age)
+    return
   }
   if (automatic.checked && !$('#auto-label').hidden) {
     // While a modal, a job or a trial is active, only reconsider locally.
@@ -1056,6 +1072,7 @@ async function load(background = false) {
   const refresh = $('#refresh')
   const keyboardFocus = refresh.matches(':focus-visible')
   refresh.disabled = true
+  scheduleDashboard()
   $('#workspace').setAttribute('aria-busy', 'true')
   if (!background) metric('#observed', '正在刷新…')
   try {

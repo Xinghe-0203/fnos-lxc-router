@@ -25,7 +25,7 @@ const (
 type native interface {
 	lxcportable.Source
 	Inspect(context.Context, string) (lxclocal.Evidence, error)
-	Receiver(context.Context, uint32, uint32) ([32]byte, error)
+	FreshReceiver(context.Context, string, uint32, uint32) ([32]byte, error)
 	WithReviewedMapping(context.Context, string, uint32, uint32, [32]byte, func(string) error) error
 	CheckPrepared(context.Context, string, uint32, uint32) (lxclocal.Prepared, error)
 }

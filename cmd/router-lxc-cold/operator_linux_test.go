@@ -76,10 +76,11 @@ func packet(t *testing.T, key ed25519.PrivateKey, payload string) (lxcportable.M
 }
 
 type controller struct {
+	expectedDigest                                       string
 	e                                                    lxclocal.Evidence
 	location                                             [32]byte
 	inspect, lock, receiver, stage, populated, readbacks int
-	drift, busy, wrongReceipt                            bool
+	drift, busy, wrongReceipt, occupied                  bool
 	touched                                              func()
 	onLease                                              func()
 }
@@ -99,8 +100,11 @@ func (c *controller) WithStoppedIdentity(ctx context.Context, id string, fn func
 	}
 	return fn("", identity, c.e.Revision)
 }
-func (c *controller) Receiver(ctx context.Context, uid, gid uint32) ([32]byte, error) {
+func (c *controller) FreshReceiver(ctx context.Context, d string, uid, gid uint32) ([32]byte, error) {
 	c.receiver++
+	if c.occupied || d != c.expectedDigest || uid != 700000 || gid != 900000 {
+		return [32]byte{}, lxclocal.ErrOwnership
+	}
 	return c.location, nil
 }
 func (c *controller) WithReviewedMapping(ctx context.Context, d string, uid, gid uint32, expected [32]byte, populate func(string) error) error {
@@ -221,6 +225,7 @@ func base(t *testing.T, action string) *fixture {
 	r := request{Version: 1, Ticket: ticket, Action: action, Host: sum(host[:]), Signer: sum(pemPub), Limit: 8 << 20, SourceID: sourceID}
 	m, wire := packet(t, key, x.payload)
 	x.wire = wire
+	x.controller.expectedDigest = m.SHA256
 	if action == "export" {
 		secret, err := x509.MarshalPKCS8PrivateKey(key)
 		must(t, err)
@@ -590,4 +595,32 @@ func TestApprovalGuidesAndPinsExactReview(t *testing.T) {
 	}
 	x.absent(".pending")
 	x.absent(ticket + ".cold")
+}
+
+func TestKnownOccupiedRestoreRefusedBeforeBarrier(t *testing.T) {
+	for _, verb := range []string{"verify", "restore"} {
+		t.Run(verb, func(t *testing.T) {
+			x := base(t, "restore")
+			x.realRestore = true
+			if verb == "restore" {
+				must(t, x.do("verify"))
+				x.allow()
+			}
+			x.controller.occupied = true
+			if err := x.do(verb); !errors.Is(err, denied) {
+				t.Fatalf("known conflict should fail before commit: %v", err)
+			}
+			if verb == "verify" {
+				x.absent(ticket + ".review")
+			}
+			x.absent(".pending")
+			x.absent(ticket + ".receipt")
+			if x.controller.stage != 0 || x.controller.populated != 0 || x.controller.readbacks != 0 {
+				t.Fatal("preflight conflict attempted to stage or consume a disk")
+			}
+			if !bytes.Equal(x.read(x.req.Artifact+".incoming"), x.wire) {
+				t.Fatal("incoming backup changed")
+			}
+		})
+	}
 }

@@ -222,7 +222,7 @@ func TestReservationLegacyConflictsBlockBothCreateAndReadback(t *testing.T) {
 }
 
 func TestReservationDamagedInventoryFailsBeforeCallback(t *testing.T) {
-	for _, name := range []string{"old-scratch", "stray-name", "missing-seal", "bad-seal", "foreign-seal", "missing-root", "replaced-root", "seal-alias", "no-active-seed", "extra-file", "pending-record", "orphan-record", "orphan-seed", "corrupt-record", "duplicate-record", "seed-corrupt", "seed-gone", "changed-owner", "wrong-counters"} {
+	for _, name := range []string{"orphan-instance", "record-and-seed-lost", "old-scratch", "stray-name", "missing-seal", "bad-seal", "foreign-seal", "missing-root", "replaced-root", "seal-alias", "no-active-seed", "extra-file", "pending-record", "orphan-record", "orphan-seed", "corrupt-record", "duplicate-record", "seed-corrupt", "seed-gone", "changed-owner", "wrong-counters"} {
 		t.Run(name, func(t *testing.T) {
 			c, h, a := prepared(t)
 			ctx := t.Context()
@@ -234,6 +234,8 @@ func TestReservationDamagedInventoryFailsBeforeCallback(t *testing.T) {
 			disk := filepath.Join(dir, "rootfs")
 			rec := c.meta(a.ID, ".json")
 			switch name {
+			case "orphan-instance":
+				must(t, os.Mkdir(c.dir(NewID()), 0700))
 			case "old-scratch":
 				must(t, os.Mkdir(c.prep(".preparing-previous"), 0700))
 			case "stray-name":
@@ -266,6 +268,9 @@ func TestReservationDamagedInventoryFailsBeforeCallback(t *testing.T) {
 				var r record
 				must(t, c.readJSON(rec, &r))
 				switch name {
+				case "record-and-seed-lost":
+					must(t, os.Rename(dir, filepath.Join(c.root, "saved-seed")))
+					must(t, os.Rename(rec, filepath.Join(c.root, "saved-record")))
 				case "orphan-record":
 					must(t, os.Rename(dir, filepath.Join(c.root, "preserved")))
 				case "orphan-seed":

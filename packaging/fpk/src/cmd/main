@@ -25,6 +25,7 @@ fail() {
 
 # Rejected wizard actions never acquire the lifecycle lock or stop a service.
 case "${1:-}" in
+    reject-operation) fail '无法确认本次更新或卸载的操作类型，已拒绝调用停机流程。请核对应用中心状态。' ;;
     reject-upgrade) fail '请先备份并验证应用数据，在更新向导确认后再更新。' ;;
     reject-uninstall) fail '请先关闭来宾系统并将备份保存在应用目录外，确认后再卸载。' ;;
 esac

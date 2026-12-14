@@ -120,11 +120,17 @@ func (f *fakeHost) run(ctx context.Context, cmd invocation) ([]byte, error) {
 			f.t.Fatal("unsafe seed")
 		}
 		dir := f.client.dir(id)
-		must(f.t, os.Mkdir(dir, 0755))
+		// Upstream liblxc 6.0.6 uses a temporary umask of 0002 and
+		// mkdir(0770), accepting an existing directory without chmod.
+		if e := os.Mkdir(dir, 0770); e == nil {
+			must(f.t, os.Chmod(dir, 0770))
+		} else if !os.IsExist(e) {
+			f.t.Fatal(e)
+		}
 		if f.malformed == "seed" {
 			initial = append(initial, '#')
 		}
-		must(f.t, os.WriteFile(filepath.Join(dir, "config"), initial, 0644))
+		must(f.t, os.WriteFile(filepath.Join(dir, "config"), initial, 0600))
 	case "start":
 		if !reflect.DeepEqual(args[4:], []string{"-d"}) {
 			f.t.Fatal(args)
@@ -451,5 +457,80 @@ func TestInvalidRequestAndDisabledClient(t *testing.T) {
 	}
 	if !(Mapping{65536, math.MaxUint32 - 65536}).valid() {
 		t.Fatal("safe range rejected")
+	}
+}
+
+// Use temporary ordinary files only. A failed registration leaves the exact
+// pending marker, payload and original definition for manual reconciliation.
+func TestPrivateDefinitionReservation(t *testing.T) {
+	for _, test := range []string{"success", "mode", "replacement", "symlink", "hardlink", "config-mode", "extra", "parent-link"} {
+		t.Run(test, func(t *testing.T) {
+			c, h, op := prepared(t)
+			ctx := t.Context()
+			dir := c.dir(op.ID)
+			path := filepath.Join(dir, "config")
+			saved := filepath.Join(c.root, "saved")
+			root := filepath.Join(c.prep(op.RootfsSHA256), "rootfs")
+			disk, err := os.Lstat(root)
+			must(t, err)
+			var original os.FileInfo
+			h.after = func(action string) {
+				if action != "create" {
+					return
+				}
+				original, err = os.Lstat(dir)
+				must(t, err)
+				if original.Mode() != os.ModeDir|0700 {
+					t.Fatal("liblxc had to create a group-writable directory")
+				}
+				switch test {
+				case "mode":
+					must(t, os.Chmod(dir, 0770))
+				case "replacement":
+					must(t, os.Rename(dir, saved))
+					must(t, os.Mkdir(dir, 0700))
+					must(t, os.WriteFile(path, []byte(seedConfig), 0600))
+				case "symlink":
+					must(t, os.Rename(path, saved))
+					must(t, os.Symlink(saved, path))
+				case "hardlink":
+					must(t, os.Link(path, saved))
+				case "config-mode":
+					must(t, os.Chmod(path, 0660))
+				case "extra":
+					must(t, os.WriteFile(filepath.Join(dir, "partial"), nil, 0600))
+				case "parent-link":
+					must(t, os.Rename(dir, saved))
+					must(t, os.Symlink(saved, dir))
+				}
+			}
+			s, err := c.Snapshot(ctx, op)
+			must(t, err)
+			got, err := c.CompareAndRun(ctx, op, s)
+			if original == nil || len(h.writes()) != 1 || h.writes()[0] != "create" {
+				t.Fatal("wrong provider calls")
+			}
+			if test == "success" {
+				must(t, err)
+				st, err := os.Lstat(dir)
+				must(t, err)
+				if !os.SameFile(original, st) || st.Mode() != os.ModeDir|0700 || got.State != "stopped" {
+					t.Fatal("unexpected final definition")
+				}
+				return
+			}
+			if !errors.Is(err, ErrPending) || got != (Status{}) || absent(c.meta(op.ID, ".pending")) || !absent(c.meta(op.ID, ".json")) {
+				t.Fatal("accepted or forgot an ambiguous registration")
+			}
+			st, err := os.Lstat(root)
+			must(t, err)
+			if !os.SameFile(disk, st) || !absent(filepath.Join(c.guestDir(op.Mapping), op.ID)) {
+				t.Fatal("moved disk before verifying definition")
+			}
+			before := diskInventory(t, c)
+			if _, e := c.CompareAndRun(ctx, op, s); !errors.Is(e, ErrPending) || len(h.writes()) != 1 || diskInventory(t, c) != before {
+				t.Fatal("replayed or changed an uncertain registration")
+			}
+		})
 	}
 }

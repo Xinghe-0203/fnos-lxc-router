@@ -204,6 +204,24 @@ expect 1 cmd/main status
 unlink "$state/pid"
 [[ $(<"$keyfile") == "$key" ]]
 echo test > "$TRIM_PKGVAR/keep.me"
+# Correct wizard values do not identify the current framework operation.
+# Unknown, stale or missing selectors must not reach the stop path.
+(
+    export wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8
+    export wizard_confirm_remove_0_1_8=REMOVE-0.1.8
+    unset TRIM_APP_STATUS
+    expect 1 cmd/upgrade_init
+    expect 1 cmd/uninstall_init
+    for operation in '' UNKNOWN INSTALL START STOP CONFIG upgrade uninstall; do
+        TRIM_APP_STATUS="$operation" expect 1 cmd/upgrade_init
+        TRIM_APP_STATUS="$operation" expect 1 cmd/uninstall_init
+    done
+    TRIM_APP_STATUS=UNINSTALL expect 1 cmd/upgrade_init
+    unset wizard_confirm_backup
+    TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
+    [[ $(<"$state/lifecycle") == fresh && $(<"$keyfile") == "$key" &&
+       $(<"$TRIM_PKGVAR/keep.me") == test ]]
+)
 TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=skip expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP expect 1 cmd/upgrade_init
@@ -230,19 +248,19 @@ cmd/upgrade_callback
     [[ $(<"$keyfile") == "$key" && $(<"$state/lifecycle") == fresh &&
        ! -e $state/stop.ack && $(<"$temp/saved-backup") == preserve ]]
 )
-TRIM_TEMP_LOGFILE="$temp/remove-notice" expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL TRIM_TEMP_LOGFILE="$temp/remove-notice" expect 1 cmd/uninstall_init
 grep -q '卸载' "$temp/remove-notice"
 : > "$temp/update-notice"
 TRIM_TEMP_LOGFILE="$temp/update-notice" TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
 grep -q '更新向导' "$temp/update-notice"
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/uninstall_init
-wizard_confirm_backup=BACKUP expect 1 cmd/uninstall_init
-wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/uninstall_init
-wizard_confirm_remove_0_1_7=REMOVE-0.1.7 expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_backup=BACKUP expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_0_1_7=REMOVE-0.1.7 expect 1 cmd/uninstall_init
 for invalid in '' BACKUP REMOVE-0.1.7 REMOVE-0X1X8 remove-0.1.8 UPDATE-0.1.8; do
-    wizard_confirm_remove_0_1_8="$invalid" expect 1 cmd/uninstall_init
+    TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_0_1_8="$invalid" expect 1 cmd/uninstall_init
 done
-wizard_confirm_remove_0_1_8=REMOVE-0.1.8 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_0_1_8=REMOVE-0.1.8 cmd/uninstall_init
 cmd/uninstall_callback
 [[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
 if grep -Fq "$key" "$TRIM_TEMP_LOGFILE"; then echo "secret leak" >&2; exit 1; fi

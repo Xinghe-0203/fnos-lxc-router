@@ -121,7 +121,7 @@ func TestPackagePinsTrackCatalog(t *testing.T) {
 	for _, p := range profiles {
 		if !slices.ContainsFunc(catalog, func(a downloads.Artifact) bool {
 			return a.ID == "openclash-"+p.format && a.Kind == "package" && a.Format == p.format &&
-				a.Version == pluginVersion && a.Size == p.pluginSize && a.SHA256 == p.pluginSHA
+				a.Version == pluginVersion && a.Arch == p.arch && a.Size == p.pluginSize && a.SHA256 == p.pluginSHA
 		}) {
 			t.Fatalf("re-audit %s: pins changed", p.format)
 		}

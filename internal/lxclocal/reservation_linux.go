@@ -70,14 +70,20 @@ func (c *Client) consumed(ctx context.Context) (map[string]record, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Both lists are sorted; valid record names have fixed-width IDs.
+	// An instance missing both its record and seed is not a free slot.
+	instances, err := boundedNames(filepath.Join(c.root, "instances"), maxSlots)
+	if err != nil || len(instances) != len(names) {
+		return nil, ErrOwnership
+	}
 	bound := make(map[string]record, len(names))
-	for _, name := range names {
+	for i, name := range names {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		// A pending marker or interrupted metadata write is not a free slot.
 		id, ok := strings.CutSuffix(name, ".json")
-		if !ok || !validHex(id, 32) {
+		if !ok || !validHex(id, 32) || instances[i] != id {
 			return nil, ErrOwnership
 		}
 		var r record

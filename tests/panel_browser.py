@@ -464,6 +464,35 @@ def check_bridge_evidence(page, data):
     expect(issues).not_to_contain_text("部分网桥需复核")
     expect(issues).not_to_contain_text("网络计划未就绪")
     expect(page.locator("#addresses")).to_contain_text("仅预览，不接入网络")
+    # A stale host signal cannot establish that the previously visible bridge
+    # is still up. Keep the form selection, not the old carrier or migration data.
+    navigate(page, "network")
+    selector = page.locator('#create [name=bridge]')
+    selector.select_option("test-lan")
+    links = page.locator("#links")
+    move = page.locator("#move-host")
+    for failed in (False, True):
+        expect(links).to_contain_text("宿主接口已启用")
+        expect(move).to_contain_text("1 个可见")
+        if failed:
+            page.route("**/api/v1/status", fail_read, times=1)
+            refresh(page)
+        else:
+            page.clock.fast_forward(121000)
+        expect(page.locator("#bridge-count")).to_have_text("待刷新")
+        expect(links).not_to_contain_text("宿主接口已启用")
+        expect(links).not_to_contain_text("有载波")
+        expect(links).to_contain_text("链路待核实")
+        expect(option).to_contain_text("链路待核实")
+        expect(selector).to_have_value("test-lan")
+        expect(move).not_to_contain_text("个可见")
+        expect(move).not_to_contain_text("项通过")
+        expect(move).to_contain_text("待刷新")
+        refresh(page)
+        expect(page.locator("#bridge-count")).to_have_text("1 个可见")
+        expect(links).to_contain_text("宿主接口已启用")
+        expect(selector).to_have_value("test-lan")
+    navigate(page, "overview")
     del report["bridgeLinks"]
 
 

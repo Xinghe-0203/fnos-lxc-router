@@ -14,6 +14,7 @@
 
 - v1 档案绑定桥名、桥 UUID、成员 Port UUID 集合、本地 Interface UUID 和 ifindex、MTU、实例身份、停机修订、UCI 及计划 VLAN。它没有保留上联接口历史、实际 VLAN 或 MAC；这些值不能从旧摘要还原，必须另行核实。本次检查不能倒推建档时未采集的值。
 - 仅接受专用双端口实验桥：一个本地 internal 口和一个物理 system 上联，端口名与唯一成员名相同。两者必须明确为 access，标签不同；上联标签等于档案选定值。本地 [OpenFlow 端口](https://github.com/openvswitch/ovs/blob/v3.5.0/include/openflow/openflow-1.0.h#L28-L40) 为 65534。其他成员、bond、trunk、隧道、镜像、控制器接管、未知行或权限不足均拒绝。**不要为满足检查改造现有桥、管理 VLAN 或权限。**
+- 专用实验桥的 `Bridge.auto_attach` 必须明确为空。[Auto Attach](https://github.com/openvswitch/ovs/blob/v3.5.0/vswitchd/vswitch.xml#L7159-L7192) 可配置 VLAN 与外部服务的映射。已有配置、字段缺失或无法读取都视为证据不足，不降级查询，也不要为通过预检而删除已有配置。该字段为空不证明链路隔离。
 - 先持网卡记录锁，再取得控制器的停机租约。核对档案、实例身份及精确偶数修订（至少 4）、来宾 LAN/DHCP 文件和原有的只读选桥与冲突检查。两次测量要一致；租约结束后还要复核本机记录。任何一步不符不返回观察摘要。
 - [只读事务](activation_ovs_linux.go)遵循 [RFC 7047 §4.1.3](https://www.rfc-editor.org/rfc/rfc7047#section-4.1.3) 和 [§5.2.2](https://www.rfc-editor.org/rfc/rfc7047#section-5.2.2)。每轮固定六个 UUID 限定的 `select`，核对 [Open_vSwitch、Bridge、Port、Interface](https://github.com/openvswitch/ovs/blob/v3.5.0/vswitchd/vswitch.ovsschema) 的引用、行版本、配置计数、精确成员、标签、MAC、MTU、ifindex、OpenFlow 端口及链路状态。回复限制 32 KiB，拒绝重复键、额外行、异步消息或混淆类型。
 - [本机读取](activation_transport_linux.go)只向受保护的 `/run/openvswitch/db.sock` 发起上述只读请求，检查本机对端凭据，单次最多 4 秒，不接受参数指定的端点。独立读取内核 sysfs 的接口身份与状态。整个检查上限 90 秒。若事件、统计更新或守护进程重启造成行版本变化，宁可拒绝，不放宽核对。

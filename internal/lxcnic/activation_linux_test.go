@@ -45,7 +45,7 @@ func labDB() map[string]any {
 	values := []map[string]any{
 		{"_uuid": atom(1), "cur_cfg": 41, "next_cfg": 41},
 		{"_uuid": atom(2), "name": "fnlab0", "datapath_type": "", "controller": empty, "fail_mode": empty,
-			"ports": []any{"set", []any{atom(5), atom(3)}}, "mirrors": empty, "flood_vlans": empty,
+			"ports": []any{"set", []any{atom(5), atom(3)}}, "mirrors": empty, "flood_vlans": empty, "auto_attach": empty,
 			"sflow": empty, "ipfix": empty, "netflow": empty, "stp_enable": false, "rstp_enable": false},
 		port(3, "fnlab0", 44), iface(4, "fnlab0", "internal", "02:10:20:30:40:50", 7, 65534),
 		port(5, "eno1", 88), iface(6, "eno1", "system", "02:10:20:30:40:51", 12, 1),
@@ -288,6 +288,9 @@ func TestActivationSelectIsReadOnlyAndExactlyScoped(t *testing.T) {
 		for _, field := range cols {
 			keys = append(keys, field.(string))
 		}
+		if slices.Contains(keys, "auto_attach") != (table == "Bridge") {
+			t.Fatal("Auto Attach must be checked on the bridge only")
+		}
 		if !slices.IsSorted(keys) || !slices.Contains(keys, "_uuid") || !slices.Contains(keys, "_version") || slices.Contains(keys, "external_ids") || slices.Contains(keys, "options") {
 			t.Fatal("unexpected columns")
 		}
@@ -342,6 +345,7 @@ func TestActivationRejectsUnknownOVSDBState(t *testing.T) {
 	}{
 		{0, "next_cfg", 42}, {0, "cur_cfg", "41"}, {0, "_uuid", uuidAtom(rowID(90))},
 		{1, "name", "other"}, {1, "controller", uuidAtom(rowID(87))}, {1, "mirrors", uuidAtom(rowID(77))},
+		{1, "auto_attach", uuidAtom(rowID(88))}, {1, "auto_attach", nil},
 		{1, "fail_mode", "secure"}, {1, "datapath_type", "netdev"}, {1, "flood_vlans", 88},
 		{1, "ports", pairSet(rowID(3), rowID(3))}, {1, "ports", []any{"set", []any{uuidAtom(rowID(3)), uuidAtom(rowID(5)), uuidAtom(rowID(7))}}},
 		{2, "tag", 88}, {2, "fake_bridge", true}, {2, "interfaces", uuidAtom(rowID(6))},
@@ -363,6 +367,7 @@ func TestActivationRejectsUnknownOVSDBState(t *testing.T) {
 		func(m map[string]any) { m["error"] = "unknown reply" },
 		func(m map[string]any) { delete(m, "error") },
 		func(m map[string]any) { m["result"] = m["result"].([]any)[:5] },
+		func(m map[string]any) { delete(row(m, 1), "auto_attach") },
 		func(m map[string]any) { delete(row(m, 4), "tag") },
 		func(m map[string]any) { m["result"].([]any)[5].(map[string]any)["rows"] = []any{} },
 		func(m map[string]any) { m["result"].([]any)[5].(map[string]any)["rows"] = []any{row(m, 5), row(m, 5)} },

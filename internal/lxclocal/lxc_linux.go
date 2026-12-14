@@ -72,28 +72,65 @@ func (c *Client) create(ctx context.Context, r *record, validUntil time.Time) er
 	if ctx.Err() != nil || !admissionOpen(validUntil) {
 		return ErrChanged
 	}
+	// liblxc 6.0.6 creates an absent directory as 0770 even if the caller
+	// requested umask 0077. Reserve a fresh private directory ourselves:
+	// liblxc checks for the config, not an empty directory, and its mkdir
+	// accepts EEXIST. Our own mkdir must NEVER accept an existing entry.
+	dir := c.dir(r.ID)
+	if os.Mkdir(dir, 0700) != nil {
+		return ErrOwnership
+	}
+	hold, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return ErrOwnership
+	}
+	defer hold.Close()
+	info, err := hold.Stat()
+	if err != nil {
+		return ErrOwnership
+	}
+	// The real foreground helper runs as root:root. Never repair a different
+	// inode, permissions, group or mount. Keep the original fd open so a
+	// replacement cannot reuse its inode during the entire transaction.
+	same := func() bool {
+		now, e := os.Lstat(dir)
+		return e == nil && os.SameFile(info, now) && private(now, c.owner, os.ModeDir|0700) &&
+			now.Sys().(*syscall.Stat_t).Gid == uint32(os.Getegid()) && noAttrs(dir) && c.host.unmounted(dir) == nil
+	}
+	if !same() {
+		return ErrOwnership
+	}
+	if _, err = boundedNames(dir, 0); err != nil || !same() {
+		return ErrOwnership
+	}
+	if ctx.Err() != nil || !admissionOpen(validUntil) {
+		return ErrChanged
+	}
 	if err := c.call(ctx, "create", r.ID, seed); err != nil {
 		return err
 	}
-	dir := c.dir(r.ID)
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != c.owner ||
-		c.host.unmounted(dir) != nil {
+	if !same() {
 		return ErrOwnership
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 || entries[0].Name() != "config" {
+	entries, err := hold.Readdirnames(2)
+	if err != nil || len(entries) != 1 || entries[0] != "config" {
+		return ErrOwnership
+	}
+	// Verify the single private seed via the pinned directory. privateBytes
+	// rejects symlinks, non-regular files and multiple hard links.
+	pinned := "/proc/self/fd/" + strconv.FormatUint(uint64(hold.Fd()), 10) + "/config"
+	before, err := os.Lstat(pinned)
+	if err != nil || !private(before, c.owner, 0600) || before.Size() != int64(len(seedConfig)) ||
+		before.Sys().(*syscall.Stat_t).Gid != uint32(os.Getegid()) || !noAttrs(pinned) {
+		return ErrOwnership
+	}
+	b, initial, err := c.privateBytes(pinned)
+	if err != nil || initial != node(before) || string(b) != seedConfig {
 		return ErrOwnership
 	}
 	path := filepath.Join(dir, "config")
-	initial, err := os.Lstat(path)
-	if err != nil || !initial.Mode().IsRegular() || initial.Mode()&0022 != 0 ||
-		initial.Sys().(*syscall.Stat_t).Uid != c.owner || initial.Sys().(*syscall.Stat_t).Nlink != 1 ||
-		initial.Size() != int64(len(seedConfig)) {
-		return ErrOwnership
-	}
-	b, err := os.ReadFile(path)
-	if err != nil || string(b) != seedConfig || os.Chmod(dir, 0700) != nil {
+	fresh, err := os.Lstat(path)
+	if err != nil || !unchanged(before, fresh) || !same() {
 		return ErrOwnership
 	}
 	r.Directory = node(info)

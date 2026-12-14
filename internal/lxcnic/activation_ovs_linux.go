@@ -54,7 +54,7 @@ func fixedRows(p AccessPin) [6]map[string]any {
 		{"_uuid": uuidAtom(p.BridgeUUID), "name": p.Local.Name, "ports": pairSet(p.Local.PortUUID, p.Uplink.PortUUID),
 			"controller": emptySet(), "fail_mode": mode, "datapath_type": p.DatapathType, "mirrors": emptySet(),
 			"sflow": emptySet(), "ipfix": emptySet(), "netflow": emptySet(), "flood_vlans": emptySet(),
-			"stp_enable": false, "rstp_enable": false},
+			"stp_enable": false, "rstp_enable": false, "auto_attach": emptySet()},
 		port(p.Local), iface(p.Local, "internal"), port(p.Uplink), iface(p.Uplink, p.UplinkType),
 	}
 }
