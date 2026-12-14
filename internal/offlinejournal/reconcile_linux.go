@@ -58,6 +58,9 @@ func Reconcile(ctx context.Context, root, id, action, uuid, review string, probe
 		return Result{}, err
 	}
 	defer lock.Close()
+	if err := s.allowMutation(); err != nil {
+		return Result{}, err
+	}
 	v, err := s.read(id)
 	if err != nil {
 		return Result{}, err

@@ -228,6 +228,9 @@ func (s *Store) Reserve(fingerprint, pool string) (string, error) {
 		return "", err
 	}
 	defer l.Close()
+	if err := s.allowMutation(); err != nil {
+		return "", err
+	}
 	r, err := incuslocal.Reserve(fingerprint, pool)
 	if err != nil {
 		return "", err
@@ -318,6 +321,11 @@ func (s *Store) Run(ctx context.Context, id, action string, backend Backend) (Re
 		return Result{}, err
 	}
 	defer l.Close()
+	if action != "inspect" {
+		if err := s.allowMutation(); err != nil {
+			return Result{}, err
+		}
+	}
 	v, err := s.read(id)
 	if err != nil {
 		return Result{}, err

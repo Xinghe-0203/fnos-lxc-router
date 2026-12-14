@@ -107,6 +107,19 @@ fi
 
 **并非所有退出失败都意味着“什么都没发生”。** 本机可能已收到操作，随后响应丢失。不能用另一条命令、另一个名字或另一个管理端重复尝试。
 
+## 备份前暂停本机执行器写入
+
+如果需要在人工核查期间阻止其他管理员通过同一版 `router-offline` 写入同一份日志，可使用维护暂停。它**不会停止来宾、等待后台任务结束、验证备份或授权升级与恢复**。旧版本、其他管理程序和直接使用系统或 Incus 权限的操作不受这个约定限制。不要因此开放终端、管理套接字或额外权限。
+
+1. 先按上文流程关机并核对所有相关实例和待处理项。暂停期间连 `stop` 和 `reconcile` 也会被拒绝。
+2. 执行 `router-offline maintenance hold`。成功时返回 `scope=router-offline`、`runtime=not-checked`、`held=true` 和本次 `holdId`。若执行器正忙、本地日志不安全或已有暂停，命令会失败，不排队、不覆盖他人的暂停。不要把失败当作已经暂停。
+3. 执行 `router-offline maintenance status` 核对本次编号。此时 `reserve`、`create`、`start`、`stop` 和 `reconcile` 均被拦截。`status <预留 ID>` 仍可只读本地记录；显式执行 `inspect <预留 ID>` 仍会只读访问 Incus。维护命令本身不连接 Incus。再次核对各实例与后台任务，不能仅凭 `held=true` 判断可以开始备份。
+4. 确认本轮核查已结束且无人依赖此次暂停后，执行 `router-offline maintenance release <本次 holdId>`，再查 `maintenance status`。编号只防止误解除另一轮暂停，不是授权凭据。解除后不会重放操作、清空待处理项或自动启动来宾。
+
+暂停保存在执行器的私有日志目录，不因进程退出或时间经过自动解除。若输出丢失，请先查 `maintenance status` 和操作记录，再由本机管理员核对；不要猜测结果或手工删改标记。日志目录或锁不存在时，查询和解除均不初始化它们。暂停标记损坏时拒绝写入，保留现场排查。
+
+[维护暂停测试](../internal/offlinejournal/maintenance_linux_test.go)和[命令测试](../cmd/router-offline/maintenance_linux_test.go)使用临时日志、独立进程和模拟后端，不是飞牛实机、真实备份或跨机恢复验收。
+
 ## 结果不确定时怎么处理
 
 [持久化操作记录](../internal/offlinejournal/journal_linux.go)位于管理员专用的 `/var/lib/fnos-router-helper`，与 FPK 的安装目录和数据目录分离。目录权限为 0700，私有文件为 0600。身份文件含独立密钥，不能复制到面板、调试截图或问题报告。

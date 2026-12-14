@@ -18,10 +18,13 @@ import (
 )
 
 const help = `用法（独立 Linux 测试机的本地管理员）：
+  router-offline maintenance hold|status
+  router-offline maintenance release <本次 holdId>
   router-offline reserve <已验证的 Incus 镜像指纹> <本地存储池>
   router-offline status <预留 ID>（只读本地日志，不查实时状态）
   router-offline inspect|create|start|stop <预留 ID>
   router-offline reconcile <预留 ID> <create|start|stop> <已核对的 UUID> <inspect 返回的 review>
+维护暂停仅限制本机执行器写入（含 stop 和 reconcile），不会关机或授权升级、恢复。
 仅允许关机创建与离线启停，不接网、不安装或删除资源。
 待处理时先用 status 和 inspect 核查。reconcile 只读核对 Incus、更新本机记录，不重发操作。`
 
@@ -39,7 +42,13 @@ func execute(args []string) error {
 		fmt.Fprintln(os.Stdout, help)
 		return nil
 	}
+	var maintenance maintenanceCommand
 	switch args[0] {
+	case "maintenance":
+		maintenance = parseMaintenance(args[1:])
+		if maintenance == nil {
+			return errors.New(help)
+		}
 	case "reserve":
 		if len(args) != 3 {
 			return errors.New(help)
@@ -57,6 +66,9 @@ func execute(args []string) error {
 	}
 	if os.Geteuid() != 0 || os.Getuid() != 0 {
 		return errors.New("只能由隔离测试机的本地管理员运行，不向普通 FPK 用户授权")
+	}
+	if maintenance != nil {
+		return maintenance.write(os.Stdout, ledger)
 	}
 	if args[0] == "status" {
 		return writeStatus(os.Stdout, ledger, args[1])
@@ -106,4 +118,31 @@ func reconcile(ctx context.Context, out io.Writer, root string, args []string, p
 		return err
 	}
 	return json.NewEncoder(out).Encode(result)
+}
+
+// These commands do not construct an Incus client or accept a ledger path.
+type maintenanceCommand func(string) (offlinejournal.MaintenanceStatus, error)
+
+func parseMaintenance(args []string) maintenanceCommand {
+	switch {
+	case len(args) == 1 && args[0] == "hold":
+		return offlinejournal.Hold
+	case len(args) == 1 && args[0] == "status":
+		return offlinejournal.ReadMaintenance
+	case len(args) == 2 && args[0] == "release":
+		id := args[1]
+		return func(root string) (offlinejournal.MaintenanceStatus, error) {
+			return offlinejournal.Release(root, id)
+		}
+	default:
+		return nil
+	}
+}
+
+func (cmd maintenanceCommand) write(out io.Writer, root string) error {
+	st, err := cmd(root)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(st)
 }
