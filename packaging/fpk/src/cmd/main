@@ -29,10 +29,14 @@ key="$data/management.key"
 state="$data/.manager"
 first=false
 if [[ ! -e $state && ! -L $state ]]; then
-    # Only the install callback may initialize a genuinely empty data directory.
-    [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} != UPGRADE ]] &&
-        (shopt -s nullglob dotglob; items=("$data"/*); (( ${#items[@]} == 0 ))) &&
-        mkdir -m 700 -- "$state" || fail '缺少启停记录。请保留原安装，核验旧版停机状态和独立备份。'
+    # Only a positively identified standalone install can create a new record.
+    [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
+        fail '缺少启停记录或无法确认独立安装。请保留原安装，核验旧版停机状态和独立备份。'
+    # A failed directory read must never look like an empty first install.
+    # Count bytes, not names: even a single newline-only entry must block setup.
+    bytes=$(set -o pipefail; ls -1AU -- "$data" 2>/dev/null | wc -c) &&
+        [[ $bytes == 0 ]] &&
+        mkdir -m 700 -- "$state" || fail '无法确认数据目录为空或创建启停记录。请保留现场，核对数据与权限。'
     first=true
 fi
 [[ -d $state && ! -L $state && -O $state && $(stat -c %a "$state") == 700 ]] ||

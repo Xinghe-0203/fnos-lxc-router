@@ -119,6 +119,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("POST /api/v1/lxc/plan", s.lxcPlan)
 	s.mux.HandleFunc("GET /api/v1/dependencies", s.dependencies)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
+	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/verify", s.verifyArtifact)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/import", s.importArtifact)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.job)
 	s.mux.HandleFunc("GET /api/v1/exports", s.listExports)
@@ -301,6 +302,42 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 202, task)
 }
+
+// Authenticated, explicit and request-bound: disconnection or manager
+// shutdown cancels the scan through serveManager's BaseContext.
+func (s *Server) verifyArtifact(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Demo {
+		failure(w, 409, "演示模式不校验真实缓存")
+		return
+	}
+	if r.ContentLength != 0 || r.URL.RawQuery != "" || len(r.Header.Values("X-Artifact-SHA256")) != 0 {
+		failure(w, 400, "校验只接受清单编号，不接受文件、摘要或其他参数")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	result, err := s.dl.Verify(ctx, r.PathValue("id"))
+	// Never return os.PathError or decoder internals to a browser.
+	switch {
+	case err == nil:
+		jsonOut(w, 200, result)
+	case errors.Is(err, downloads.ErrUnknown):
+		failure(w, 400, "仅支持清单内的固定发布物")
+	case errors.Is(err, downloads.ErrBusy):
+		failure(w, 409, "已有校验任务或该依赖正在处理，请稍后重试")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		failure(w, 408, "校验已取消或超时，结果未确认")
+	case errors.Is(err, os.ErrNotExist):
+		failure(w, 404, "未找到缓存文件，请刷新清单")
+	case errors.Is(err, downloads.ErrChecksum):
+		failure(w, 422, "缓存 SHA-256 与清单不符，文件未改写")
+	case errors.Is(err, downloads.ErrSize):
+		failure(w, 422, "缓存大小异常、文件已变化或解压超限")
+	default:
+		failure(w, 422, "无法安全读取缓存或结构检查未通过")
+	}
+}
+
 func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
 		failure(w, 409, "演示模式不缓存真实镜像")

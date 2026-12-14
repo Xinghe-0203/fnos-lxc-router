@@ -9,7 +9,7 @@ temp=$(mktemp -d)
 cd "$temp"
 export TRIM_APPNAME=fnos-router TRIM_APPDEST="$temp/fnos-router/target" TRIM_PKGVAR="$temp/fnos-router/var"
 export TRIM_TEMP_LOGFILE="$temp/message"
-unset TRIM_APP_STATUS wizard_control_key wizard_confirm_backup
+unset TRIM_APP_STATUS TRIM_OLD_APPVER wizard_control_key wizard_confirm_backup
 unset wizard_confirm_upgrade_0_1_7 wizard_confirm_remove_0_1_7
 unset wizard_confirm_upgrade_0_1_8 wizard_confirm_remove_0_1_8
 mkdir -p "$TRIM_APPDEST" "$TRIM_PKGVAR"
@@ -30,14 +30,24 @@ expect() {
 key=0123456789abcdef0123456789abcdef
 keyfile="$TRIM_PKGVAR/management.key"
 state="$TRIM_PKGVAR/.manager"
-cmd/install_init
-cmd/install_callback
+# The operation must be an explicit clean install. Missing/ambiguous
+# metadata or a reported predecessor cannot initialize an empty volume.
+expect 1 cmd/install_callback
+for operation in '' UNKNOWN START STOP CONFIG UPGRADE UNINSTALL; do
+    TRIM_APP_STATUS="$operation" expect 1 cmd/install_callback
+done
+TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
+TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
+TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
+[[ ! -e $state && ! -e $keyfile ]]
+TRIM_APP_STATUS=INSTALL cmd/install_init
+TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER='' cmd/install_callback
 [[ ! -e $keyfile ]]
-wizard_control_key='not-valid' expect 1 cmd/install_callback
-wizard_control_key="$key" cmd/install_callback
-wizard_control_key="$key" cmd/install_callback
+TRIM_APP_STATUS=INSTALL wizard_control_key='not-valid' expect 1 cmd/install_callback
+TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
+TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
 [[ $(stat -c %a "$keyfile") == 600 && $(<"$keyfile") == "$key" ]]
-wizard_control_key="a$key" expect 1 cmd/install_callback
+TRIM_APP_STATUS=INSTALL wizard_control_key="a$key" expect 1 cmd/install_callback
 [[ $(<"$keyfile") == "$key" ]]
 TRIM_APPNAME=other expect 1 cmd/main start
 TRIM_APPDEST="$TRIM_PKGVAR" expect 1 cmd/main stop
@@ -49,21 +59,36 @@ expect 1 cmd/main typo
     export TRIM_PKGVAR="$temp/old/fnos-router/var"
     mkdir -p "$TRIM_PKGVAR"
     cp "$keyfile" "$TRIM_PKGVAR/management.key"
-    expect 1 cmd/install_callback
+    TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     [[ ! -e "$TRIM_PKGVAR/.manager" ]]
     mkdir -m700 "$TRIM_PKGVAR/.manager"
     echo old > "$TRIM_PKGVAR/.manager/manager.log"
-    expect 1 cmd/install_callback
+    TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     expect 1 cmd/main stop
     TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
     [[ ! -e "$TRIM_PKGVAR/.manager/lifecycle" && $(<"$TRIM_PKGVAR/management.key") == "$key" ]]
+)
+# Even a writable, searchable directory is not necessarily listable. Do
+# not create lifecycle state if we cannot prove there is no previous data.
+(
+    export TRIM_PKGVAR="$temp/unreadable/fnos-router/var"
+    mkdir -p "$TRIM_PKGVAR"
+    old="$TRIM_PKGVAR/"$'\n'
+    printf 'preserve' > "$old"
+    chmod 300 "$TRIM_PKGVAR"
+    trap 'chmod 700 "$TRIM_PKGVAR"' EXIT
+    TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
+    [[ ! -e "$TRIM_PKGVAR/.manager" ]]
+    chmod 700 "$TRIM_PKGVAR"
+    TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
+    [[ ! -e "$TRIM_PKGVAR/.manager" && $(<"$old") == preserve ]]
 )
 # Invalid synthetic input fails before any listener can be opened. Allow
 # another start of the same package, but no stop/upgrade/uninstall shortcut.
 (
     export TRIM_PKGVAR="$temp/unserved/fnos-router/var"
     mkdir -p "$TRIM_PKGVAR"
-    cmd/install_callback
+    TRIM_APP_STATUS=INSTALL cmd/install_callback
     state="$TRIM_PKGVAR/.manager"
     echo invalid > "$TRIM_PKGVAR/management.key"
     previous=""
@@ -83,7 +108,7 @@ cp /bin/sleep "$bin"
 (
     export TRIM_PKGVAR="$temp/negative/fnos-router/var"
     mkdir -p "$TRIM_PKGVAR"
-    cmd/install_callback
+    TRIM_APP_STATUS=INSTALL cmd/install_callback
     state="$TRIM_PKGVAR/.manager"
     printf '%s 123\n' "$$" > "$state/pid"
     expect 1 cmd/main stop
@@ -104,7 +129,7 @@ cp /bin/sleep "$bin"
     [[ $request == "stop $instance "* ]]
     expect 1 cmd/main stop
     expect 1 cmd/main start
-    expect 1 cmd/install_callback
+    TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
     wizard_confirm_remove_0_1_8=REMOVE-0.1.8 expect 1 cmd/uninstall_init
     [[ $(<"$state/lifecycle") == "$request" && ! -e $state/stop.ack ]]

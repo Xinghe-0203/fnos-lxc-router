@@ -22,10 +22,11 @@ import (
 // Keep guest settings distinct from Incus NIC properties. No routable URLs,
 // real subscriptions, executable payloads or credentials are needed.
 const (
-	guestAddress = "192.0.2.17"
-	guestFeed    = "offline-fixture-feed"
-	guestSecret  = "synthetic-controller-value"
-	oldSecret    = "synthetic-snapshot-value"
+	guestAddress  = "192.0.2.17"
+	guestFeed     = "offline-fixture-feed"
+	guestSecret   = "synthetic-controller-value"
+	oldSecret     = "synthetic-snapshot-value"
+	oldRootConfig = "synthetic-earlier-settings"
 )
 
 func guestArchive(t *testing.T) []byte {
@@ -43,6 +44,9 @@ func guestArchive(t *testing.T) []byte {
 		{"backup/extra/volume", ""}, {"backup/extra/volume/config", ""},
 		{"backup/extra/volume/config/router.yaml", "secret: " + guestSecret + "\nrules: []\n"},
 		{"backup/snapshots/" + testSnapshot, ""}, {"backup/snapshots/" + testSnapshot + "/rootfs", ""},
+		{"backup/snapshots/" + testSnapshot + "/rootfs/etc", ""},
+		{"backup/snapshots/" + testSnapshot + "/rootfs/etc/config", ""},
+		{"backup/snapshots/" + testSnapshot + "/rootfs/etc/config/openclash", "config openclash 'config'\n option note '" + oldRootConfig + "'\n"},
 		{"backup/extra/volume-snapshots/" + testSnapshot, ""},
 		{"backup/extra/volume-snapshots/" + testSnapshot + "/config", ""},
 		{"backup/extra/volume-snapshots/" + testSnapshot + "/config/router.yaml", "secret: " + oldSecret + "\n"},
@@ -165,7 +169,7 @@ func TestGuestDataAndOfflineIdentityAcrossTransfer(t *testing.T) {
 	}
 	// The private review includes volume names and bridges, not guest data
 	// or owner markers. The signed archive itself is NOT encrypted.
-	private := []string{guestAddress, guestFeed, guestSecret, oldSecret, nic["hwaddr"], nic["ipv4.address"], nic["ipv6.address"], c.Identity.Marker}
+	private := []string{guestAddress, guestFeed, guestSecret, oldSecret, oldRootConfig, nic["hwaddr"], nic["ipv4.address"], nic["ipv6.address"], c.Identity.Marker}
 	for _, field := range append(private, r.Candidate.Marker) {
 		if bytes.Contains(preview, []byte(field)) || bytes.Contains(stdout, []byte(field)) {
 			t.Fatal("guest settings or private identity leaked into a summary")

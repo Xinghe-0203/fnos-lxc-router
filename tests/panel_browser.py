@@ -254,13 +254,64 @@ def probe_label(page, report):
     return "待核实" if checks else "未上报"
 
 
+def check_cache_verification(page, ipk):
+    # These explicit POSTs never reach a manager. No download or fallback is permitted.
+    path = "**/api/v1/dependencies/openclash-ipk/verify"
+    controls = page.locator("#artifacts [data-verify]")
+    verify = page.locator("#artifacts [data-verify=openclash-ipk]")
+    message = page.locator("#notice")
+    held = []
+
+    def hold(route):
+        request = route.request
+        assert request.method == "POST" and not request.post_data
+        assert request.headers.get("authorization", "").startswith("Bearer ")
+        held.append(route)
+
+    def start():
+        with page.expect_request(path):
+            verify.click()
+        expect(verify).to_be_disabled()
+        expect(message).to_be_hidden()
+        assert len(held) == 1
+        return held.pop()
+
+    page.route(path, hold)
+    try:
+        expect(controls).to_have_count(2)
+        valid = {key: ipk[key] for key in ("id", "size", "sha256")}
+        pending = start()
+        refresh(page)
+        expect(verify).to_be_disabled()
+        expect(controls.last).to_be_disabled()
+        pending.fulfill(json=valid)
+        expect(message).to_contain_text("SHA-256 与清单一致")
+        expect(message).to_contain_text("未验证发布者签名")
+        expect(message).to_contain_text("不代表已安装")
+        expect(page.locator("#file-state")).to_contain_text("插件安装与运行未探测")
+        start().fulfill(json=dict(valid, sha256="0" * 64))
+        expect(page.locator("#notice.error")).to_contain_text("结果与清单不符")
+        start().fulfill(status=404, json={"error": "未找到缓存文件"})
+        expect(page.locator("#notice.error")).to_contain_text("未找到缓存文件")
+        pending = start()
+        page.clock.fast_forward(126000)
+        expect(page.locator("#notice.error")).to_contain_text("校验超时")
+        pending.abort()
+        expect(verify).to_be_disabled()  # Expired catalog cannot re-enable a scan.
+        expect(page.locator("#artifacts .good")).to_have_count(0)
+        refresh(page)
+        expect(verify).to_be_enabled()
+    finally:
+        page.unroute(path, hold)
+
+
 def check_package_cache(page, data):
-    # Reuse the entirely synthetic GET-only dashboard. A file on the host
+    # Reuse the synthetic dashboard. A file on the host
     # cannot prove guest installation, execution, or even current integrity.
     ipk, apk = packages = [
         {"id": "openclash-" + fmt, "kind": "package", "name": "OpenClash " + fmt,
          "format": fmt, "version": "fixture", "url": "https://fixture.invalid/" + fmt,
-         "cached": fmt == "ipk", "size": 2048} for fmt in ("ipk", "apk")
+         "cached": fmt == "ipk", "sha256": "a" * 64, "size": 2048} for fmt in ("ipk", "apk")
     ]
     data["dependencies"] = packages
     summary = page.locator("#file-state")
@@ -294,6 +345,7 @@ def check_package_cache(page, data):
     apk["cached"] = True
     refresh(page)
     expect(package_state).to_have_text("IPK、APK")
+    check_cache_verification(page, ipk)
     expect(downloads).to_have_count(0)
     expect(summary).to_contain_text("插件安装与运行未探测")
     # Only an explicit false supports offering a download.

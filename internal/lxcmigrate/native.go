@@ -54,6 +54,9 @@ func inspect(ctx context.Context, raw io.Reader, m Manifest, limit int64) (int64
 	if bounded.N <= 0 || len(tree.required) != 0 || !tree.hasRootFile {
 		return 0, errNative
 	}
+	if len(tree.emptySnapshots) != 0 {
+		return 0, ErrEmptySnapshot
+	}
 	return limit + 1 - bounded.N, ctx.Err()
 }
 
@@ -65,17 +68,19 @@ const (
 )
 
 type inventoryTree struct {
-	seen        map[string]byte
-	roots       map[string]bool
-	required    map[string]bool
-	nameBytes   int
-	hasRootFile bool
+	seen           map[string]byte
+	roots          map[string]bool
+	required       map[string]bool
+	nameBytes      int
+	hasRootFile    bool
+	emptySnapshots map[string]bool
 }
 
 func nativeTree(m Manifest) *inventoryTree {
 	t := &inventoryTree{
-		seen:  map[string]byte{},
-		roots: map[string]bool{"backup/container": true},
+		seen:           map[string]byte{},
+		emptySnapshots: make(map[string]bool, len(m.Snapshots)),
+		roots:          map[string]bool{"backup/container": true},
 		required: map[string]bool{
 			"backup/index.yaml":            true,
 			"backup/container/backup.yaml": true,
@@ -85,6 +90,7 @@ func nativeTree(m Manifest) *inventoryTree {
 	for _, n := range m.Snapshots {
 		root := "backup/snapshots/" + n
 		t.roots[root], t.required[root+"/rootfs"] = true, true
+		t.emptySnapshots[n] = true
 	}
 	for _, d := range m.Mounts {
 		root := "backup/" + d.Device + "/volume"
@@ -135,6 +141,13 @@ func (t *inventoryTree) admit(h *tar.Header) bool {
 		case tar.TypeReg:
 			if strings.HasPrefix(p, "backup/container/rootfs/") {
 				t.hasRootFile = true
+			} else if tail, ok := strings.CutPrefix(p, "backup/snapshots/"); ok {
+				// A non-optimized system snapshot is a separate full tree.
+				// Metadata or a populated custom volume cannot stand in for it.
+				name, rel, _ := strings.Cut(tail, "/")
+				if strings.HasPrefix(rel, "rootfs/") {
+					delete(t.emptySnapshots, name)
+				}
 			}
 		case tar.TypeDir:
 		case tar.TypeSymlink:

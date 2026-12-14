@@ -35,6 +35,7 @@
 - 只支持受管根盘以及同池、独占且已登记的 `dependent=true` 文件系统卷。绑定目录、共享盘、任意宿主设备和未纳管卷会阻止完整导出。普通卷另行使用[上游卷备份](https://linuxcontainers.org/incus/docs/main/howto/storage_backup_volume/)，**不要为通过检查修改 dependent**，它会影响[卷随实例删除的行为](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/)。
 - 使用已有的、本用户所有的私有绝对目录（建议 0700），禁用符号链接或共享目录。临时文件 0600 排他创建，写入前即解除目录链接，关闭文件描述符后释放。调用 `store.Export(ctx, capture, signingKey, exportAdapter, dst)`；适配器只能执行给定本机参数并写入 stdout，必须等待命令成功结束。仅在返回成功且输出已同步后无覆盖地发布文件；失败丢弃部分输出。签名密钥由本地密钥管理负责，不可复用实例所有权密钥。
 - 不加 `--optimized-storage`、`--instance-only` 或 `--root-only`。按[上游存储布局](https://github.com/lxc/incus/blob/main/internal/server/storage/backend.go)检查根目录、快照及各设备对应的卷目录。要求当前卷与已审快照一一对应，布局不符时拒绝，不静默丢数据。
+- 对本项目的完整系统冷备份，当前容器和**每一份系统快照**的 `rootfs` 内都须至少有一个普通文件。[Incus 6.0.4 的非优化导出](https://github.com/lxc/incus/blob/v6.0.4/internal/server/storage/drivers/generic_vfs.go#L614-L691)逐份遍历快照和当前文件系统。仅有目录、链接、同名数据卷的历史文件或快照元数据不算系统根盘内容。独立的数据卷及其快照仍允许为空。这是最低结构检查，不证明每条规则、订阅或系统设置都在。
 
 ### 2. 接收、预检与确认
 

@@ -4,7 +4,13 @@
 set -euo pipefail
 export LC_ALL=C
 root=$(cd "$(dirname "$0")" && pwd -P)
-[[ $# -ge 1 && $# -le 2 && -f $1 && ${2:-} =~ ^(--check-(offline|socket))?$ ]] || { echo "usage: $0 /path/to/linux-amd64/router-manager [--check-offline|--check-socket]" >&2; exit 2; }
+[[ ( $# == 1 || ( $# == 2 && $2 =~ ^(--check-(offline|socket)|--prepare-signer)$ ) ) && -f $1 ]] ||
+    { echo "usage: $0 /path/to/linux-amd64/router-manager [--check-offline|--check-socket|--prepare-signer]" >&2; exit 2; }
+if [[ ${2:-} == --prepare-signer ]]; then
+    [[ $EUID != 0 ]] || { echo 'prepare signer input as a non-root user' >&2; exit 1; }
+    export TMPDIR
+    TMPDIR=$(realpath -e "${TMPDIR:-/tmp}")
+fi
 manager=$(realpath "$1")
 header=$(readelf -h "$manager")
 [[ $header == *'ELF64'* && $header == *'X86-64'* ]] ||
@@ -57,6 +63,22 @@ install -m644 "$root/assets/ICON_256.png" ICON_256.PNG
 cp ICON.PNG app/ui/images/icon_64.png
 cp ICON_256.PNG app/ui/images/icon_256.png
 python3 "$root/verify.py" "$stage" "$manager"
+if [[ ${2:-} == --prepare-signer ]]; then
+    # Deliver the application tree only. Never ask for keys, run fnpack,
+    # invoke an external validator or publish an installer from this path.
+    chmod 755 app app/server app/ui app/ui/images config cmd wizard
+    chmod 644 app/ui/images/icon_64.png app/ui/images/icon_256.png
+    bash "$root/smoke.sh" "$stage" --offline
+    python3 "$root/verify.py" "$stage" "$manager"
+    input=$(mktemp --tmpdir="$TMPDIR" 'fnos-router-signer-input.XXXXXXXX.tar')
+    trap 'rm -rf -- "$stage"; rm -f -- "$input"' EXIT
+    env -u TAR_OPTIONS tar --format=ustar --sort=name --mtime=@0 --numeric-owner \
+        --owner=0 --group=0 -cf "$input" -- .
+    echo 'Unsigned signer input only; NOT an FPK or proof of signing. Input SHA-256:'
+    sha256sum -- "$input"
+    trap 'rm -rf -- "$stage"' EXIT
+    exit 0
+fi
 if [[ $# == 2 ]]; then
     bash "$root/smoke.sh" "$stage" "--${2#--check-}"
     exit 0

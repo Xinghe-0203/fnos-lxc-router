@@ -91,6 +91,8 @@ func syntheticExport(_ context.Context, _ []string, w io.Writer) error {
 		{"backup/container/rootfs/etc/openwrt_release", testData},
 		{"backup/extra/volume", ""}, {"backup/extra/volume/demo.yaml", testData},
 		{"backup/snapshots/" + testSnapshot, ""}, {"backup/snapshots/" + testSnapshot + "/rootfs", ""},
+		{"backup/snapshots/" + testSnapshot + "/rootfs/etc", ""},
+		{"backup/snapshots/" + testSnapshot + "/rootfs/etc/openwrt_release", testData},
 		{"backup/extra/volume-snapshots/" + testSnapshot, ""},
 	} {
 		h := &tar.Header{Name: item.name, Mode: 0700, Typeflag: tar.TypeDir}

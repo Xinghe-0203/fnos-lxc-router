@@ -199,6 +199,7 @@ PY
 | `GET /bridges` | 当前能核实的网桥名。读取失败时不要退回任意手填桥名。 |
 | `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。缓存存在不表示已安装。 |
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
+| `POST /dependencies/{id}/verify` | 空请求体，手动重读已缓存的固定发布物。同步返回 `id`、`size`、`sha256`；仅通过结构检查的根文件系统和系统盘另有 `structure`（`rootfs` 或 `image`）。不联网、不验签、不安装。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
 | `POST /lxc/plan` | 只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空，选中 rootfs 也不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |

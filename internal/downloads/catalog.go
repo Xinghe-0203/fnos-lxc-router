@@ -97,6 +97,8 @@ type Manager struct {
 	client *http.Client
 	mu     sync.Mutex
 	busy   map[string]bool
+
+	verifyMu sync.Mutex // One explicit cache scan at a time; no waiting queue.
 }
 
 // New performs no network or disk operations. Use one manager per directory.

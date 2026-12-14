@@ -151,7 +151,9 @@ func TestInspectRejectsMissingMalformedOrUnsafeNativeData(t *testing.T) {
 	for name, items := range map[string][]member{
 		"missingBackupMetadata": slices.Delete(files(), 2, 3), "noIndex": files()[1:], "noVolumesOrSnapshots": files()[:9], "noData": slices.Delete(files(), 11, 13),
 		"noCoreConfig": slices.Delete(files(), 9, 11), "noRoot": slices.Delete(files(), 3, 9),
-		"noRootFile": slices.Delete(files(), 6, 9), "noDepSnapshot": files()[:16],
+		"noRootFile": slices.Delete(files(), 6, 9), "noDepSnapshot": slices.DeleteFunc(files(), func(v member) bool {
+			return v.name == "backup/config/volume-snapshots/snap0"
+		}),
 		"duplicateName": append(files(), files()[6]), "duplicateIndex": append(files(), files()[0]),
 		"pathTraversal":      append(files(), member{"backup/container/rootfs/../../other", tar.TypeReg, "x"}),
 		"absolute":           append(files(), member{"/backup/container/rootfs/other", tar.TypeReg, "x"}),

@@ -707,14 +707,53 @@ function chooseBridges() {
 // A download POST just queues the job. Keep the corresponding control locked
 // across refreshes until a poll confirms success or failure.
 const queued = new Set()
+let checking
 function updateDownloadButtons() {
   const pending = new Set(queued)
+  if (checking) pending.add(checking.id)
   for (const job of jobs.values())
     if (job.kind === 'download' && job.status === 'running') pending.add(job.artifact)
   for (const control of $$('#artifacts [data-download]')) {
     const busy = pending.has(control.dataset.download)
     control.disabled = busy || snapshot.stale === true || snapshot.outdated === true
     control.textContent = busy ? '处理中' : '下载'
+  }
+  for (const control of $$('#artifacts [data-verify]')) {
+    const id = control.dataset.verify
+    control.disabled = !!checking || pending.has(id) || snapshot.stale === true || snapshot.outdated === true
+    control.textContent = checking?.id === id ? '校验中…' : '校验缓存'
+  }
+}
+async function verifyArtifact(a) {
+  if (checking || !snapshot || snapshot.outdated || snapshot.stale || snapshotAge() >= 2 * minute)
+    throw new Error('请等待校验完成或刷新缓存清单。')
+  const scan = { id: a.id, controller: new AbortController() }
+  checking = scan
+  notice('')
+  updateDownloadButtons()
+  const timer = setTimeout(() => scan.controller.abort(), 125000)
+  try {
+    const result = await api('dependencies/' + a.id + '/verify', { method: 'POST', signal: scan.controller.signal })
+    if (checking !== scan) return
+    if (scan.controller.signal.aborted) throw new Error('校验超时，结果未确认。')
+    const file = snapshot?.files.get(a.id)
+    const structure = a.kind === 'package' ? '' : a.kind
+    if (file?.cached !== true || file.sha256 !== a.sha256 || file.size !== a.size ||
+        result?.id !== a.id || result.size !== a.size || result.sha256 !== a.sha256 ||
+        (result.structure ?? '') !== structure)
+      throw new Error('校验结果与清单不符，请刷新后复核。')
+    const scope = structure ? '结构检查通过。' : '未检查插件包结构。'
+    notice([a.name, a.version].filter(Boolean).join(' ') + '：本次读取的大小和 SHA-256 与清单一致。' + scope + '未验证发布者签名，不代表已安装或可运行。')
+    $('#notice').scrollIntoView({ block: 'nearest' })
+  } catch (err) {
+    if (checking === scan)
+      throw scan.controller.signal.aborted ? new Error('校验超时，结果未确认。') : err
+  } finally {
+    clearTimeout(timer)
+    if (checking === scan) {
+      checking = null
+      updateDownloadButtons()
+    }
   }
 }
 async function downloadArtifact(a) {
@@ -739,6 +778,15 @@ function artifactRow(a, expanded) {
     const ctl = button('下载', () => downloadArtifact(a))
     ctl.dataset.download = a.id
     ctl.setAttribute('aria-label', '下载 ' + a.name + ' ' + a.version)
+    actions.push(ctl)
+  }
+  if (a.url && a.cached === true && !info.demo && typeof a.id === 'string' &&
+      /^[a-z0-9][a-z0-9-]{0,40}$/.test(a.id) && typeof a.sha256 === 'string' &&
+      /^[a-f0-9]{64}$/.test(a.sha256) && Number.isSafeInteger(a.size) && a.size > 0) {
+    const ctl = button('校验缓存', () => verifyArtifact(a))
+    ctl.dataset.verify = a.id
+    ctl.title = '只重读本地缓存，不下载、不安装。'
+    ctl.setAttribute('aria-label', '校验缓存 ' + a.name + ' ' + a.version)
     actions.push(ctl)
   }
   // These are catalog pins or previously recorded metadata, not a new
@@ -803,7 +851,7 @@ function snapshotAge() {
 function canRefreshDashboard() {
   return key && automatic.checked && !document.hidden && !$('#auto-label').hidden &&
     !$('dialog[open], button[aria-busy], #checks :focus-visible, #issues :focus-visible') &&
-    !transfers.busy && !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
+    !transfers.busy && !checking && !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
     !entries.some((row) => row.config.trialUntil)
 }
 function markOutdated() {
@@ -1370,6 +1418,8 @@ function lock() {
   pollTimer = null
   jobs.clear()
   queued.clear()
+  checking?.controller.abort()
+  checking = null
   transfers.lock()
   info = {}
   entries = []

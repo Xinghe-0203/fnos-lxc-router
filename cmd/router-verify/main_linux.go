@@ -118,6 +118,9 @@ func inspect(ctx context.Context, o options) (report, error) {
 	src := &io.LimitedReader{R: f, N: st.Size() + 1}
 	store := lxcmigrate.Store{Dir: o.work}
 	v, err := store.Verify(ctx, io.TeeReader(src, h), key)
+	if errors.Is(err, lxcmigrate.ErrEmptySnapshot) {
+		return report{}, lxcmigrate.ErrEmptySnapshot
+	}
 	if err != nil {
 		return report{}, errIntegrity
 	}

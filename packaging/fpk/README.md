@@ -31,9 +31,23 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 
 开发构建不写入本机源码路径或 Git 提交戳。复核时仍应分别记录源码树、Go 和 fnpack 版本、管理器与整包的 SHA-256。相同管理器字节不意味着整个 FPK 可逐字节复现。
 
+## 签名前交接（不生成安装包）
+
+构建机不接触签名材料。在 Linux 上用普通用户和 GNU tar，选择已通过测试的管理器。只需上面的 Go 构建步骤和本地测试依赖，不需要下载 fnpack。
+
+```sh
+bash packaging/fpk/build.sh packaging/fpk/.work/router-manager --prepare-signer
+```
+
+这一步离线重建、比对管理器并检查应用目录和生命周期。它不调用 fnpack、外部验证器或签名服务。输出是临时目录中权限为 0600 的 `fnos-router-signer-input.*.tar` 和它的 SHA-256。归档只包含应用目录，统一成员时间和属主，**不是 FPK，也不是签名成功、功能完备或可以发布的证明**。将源码提交、管理器摘要和交接摘要通过可信渠道交给审核人。只交接这个 tar，不要把工作区或私钥一并传输。
+
+1. 持证人在独立签名机上对收到的 tar 运行 `sha256sum`，和审核记录逐字核对。不同就停止。使用普通用户，在空的私有目录里用 `env -u TAR_OPTIONS tar --no-same-owner --same-permissions -xf /绝对路径/交接文件.tar` 解包。不要执行里面的脚本，不要把证书或密钥放进解包目录。
+2. 只有应用归属和签名授权确认后，才按[官方签名流程](https://developer.fnnas.com/docs/quick-started/app-signing/)在签名机上使用飞牛开发者中心为该开发者签发的有效证书及匹配私钥。申请证书只上传 CSR。已在本机配置证书的持证人先检查 `fnpack cert status`，再在解包目录运行核对过来源和版本的 `fnpack build`，不可使用 `--nosign`。
+3. 记录最终 FPK 自己的 SHA-256。工具生成的 `META-INF` 不能手工补写。这里的 `verify.py` 只接受暂存目录和原有调试包，**不验正式签名**。本地证书检查也不能确认平台注销状态或应用归属。仍需按[官方测试说明](https://developer.fnnas.com/docs/quick-started/test-application)对同一份签名包做安装校验和功能验收；任何内容改动均须重新交接、签名、复测。签名不改变当前容器和网络功能的限制。
+
 ## 不依赖 fnpack 的检查
 
-仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过演示管理器回环检查和 Unix 套接字检查，Go 测试仍可能启动本机模拟服务。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、Python 3.9+ 与下述系统工具。
+仓库根目录执行 `bash packaging/fpk/check.sh`。如环境禁止 Unix 套接字，可使用 `bash packaging/fpk/check.sh --offline`，这会明确跳过演示管理器回环检查和 Unix 套接字检查，Go 测试仍可能启动本机模拟服务。需要 Linux x86_64 非 root 用户、支持竞态检测的 Go/C 工具链、Node、Bash、binutils、GNU tar、Python 3.9+ 与下述系统工具。
 
 检查脚本对管理面板 JS 和 Shell 做语法检查，执行 `go vet`、Go 竞态测试、静态编译，在临时目录生成与正式打包相同的文件布局，校验清单及嵌入资源。暂存目录只接受预期的普通文件和目录，拒绝链接、额外目录及不安全的可执行文件权限。这一步不执行 fnpack，不下载固件，不发布 FPK，不启动 LXC、KVM 或调整网桥。默认还会用[临时管理器](../../tools/check-preview.py)验证 LXC 预览、KVM 模拟盘冷备份与重启，再验证本地 Unix 套接字。测试请求只访问本机临时进程。完整 FPK 的双层归档验证由本地构建单独执行。
 

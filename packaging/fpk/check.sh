@@ -30,6 +30,16 @@ grep -Fq 'manager differs from source rebuild' "$temp/check.log" || {
     cat "$temp/check.log" >&2
     exit 1
 }
+# No fnpack, credentials or optional hooks should be needed on a build worker.
+mkdir -m700 "$temp/handoff" "$temp/unpacked"
+TMPDIR="$temp/handoff" FNPACK=/missing-fnpack FNOS_VALIDATOR=/missing-validator \
+    bash packaging/fpk/build.sh "$temp/router-manager" --prepare-signer >"$temp/handoff.log" ||
+    { cat "$temp/handoff.log" >&2; exit 1; }
+inputs=("$temp/handoff"/fnos-router-signer-input.*.tar)
+[[ ${#inputs[@]} == 1 && -f ${inputs[0]} && $(stat -c %a "${inputs[0]}") == 600 ]]
+grep -Fxq "$(sha256sum -- "${inputs[0]}")" "$temp/handoff.log"
+env -u TAR_OPTIONS tar --no-same-owner --same-permissions -xf "${inputs[0]}" -C "$temp/unpacked"
+python3 -OB packaging/fpk/verify.py "$temp/unpacked" "$temp/router-manager"
 mode=${1:---socket}
 if [[ $mode == --socket ]]; then
     python3 tools/check-preview.py "$temp/router-manager"

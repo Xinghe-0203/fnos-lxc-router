@@ -83,6 +83,9 @@ func files() []member {
 		{"backup/data/volume/core", tar.TypeReg, "\x00\xff synthetic binary \x00"},
 		{"backup/snapshots/snap0", tar.TypeDir, ""},
 		{"backup/snapshots/snap0/rootfs", tar.TypeDir, ""},
+		{"backup/snapshots/snap0/rootfs/etc", tar.TypeDir, ""},
+		{"backup/snapshots/snap0/rootfs/etc/config", tar.TypeDir, ""},
+		{"backup/snapshots/snap0/rootfs/etc/config/openclash", tar.TypeReg, "config openclash 'previous'\n"},
 		{"backup/data/volume-snapshots/snap0", tar.TypeDir, ""},
 		{"backup/config/volume-snapshots/snap0", tar.TypeDir, ""},
 	}

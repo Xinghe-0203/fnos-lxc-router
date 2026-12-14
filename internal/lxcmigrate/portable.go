@@ -33,6 +33,10 @@ var (
 	errBackupPolicy = errors.New("本机受限项目未明确允许备份，未执行导出")
 )
 
+// ErrEmptySnapshot identifies a system snapshot with no regular rootfs
+// files. It does not refer to missing application data or an empty custom volume.
+var ErrEmptySnapshot = errors.New("归档中至少一份系统快照的根文件系统没有普通文件，请保留原件并核对源端快照")
+
 // Identity contains only locally verified fields of the controller's record.
 // Marker is derived by the controller; never pass the record's secret. A
 // reserved destination has a fresh ID and Marker and no UUID until import.
