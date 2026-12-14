@@ -1,0 +1,10 @@
+[
+  "virtual-machines",
+  "container_backup",
+  "container_backup_override_pool",
+  "backup_override_name",
+  "backup_override_config",
+  "backup_compression_algorithm",
+  "dependent",
+  "nic_attached_connected"
+]

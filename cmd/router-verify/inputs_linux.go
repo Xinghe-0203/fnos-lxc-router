@@ -38,7 +38,15 @@ func localPath(p string) bool {
 	}
 }
 
-func openInput(p string, key bool) (*os.File, os.FileInfo, error) {
+type inputKind uint8
+
+const (
+	archiveInput inputKind = iota
+	keyInput
+	evidenceInput
+)
+
+func openInput(p string, kind inputKind) (*os.File, os.FileInfo, error) {
 	if !localPath(p) {
 		return nil, nil, errArchive
 	}
@@ -58,23 +66,34 @@ func openInput(p string, key bool) (*os.File, os.FileInfo, error) {
 		return nil, nil, errArchive
 	}
 	st, err := f.Stat()
-	if err != nil || !os.SameFile(before, st) || !safeInput(st, key) {
+	if err != nil || !os.SameFile(before, st) || !safeInput(st, kind) {
 		f.Close()
 		return nil, nil, errArchive
 	}
 	return f, st, nil
 }
 
-func safeInput(st os.FileInfo, key bool) bool {
+func safeInput(st os.FileInfo, kind inputKind) bool {
 	mode := st.Mode()
 	u, ok := st.Sys().(*syscall.Stat_t)
 	if !ok || u.Nlink != 1 || !mode.IsRegular() || mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || st.Size() <= 0 {
 		return false
 	}
-	if key {
+	switch kind {
+	case keyInput:
 		return st.Size() <= maxPublicKey && (u.Uid == 0 || int(u.Uid) == os.Geteuid()) && mode.Perm()&0133 == 0 && mode.Perm()&0400 != 0
+	case archiveInput:
+		if st.Size() > maxWireBytes || st.Size()%512 != 0 {
+			return false
+		}
+	case evidenceInput:
+		if st.Size() > maxEvidenceBytes {
+			return false
+		}
+	default:
+		return false
 	}
-	return st.Size() <= maxWireBytes && st.Size()%512 == 0 && int(u.Uid) == os.Geteuid() && (mode.Perm() == 0400 || mode.Perm() == 0600)
+	return int(u.Uid) == os.Geteuid() && (mode.Perm() == 0400 || mode.Perm() == 0600)
 }
 
 func unchanged(f *os.File, before os.FileInfo) bool {
@@ -88,7 +107,7 @@ func unchanged(f *os.File, before os.FileInfo) bool {
 }
 
 func readKey(p string) (ed25519.PublicKey, error) {
-	f, st, err := openInput(p, true)
+	f, st, err := openInput(p, keyInput)
 	if err != nil {
 		return nil, errKey
 	}

@@ -32,6 +32,29 @@ go build -o ./router-verify ./cmd/router-verify
 - 失败返回非零，标准输出无成功摘要。请核对来源配对、文件是否完整、目录权限、可用空间与格式，不要为通过检查而放宽权限。中断或两小时超时会取消验证，阻塞的文件系统操作仍需操作系统返回。
 - `scope: archive-only` 指**只核对归档**。不据此推断旧包仍最新、所有自定义路径都已写入持久盘、OpenClash 可用、Incus 能接受来宾配置或新主机有匹配的内核与网桥。后续导入仍需[独立预检与确认](../../docs/migration.md)。工具不打印旧实例名、标记、路径、设备名、UUID、密钥或配置正文。
 
+## 可选：目标还缺哪些能力？
+
+归档验签通过，不代表目标机器能恢复它。如果已有同一目标、同一轮核对的静态记录，可在上面的验包命令后追加其中一项或两项：
+
+- `--target-extensions /private/transfer/extensions.json`：目标服务端 `/1.0` 报告的 `api_extensions` 数组。只保存数组，不传完整 API 响应、主机信息或版本号。文档目录和源码中的扩展表不能代替现场记录。
+- `--target-import-flags /private/transfer/import-flags.json`：目标本机客户端导入帮助中实际定义的长选项名，包含全局选项，例如 `["--force-local","--project","--storage"]`。不要传入命令、短别名、参数值、帮助全文或用法示例。
+
+两个文件都必须是当前账户所有、权限 `0400` 或 `0600` 的本地普通文件，路径限制与归档相同。每份只接受一个非空 JSON 字符串数组，最多 64 KiB、1,024 个不重复的名称，每个名称最多 128 个 ASCII 字符。扩展名以小写字母开头，可含小写字母、数字、下划线和连字符。选项名以 `--` 和小写字母开头，其后只允许小写字母、数字和连字符。采集失败时省略对应参数，不要用猜测值或空数组代替。工具不会替你连接服务或运行目标客户端。
+
+不传清单时，原报告格式不变。传入任一清单后，多出 `targetEvidence`，其中 `serverExtensions` 与 `importFlags` 分别报告：
+
+| 状态 | 如何处理 |
+| --- | --- |
+| `not-checked` | 没提供这一侧的清单，不能判断。 |
+| `missing` | `missing` 数组列出清单里没看到的必需名称。先检查是否漏采或过期，不要跳过要求。 |
+| `observed` | 这份清单列出了该侧所需名称，仅此而已。 |
+
+例如这组**合成样例**：[扩展清单](testdata/target-extensions-no-copy.json)缺少 `backup_import_copy`，但[导入选项清单](testdata/target-import-flags.json)列出了 `--copy`。报告会显示服务端 `missing`、客户端 `observed`。这不是任何真实目标的记录，不要拿样例代替现场核对。
+
+[所需名称](../../internal/lxcmigrate/plan.go)与能力检测共用。除复制导入所需项，还对照目标导出所需的 `backup_compression_algorithm`；有依赖卷时另查 `dependent`，带网卡时另查 `nic_attached_connected`。不检查导出客户端选项（包括依赖卷所需的 `--root-only`）、TUN 权限、网桥、内核、项目隔离或可用空间。
+
+**退出码 0 也可能有缺项。** 它表示验包及所请求的文件比对已完成。清单不在归档签名范围内，来源、完整性、时效和服务器身份均未验证。即使两边都是 `observed`，`exportFlags` 与 `preflight` 仍为 `not-checked`，`restoreAuthorized` 始终为 `false`。这不是目标兼容判定、升级许可或可恢复证明。归档或任一指定清单读取、校验失败时，退出非零且不输出部分报告。
+
 ## 复现测试
 
 ```sh

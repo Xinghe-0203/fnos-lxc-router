@@ -19,17 +19,51 @@ type Capabilities struct {
 	Dependent     bool `json:"dependent"`
 }
 
+const (
+	backupAPI      = "container_backup"
+	compressionAPI = "backup_compression_algorithm"
+	dependentAPI   = "dependent"
+	nicAPI         = "nic_attached_connected"
+)
+
+// Return fresh slices. A report consumer cannot change the live detector.
+func copyNames() (extensions, importFlags []string) {
+	return []string{backupAPI, "container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy"},
+		[]string{"--force-local", "--project", "--config", "--device", "--storage", "--copy"}
+}
+
+// CaptureRequirements lists only the API and import option names a static
+// capture can compare. Receiver.plan also requires export support; the
+// export CLI, host policy and actual runtime must be checked independently.
+func (m Metadata) CaptureRequirements() (extensions, importFlags []string) {
+	extensions, importFlags = copyNames()
+	extensions = append(extensions, compressionAPI)
+	if len(m.Volumes) > 0 {
+		extensions = append(extensions, dependentAPI)
+	}
+	if m.NIC != "" {
+		extensions = append(extensions, nicAPI)
+	}
+	return extensions, importFlags
+}
+
 // Detect compares local Incus /1.0 api_extensions with the installed CLI
 // flags. Never guess support from a version, binary name or LXC presence.
 func Detect(apiExtensions []string, exportHelp, importHelp string) Capabilities {
 	ext := func(k string) bool { return slices.Contains(apiExtensions, k) }
+	copyAPI, copyFlags := copyNames()
+	canCopy := true
+	for _, name := range copyAPI {
+		if !ext(name) {
+			canCopy = false
+			break
+		}
+	}
 	return Capabilities{
-		Export: ext("container_backup") && ext("backup_compression_algorithm") && flags(exportHelp, "--force-local", "--project", "--compression"),
-		ImportCopy: ext("container_backup") && ext("container_backup_override_pool") && ext("backup_override_name") &&
-			ext("backup_override_config") && ext("backup_import_copy") &&
-			flags(importHelp, "--force-local", "--project", "--config", "--device", "--storage", "--copy"),
-		NICDisconnect: ext("nic_attached_connected"),
-		Dependent:     ext("dependent") && flags(exportHelp, "--root-only"),
+		Export:        ext(backupAPI) && ext(compressionAPI) && flags(exportHelp, "--force-local", "--project", "--compression"),
+		ImportCopy:    canCopy && flags(importHelp, copyFlags...),
+		NICDisconnect: ext(nicAPI),
+		Dependent:     ext(dependentAPI) && flags(exportHelp, "--root-only"),
 	}
 }
 

@@ -210,3 +210,46 @@ func TestImportRequiresDisconnectedNIC(t *testing.T) {
 		t.Fatal("unsafe fallback on older Incus")
 	}
 }
+
+func TestCapturedRequirementsFollowDetector(t *testing.T) {
+	// Give the detector complete export help solely to isolate the two
+	// static dimensions. The operator tool never fabricates export evidence.
+	all := capabilityExtensions()
+	long := []string{"--force-local", "--project", "--config", "--device", "--storage", "--copy"}
+	for _, m := range []Metadata{{}, {NIC: "eth0"}, {Volumes: []string{"pool/data"}}, {NIC: "eth0", Volumes: []string{"pool/data"}}} {
+		requiredAPI, requiredFlags := m.CaptureRequirements()
+		if len(requiredAPI) == 0 || !slices.Equal(long, requiredFlags) {
+			t.Fatal("unexpected flag contract")
+		}
+		for mask := 0; mask < 1<<len(all); mask++ {
+			var ext []string
+			for i, name := range all {
+				if mask&(1<<i) != 0 {
+					ext = append(ext, name)
+				}
+			}
+			c := Detect(ext, exportFlags, importFlags)
+			want := c.Export && c.ImportCopy && (m.NIC == "" || c.NICDisconnect) && (len(m.Volumes) == 0 || c.Dependent)
+			got := !slices.ContainsFunc(requiredAPI, func(s string) bool { return !slices.Contains(ext, s) })
+			if got != want {
+				t.Fatalf("server policy drift at mask %d", mask)
+			}
+		}
+		for mask := 0; mask < 1<<len(long); mask++ {
+			var names []string
+			for i, name := range long {
+				if mask&(1<<i) != 0 {
+					names = append(names, name)
+				}
+			}
+			c := Detect(all, exportFlags, strings.Join(names, "\n"))
+			if c.ImportCopy != slices.Equal(names, requiredFlags) {
+				t.Fatalf("import policy drift at mask %d", mask)
+			}
+		}
+		requiredAPI[0], requiredFlags[0] = "changed", "--changed"
+		if !capabilities().ImportCopy {
+			t.Fatal("report modified the detector")
+		}
+	}
+}

@@ -20,8 +20,11 @@ import (
 
 const help = `用法（独立 Linux 本地验包，不需要 Incus 或 root）：
   router-verify --archive <绝对路径> --trusted-public-key <可信公钥绝对路径> --work-dir <私有目录绝对路径> [--expected-sha256 <归档 SHA-256>]
+    [--target-extensions <扩展清单绝对路径>] [--target-import-flags <导入选项清单绝对路径>]
 只接受经独立渠道固定的 Ed25519 公钥（PKIX PUBLIC KEY PEM）。
 归档权限 0400/0600，工作目录须已存在且权限 0700。可选摘要为完整外层 tar 的 64 位小写十六进制值。
+目标清单可分别提供，仅接受 0400/0600 的本地 JSON 字符串数组。只比较清单，不核实目标或授权恢复。
+退出码 0 仍可能有缺项，请查看 targetEvidence 中各项的 status 和 missing。
 成功仅输出 JSON 摘要；不解包来宾、不恢复、不接网，不检查目标主机兼容性。`
 
 var (
@@ -35,16 +38,23 @@ var (
 	errOutput    = errors.New("无法写出验包结果")
 )
 
-type options struct{ archive, key, work, expected string }
+type options struct {
+	archive, key, work, expected string
+	extensions, importFlags      string
+}
 
 // Use a closed argument set. Do not echo paths, keys or unexpected arguments
 // to diagnostics, and never let a later option silently replace a trust pin.
 func parse(args []string) (options, error) {
 	var o options
-	if len(args) != 6 && len(args) != 8 {
+	fields := map[string]*string{
+		"--archive": &o.archive, "--trusted-public-key": &o.key, "--work-dir": &o.work,
+		"--expected-sha256":   &o.expected,
+		"--target-extensions": &o.extensions, "--target-import-flags": &o.importFlags,
+	}
+	if len(args) < 6 || len(args) > 2*len(fields) || len(args)%2 != 0 {
 		return options{}, errArgs
 	}
-	fields := map[string]*string{"--archive": &o.archive, "--trusted-public-key": &o.key, "--work-dir": &o.work, "--expected-sha256": &o.expected}
 	for i := 0; i < len(args); i += 2 {
 		dst, ok := fields[args[i]]
 		if !ok || *dst != "" || args[i+1] == "" {
@@ -68,23 +78,24 @@ func parse(args []string) (options, error) {
 }
 
 // Allowlist the public summary. Never serialize a Manifest, Review, source
-// record, owner marker, archive entry, key or command-line option here.
+// record, owner marker, archive entry, key or caller-provided argument here.
 type report struct {
-	Scope                 string   `json:"scope"`
-	Format                string   `json:"format"`
-	ArchiveBytes          int64    `json:"archiveBytes"`
-	ArchiveSHA256         string   `json:"archiveSHA256"`
-	ExpectedSHA256Matched bool     `json:"expectedSHA256Matched,omitempty"`
-	NativeBytes           int64    `json:"nativeBytes"`
-	NativeSHA256          string   `json:"nativeSHA256"`
-	ExpandedBytes         int64    `json:"expandedBytes"`
-	Architecture          string   `json:"architecture"`
-	DependentVolumes      int      `json:"dependentVolumes"`
-	Snapshots             int      `json:"snapshots"`
-	HasNIC                bool     `json:"hasNIC"`
-	HasTUN                bool     `json:"hasTUN"`
-	NetworkReviewRequired bool     `json:"networkReviewRequired"`
-	Checks                []string `json:"checksPassed"`
+	Scope                 string          `json:"scope"`
+	Format                string          `json:"format"`
+	ArchiveBytes          int64           `json:"archiveBytes"`
+	ArchiveSHA256         string          `json:"archiveSHA256"`
+	ExpectedSHA256Matched bool            `json:"expectedSHA256Matched,omitempty"`
+	NativeBytes           int64           `json:"nativeBytes"`
+	NativeSHA256          string          `json:"nativeSHA256"`
+	ExpandedBytes         int64           `json:"expandedBytes"`
+	Architecture          string          `json:"architecture"`
+	DependentVolumes      int             `json:"dependentVolumes"`
+	Snapshots             int             `json:"snapshots"`
+	HasNIC                bool            `json:"hasNIC"`
+	HasTUN                bool            `json:"hasTUN"`
+	NetworkReviewRequired bool            `json:"networkReviewRequired"`
+	Checks                []string        `json:"checksPassed"`
+	Target                *targetEvidence `json:"targetEvidence,omitempty"`
 }
 
 func inspect(ctx context.Context, o options) (report, error) {
@@ -95,7 +106,7 @@ func inspect(ctx context.Context, o options) (report, error) {
 	if err != nil {
 		return report{}, errKey
 	}
-	f, st, err := openInput(o.archive, false)
+	f, st, err := openInput(o.archive, archiveInput)
 	if err != nil {
 		return report{}, errArchive
 	}
@@ -119,8 +130,13 @@ func inspect(ctx context.Context, o options) (report, error) {
 		return report{}, errChecksum
 	}
 	m := v.Manifest()
+	target, err := assessTarget(o, m.Instance)
+	if err != nil {
+		return report{}, err
+	}
 	return report{
-		Scope: "archive-only", Format: m.Format, ArchiveBytes: st.Size(), ArchiveSHA256: sum, ExpectedSHA256Matched: o.expected != "",
+		Target: target,
+		Scope:  "archive-only", Format: m.Format, ArchiveBytes: st.Size(), ArchiveSHA256: sum, ExpectedSHA256Matched: o.expected != "",
 		NativeBytes: m.NativeBytes, NativeSHA256: m.SHA256, ExpandedBytes: m.ExpandedBytes,
 		Architecture: m.Instance.Arch, DependentVolumes: len(m.Mounts), Snapshots: len(m.Snapshots),
 		HasNIC: m.Instance.NIC != "", HasTUN: m.TUN != "", NetworkReviewRequired: m.Instance.RequiresNetworkReview,
