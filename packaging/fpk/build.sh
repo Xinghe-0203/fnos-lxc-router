@@ -62,12 +62,14 @@ install -m644 "$root/assets/ICON.png" ICON.PNG
 install -m644 "$root/assets/ICON_256.png" ICON_256.PNG
 cp ICON.PNG app/ui/images/icon_64.png
 cp ICON_256.PNG app/ui/images/icon_256.png
+# Archive members have canonical modes even with a restrictive caller umask.
+# The private top-level staging directory remains 0700.
+chmod 755 app app/server app/ui app/ui/images config cmd wizard
+chmod 644 app/ui/images/icon_64.png app/ui/images/icon_256.png
 python3 "$root/verify.py" "$stage" "$manager"
 if [[ ${2:-} == --prepare-signer ]]; then
     # Deliver the application tree only. Never ask for keys, run fnpack,
     # invoke an external validator or publish an installer from this path.
-    chmod 755 app app/server app/ui app/ui/images config cmd wizard
-    chmod 644 app/ui/images/icon_64.png app/ui/images/icon_256.png
     bash "$root/smoke.sh" "$stage" --offline
     python3 "$root/verify.py" "$stage" "$manager"
     input=$(mktemp --tmpdir="$TMPDIR" 'fnos-router-signer-input.XXXXXXXX.tar')
@@ -85,7 +87,10 @@ if [[ $# == 2 ]]; then
 fi
 mkdir -p "$root/dist"
 if [[ -n ${FNOS_VALIDATOR:-} ]]; then python3 "$FNOS_VALIDATOR" "$stage"; fi
-"$fnpack" build --nosign
+# fnpack also creates the nested app.tgz itself. Normalize that archive
+# member without changing the caller's umask or publishing its output.
+(umask 022; "$fnpack" build --nosign)
+chmod 600 fnos-router.fpk
 python3 "$root/verify.py" fnos-router.fpk "$manager"
 version=$(awk '$1=="version"{print $3}' manifest)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'unsafe version' >&2; exit 1; }
