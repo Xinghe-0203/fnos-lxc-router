@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"fnos-router/internal/guest"
+	"fnos-router/internal/lxcportable/coldlan"
 )
 
 const (
@@ -135,6 +136,8 @@ func checkServiceModel(files map[string]string, down []string, video, sync strin
 func TestServicePolicyNativeColdCopy(t *testing.T) {
 	x := fixture(t)
 	lab, source := serviceFixture(t)
+	// Synthetic S record: this pin exists before export, not from R0.
+	sourcePin := sha256.Sum256([]byte(source[lanPath]))
 	writeServiceFiles(t, x.src.root, source)
 	must(t, checkServiceModel(readServiceFiles(t, x.src.root), nil, "M1", "F1"))
 
@@ -175,11 +178,32 @@ func TestServicePolicyNativeColdCopy(t *testing.T) {
 	if got[lanPath] == targetLAN || got[dhcpPath] != targetDHCP {
 		t.Fatal("stale guest LAN not distinguishable from target")
 	}
-	t.Logf("fixture LAN SHA-256: source=pristine-restore %x; target-reference %x", sha256.Sum256([]byte(got[lanPath])), sha256.Sum256([]byte(targetLAN)))
+	plan, err := coldlan.Preview(coldlan.ColdCopy{
+		Network: got[lanPath], DHCP: got[dhcpPath],
+		ExpectedSHA256: sourcePin, Source: lab.Source.Network,
+	}, lab.Target.Network)
+	must(t, err)
+	if plan.BeforeSHA256 != sourcePin || plan.AfterSHA256 != sha256.Sum256([]byte(targetLAN)) ||
+		plan.Network != targetLAN || len(plan.Changes) != 3 ||
+		plan.Changes[0].Line != 14 || plan.Changes[1].Line != 16 || plan.Changes[2].Line != 17 {
+		t.Fatal("expected exactly the reviewed IP, gateway and DNS changes")
+	}
+	t.Logf("fixture LAN SHA-256: source=pristine-restore %x; target-preview %x", plan.BeforeSHA256, plan.AfterSHA256)
 	projected := maps.Clone(got)
-	projected[lanPath] = targetLAN
+	projected[lanPath] = plan.Network
 	modelRoot := t.TempDir()
 	writeServiceFiles(t, modelRoot, projected)
+	t.Run("preview-only-network-changed", func(t *testing.T) {
+		after := readServiceFiles(t, modelRoot)
+		if after[lanPath] == got[lanPath] || after[lanPath] != plan.Network {
+			t.Fatal("projection did not contain exactly the proposed LAN")
+		}
+		for _, name := range []string{dhcpPath, selectorPath, profilePath, hostsPath} {
+			if after[name] != got[name] {
+				t.Fatal("unexpected change outside LAN", name)
+			}
+		}
+	})
 	for _, phase := range []struct {
 		name, root  string
 		down        []string

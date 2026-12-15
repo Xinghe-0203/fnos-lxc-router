@@ -8,6 +8,7 @@
 
 ```sh
 export GOTOOLCHAIN=local GOPROXY=off
+go test -race -count=1 ./internal/lxcportable/coldlan
 go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcportable ./internal/lxcnic
 # 另一个后端的库测试，不能替代原生 LXC 验收
 go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
@@ -29,9 +30,18 @@ go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
 | --- | --- | --- | --- |
 | 源端 S | `ovs-1` / VLAN 111 | `10.91.1.9/24`，网关和上游 DNS 均为 `10.91.1.1` | 保存原始配置和清单。 |
 | 原样恢复 R0 | 目标计划为 `ovs-2` / VLAN 222，另选 MAC | 仍为 S 的地址、网关和上游 DNS | 五个文件与 S 逐字节一致。**配置保全通过，目标匹配失败，不能接网。** |
-| 目标参考 R1 | 同一目标计划 | `10.91.2.19/24`，网关和上游 DNS 均为 `10.91.2.1` | 仅在另一份五文件模型中替换 LAN 参考文本。保留 S 和 R0。 |
+| 目标预览 R1 | 同一目标计划 | `10.91.2.19/24`，网关和上游 DNS 均为 `10.91.2.1` | 测试只把预览结果写入第三份临时副本，S 和 R0 不变。 |
 
-五个文件是 `/etc/config/network`、`/etc/config/dhcp`、`/etc/config/openclash`、`/etc/openclash/config/test.yaml` 和 `/etc/hosts`。R1 只允许第一项变化。这里用新装模板计算参考字符串，**不对恢复盘套用新装脚本，也没有实现改址功能**。原生根盘不包含宿主网卡档案，Incus 清空设备地址也不会清掉来宾 UCI。真实迁移还要另核插件、核心、规则库、脚本、挂载和外部数据。
+五个文件是 `/etc/config/network`、`/etc/config/dhcp`、`/etc/config/openclash`、`/etc/openclash/config/test.yaml` 和 `/etc/hosts`。R1 只允许第一项变化。原生根盘不包含宿主网卡档案，Incus 清空设备地址也不会清掉来宾 UCI。真实迁移还要另核插件、核心、规则库、脚本、挂载和外部数据。
+
+### 只预览静态 LAN 差异
+
+[冷备预览库](../internal/lxcportable/coldlan/plan.go)没有操作入口，也不读写磁盘。只有测试调用它。它不验证来宾是否停机、根盘归属、地址可用性或操作者身份；这些都要独立核实。**不能把提案当作改址、启动或接网许可。**
+
+1. 从源端 S 独立保管的记录取得旧参数和 `/etc/config/network` 文件 SHA-256，另取已核实的 R0 的 `network`、`dhcp` 原始字节。没有源端摘要就停止，不能把刚收到的 R0 文件自行计算的摘要当作预期值。归档摘要也不能替代文件摘要。
+2. `coldlan.Preview` 只接受与已知旧参数对应的规范静态配置，两份文件分别不超过 4 KiB，均须与[参考模板](../internal/guest/initial_lan.go)逐字节相同。附加段、注释、换行差异、自定义 DHCP 或地址自动获取模式都会被拒绝，不猜测或覆盖旧设置。
+3. 目标由本机复核后明确提供。[项目校验器](../internal/guest/network.go)检查静态私网 IPv4 及前缀、同网段独立网关、1 至 3 个不重复的 IPv4 DNS 和 MAC 参数。DNS 保留给定顺序。输出只有候选 `network` 字节、前后文件摘要及精确行差异（行号从 1 开始，保留换行，空侧表示末尾 DNS 增删）。不变或只换 MAC 时返回 `ErrUnchanged`。MAC、桥和 VLAN 不在该摘要内，仍需分别核对。
+4. 在合成样本中，IP、网关、上游 DNS 分别改变第 14、16、17 行；前缀仍为 /24。另测 /25 掩码、/30 边界、DNS 增删与顺序，并逐字节模拟原文件受损。独立临时副本中其余四个文件必须原样保留。**未对恢复盘运行新装脚本，未实现管理员改址流程。**
 
 ### 分流预期：看服务，不看设备
 
