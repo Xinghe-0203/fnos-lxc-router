@@ -41,7 +41,13 @@ func newCycleLab(t *testing.T) *cycleLab {
 		HostNS: 310, PeerNS: 401, HostLinkNS: 401, PeerLinkNS: 310, HostKind: "veth", PeerKind: "veth", PeerName: "eth0",
 		HostIndex: i.HostIndex, PeerIndex: 3, HostIfLink: 3, PeerIfLink: i.HostIndex,
 		HostName: i.name(), HostMAC: i.HostMAC, PeerMAC: i.Saved.Profile.Request.MAC, MTU: i.Pin.MTU, Baseline: [32]byte{71}}
-	f := &cycleLab{t: t, s: m.store, target: cycleTarget{i, k}, seen: make(map[string]bool)}
+	return cycleLabAt(t, m.store, cycleTarget{i, k})
+}
+
+func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
+	t.Helper()
+	i, k := target.Intent, target.Link
+	f := &cycleLab{t: t, s: s, target: target, seen: make(map[string]bool)}
 	epoch := [32]byte{41}
 	seal, err := sealActivation(i)
 	check(t, err)

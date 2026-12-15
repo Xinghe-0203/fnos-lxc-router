@@ -43,7 +43,7 @@ type lockedDir struct {
 	records      map[string]record
 	hold         string
 	inserted     bool
-	insertDigest [32]byte // pinned only by the writer for this attempt
+	insertDigest [32]byte // pinned by the writer or an independent copy of this attempt
 }
 
 func (d *lockedDir) close()  { d.f.Close() }
