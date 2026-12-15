@@ -12,6 +12,7 @@ import (
 	"io"
 	"strings"
 
+	"fnos-router/internal/guest"
 	"fnos-router/internal/lxclocal"
 	"fnos-router/internal/lxcportable"
 )
@@ -31,6 +32,7 @@ type native interface {
 }
 type transfer interface {
 	Export(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer) (lxcportable.Manifest, error)
+	ExportLAN(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer, guest.Network) (lxcportable.Manifest, lxcportable.LANFileDigests, error)
 	Verify(context.Context, io.Reader, ed25519.PublicKey) (lxcportable.Manifest, error)
 	Restore(context.Context, io.Reader, ed25519.PublicKey, lxcportable.Manifest, lxcportable.Destination, lxcportable.Mapping) error
 	ReviewLAN(context.Context, io.Reader, ed25519.PublicKey, lxcportable.Manifest, lxcportable.LANChange) (lxcportable.LANReview, error)
@@ -52,20 +54,26 @@ type request struct {
 	UID           uint32 `json:"uidBase,omitempty"`
 	GID           uint32 `json:"gidBase,omitempty"`
 
-	LAN *lanPlan `json:"lan,omitempty"`
+	LAN               *lanPlan       `json:"lan,omitempty"`
+	OperatorSourceLAN *guest.Network `json:"operatorSourceLAN,omitempty"`
 }
+type archiveRecord struct {
+	Manifest    lxcportable.Manifest        `json:"manifest"`
+	Artifact    string                      `json:"artifactSHA256"`
+	Size        int64                       `json:"artifactBytes"`
+	SourceFiles *lxcportable.LANFileDigests `json:"sourceFiles,omitempty"`
+}
+
 type review struct {
-	Request  request              `json:"request"`
-	Local    string               `json:"localBinding"`
-	Source   string               `json:"sourceObservation,omitempty"`
-	Receiver string               `json:"receiver,omitempty"`
-	Manifest lxcportable.Manifest `json:"manifest"`
-	Artifact string               `json:"artifactSHA256"`
-	Size     int64                `json:"artifactBytes"`
-	Nonce    string               `json:"nonce"`
-	Created  int64                `json:"created"`
-	Expires  int64                `json:"expires"`
-	Derived  *lanEvidence         `json:"unsignedLAN,omitempty"`
+	Request  request `json:"request"`
+	Local    string  `json:"localBinding"`
+	Source   string  `json:"sourceObservation,omitempty"`
+	Receiver string  `json:"receiver,omitempty"`
+	archiveRecord
+	Nonce   string       `json:"nonce"`
+	Created int64        `json:"created"`
+	Expires int64        `json:"expires"`
+	Derived *lanEvidence `json:"unsignedLAN,omitempty"`
 }
 type receipt struct {
 	Result    string `json:"result"`
@@ -93,15 +101,25 @@ func hexValue(s string, n int) bool {
 	_, err := hex.DecodeString(s)
 	return err == nil
 }
+func (r request) exporting() bool {
+	return r.Action == "export" || r.Action == "export-lan"
+}
+
 func (r request) valid(verb string) bool {
-	lan := r.Action == "restore-lan"
-	if (lan && (r.Version != 2 || r.LAN == nil)) || (!lan && (r.Version != 1 || r.LAN != nil)) ||
+	version := 1
+	switch r.Action {
+	case "restore-lan":
+		version = 2
+	case "export-lan":
+		version = 3
+	}
+	if r.Version != version || (r.LAN != nil) != (version == 2) || (r.OperatorSourceLAN != nil) != (version == 3) ||
 		!hexValue(r.Ticket, 32) || !hexValue(r.Host, 64) || !hexValue(r.Signer, 64) || !hexValue(r.SourceID, 32) ||
 		r.Limit < 1024 || r.Limit > maxTar || r.Limit%512 != 0 {
 		return false
 	}
-	if r.Action == "export" {
-		return (verb == "review-export" || verb == "export") && r.SourceBinding == "" && r.Revision == 0 && r.Rootfs == "" && r.Artifact == "" && r.UID == 0 && r.GID == 0
+	if r.exporting() {
+		return (verb == "review-"+r.Action || verb == r.Action) && r.SourceBinding == "" && r.Revision == 0 && r.Rootfs == "" && r.Artifact == "" && r.UID == 0 && r.GID == 0
 	}
 	if !hexValue(r.SourceBinding, 64) || !hexValue(r.Rootfs, 64) || !hexValue(r.Artifact, 64) || r.Revision < 2 || r.Revision%2 != 0 {
 		return false
@@ -113,7 +131,7 @@ func (r request) valid(verb string) bool {
 	if !valid(r.UID) || !valid(r.GID) {
 		return false
 	}
-	if lan {
+	if r.Action == "restore-lan" {
 		return verb == "preview-lan" || verb == "review-lan" || verb == "restore-lan"
 	}
 	return r.Action == "restore" && (verb == "verify" || verb == "restore")

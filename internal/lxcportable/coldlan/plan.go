@@ -52,11 +52,11 @@ func Preview(r0 ColdCopy, reviewedTarget guest.Network) (Proposal, error) {
 		r0.ExpectedSHA256 == ([sha256.Size]byte{}) || sha256.Sum256([]byte(r0.Network)) != r0.ExpectedSHA256 {
 		return Proposal{}, ErrSource
 	}
-	old, dhcp, err := staticPair(r0.Source)
+	old, dhcp, err := StaticPair(r0.Source)
 	if err != nil || old != r0.Network || dhcp != r0.DHCP {
 		return Proposal{}, ErrLayout
 	}
-	next, nextDHCP, err := staticPair(reviewedTarget)
+	next, nextDHCP, err := StaticPair(reviewedTarget)
 	if err != nil {
 		return Proposal{}, ErrTarget
 	}
@@ -76,9 +76,9 @@ func Preview(r0 ColdCopy, reviewedTarget guest.Network) (Proposal, error) {
 	}, nil
 }
 
-// Limit inputs before calling the same validator and renderer used by the
+// StaticPair bounds inputs before calling the same validator and renderer used by the
 // detached NIC check. Neither DHCP client mode nor an implied DNS is allowed.
-func staticPair(n guest.Network) (string, string, error) {
+func StaticPair(n guest.Network) (string, string, error) {
 	if n.AddressMode != "static" || len(n.MAC) != 17 || len(n.Address) > 18 ||
 		len(n.Gateway) > 15 || len(n.DNS) < 1 || len(n.DNS) > 3 {
 		return "", "", ErrLayout

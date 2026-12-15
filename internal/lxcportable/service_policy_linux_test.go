@@ -3,6 +3,7 @@ package lxcportable
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -136,8 +137,9 @@ func checkServiceModel(files map[string]string, down []string, video, sync strin
 func TestServicePolicyNativeColdCopy(t *testing.T) {
 	x := fixture(t)
 	lab, source := serviceFixture(t)
-	// Synthetic S record: this pin exists before export, not from R0.
-	sourcePin := sha256.Sum256([]byte(source[lanPath]))
+	// Independent synthetic S oracle. The migration must use the actual
+	// source-side measurement, not a pin calculated from the receiver.
+	wantPin := sha256.Sum256([]byte(source[lanPath]))
 	writeServiceFiles(t, x.src.root, source)
 	must(t, checkServiceModel(readServiceFiles(t, x.src.root), nil, "M1", "F1"))
 
@@ -145,7 +147,20 @@ func TestServicePolicyNativeColdCopy(t *testing.T) {
 	host, err := json.Marshal(lab.Source)
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(filepath.Dir(x.src.root), "config"), host, 0600))
-	m, wire := x.export(t)
+	var output bytes.Buffer
+	m, files, err := x.store.exportLAN(t.Context(), x.src, sampleID, x.key, &output, lab.Source.Network, x.local, privateRoot)
+	must(t, err)
+	wire := output.Bytes()
+	var sourcePin [sha256.Size]byte
+	_, err = hex.Decode(sourcePin[:], []byte(files.Network))
+	must(t, err)
+	if sourcePin != wantPin || files.DHCP != fmt.Sprintf("%x", sha256.Sum256([]byte(source[dhcpPath]))) {
+		t.Fatal("source evidence not bound to both files")
+	}
+	plain, original := x.export(t)
+	if plain != m || !bytes.Equal(original, wire) {
+		t.Fatal("capturing LAN evidence changed the v1 signed stream")
+	}
 	if bytes.Contains(wire, []byte(lab.Source.Bridge)) || bytes.Contains(wire, []byte(lab.Source.MAC)) {
 		t.Fatal("host-side NIC data leaked into native root archive")
 	}

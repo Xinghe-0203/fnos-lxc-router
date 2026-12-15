@@ -149,15 +149,14 @@ func (c *controller) CheckPrepared(ctx context.Context, d string, uid, gid uint3
 // portable scanner/writer has separate, unprivileged round-trip fixtures.
 type model struct {
 	lxcportable.Store
-	t       *testing.T
-	payload string
+	*fixture
 }
 
 func (s model) Export(ctx context.Context, src lxcportable.Source, id string, key ed25519.PrivateKey, out io.Writer) (lxcportable.Manifest, error) {
 	var m lxcportable.Manifest
 	err := src.WithStoppedIdentity(ctx, id, func(_ string, _ [32]byte, _ uint64) error {
 		var wire []byte
-		m, wire = packet(s.t, key, s.payload)
+		m, wire = packet(s.t, key, s.payload, s.sourcePair...)
 		_, err := out.Write(wire)
 		return err
 	})
@@ -172,16 +171,18 @@ func (s model) Restore(ctx context.Context, in io.Reader, key ed25519.PublicKey,
 }
 
 type fixture struct {
-	t           *testing.T
-	dir         string
-	req         request
-	controller  *controller
-	key         ed25519.PrivateKey
-	pub         ed25519.PublicKey
-	wire        []byte
-	now         time.Time
-	realRestore bool
-	payload     string
+	t              *testing.T
+	dir            string
+	req            request
+	controller     *controller
+	key            ed25519.PrivateKey
+	pub            ed25519.PublicKey
+	wire           []byte
+	now            time.Time
+	realRestore    bool
+	payload        string
+	sourcePair     [][2]string
+	badMeasurement bool
 }
 
 func (x *fixture) path(leaf string) string { return filepath.Join(x.dir, leaf) }
@@ -218,7 +219,7 @@ func (x *fixture) do(verb string) error {
 		if x.realRestore {
 			return s
 		}
-		return model{s, x.t, x.payload}
+		return model{s, x}
 	}, func() time.Time { return x.now })
 }
 func base(t *testing.T, action string, lan ...[2]string) *fixture {
@@ -227,7 +228,7 @@ func base(t *testing.T, action string, lan ...[2]string) *fixture {
 	must(t, os.Chmod(dir, 0700))
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	must(t, err)
-	x := &fixture{t: t, dir: dir, key: key, pub: pub, now: time.Unix(1800000000, 0), payload: "DISTRIB_ID='fixture'\n"}
+	x := &fixture{t: t, dir: dir, key: key, pub: pub, sourcePair: lan, now: time.Unix(1800000000, 0), payload: "DISTRIB_ID='fixture'\n"}
 	x.controller = &controller{e: lxclocal.Evidence{Status: lxclocal.Status{ID: sourceID, State: "stopped", Identity: sha256.Sum256([]byte("fake identity")), Revision: 2}, NoNIC: true}, location: sha256.Sum256([]byte("fake receiver"))}
 	must(t, os.Mkdir(x.path("spool"), 0700))
 	must(t, os.WriteFile(x.path(".lock"), nil, 0600))

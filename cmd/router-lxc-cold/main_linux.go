@@ -20,7 +20,7 @@ import (
 
 const (
 	ledger = "/var/lib/fnos-router-lxc-cold"
-	help   = "router-lxc-cold review-export | export | verify | restore | preview-lan | review-lan | restore-lan\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，恢复仅生成隔离磁盘。"
+	help   = "router-lxc-cold review-export | export | review-export-lan | export-lan | verify | restore | preview-lan | review-lan | restore-lan\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，恢复仅生成隔离磁盘。"
 )
 
 var (
@@ -36,7 +36,7 @@ func main() {
 	if err := execute(os.Args[1:]); err != nil {
 		// Never reflect arguments, helper errors, paths, IDs, keys or history.
 		message := denied
-		for _, fixed := range []error{pending, missingLANPin, unsupportedLAN, unavailableLAN} {
+		for _, fixed := range []error{pending, missingLANPin, unsupportedLAN, unavailableLAN, unsupportedSourceLAN} {
 			if errors.Is(err, fixed) {
 				message = fixed
 				break
@@ -57,7 +57,7 @@ func known(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "review-export", "export", "verify", "restore", "preview-lan", "review-lan", "restore-lan":
+	case "review-export", "export", "review-export-lan", "export-lan", "verify", "restore", "preview-lan", "review-lan", "restore-lan":
 		return true
 	}
 	return false

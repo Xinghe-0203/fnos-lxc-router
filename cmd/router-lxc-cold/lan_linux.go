@@ -12,9 +12,10 @@ import (
 )
 
 var (
-	missingLANPin  = errors.New("缺少有效的源端 network 单文件 SHA-256。整盘摘要不能替代；未独立留存时只能原样隔离恢复。")
-	unsupportedLAN = errors.New("不支持此次静态 LAN 变更。请复核旧参数、源端摘要、规范 network/dhcp 模板及目标参数；未提交。")
-	unavailableLAN = errors.New("未确认新盘暂存条件、空闲映射或目标位置，未开始提交。")
+	unsupportedSourceLAN = errors.New("未核实源端规范静态 network、dhcp 与旧参数，本次未提交。自定义配置请用新票号按版本 1 原样导出。")
+	missingLANPin        = errors.New("缺少有效的源端 network 单文件 SHA-256。整盘摘要不能替代；未独立留存时只能原样隔离恢复。")
+	unsupportedLAN       = errors.New("不支持此次静态 LAN 变更。请复核旧参数、源端摘要、规范 network/dhcp 模板及目标参数；未提交。")
+	unavailableLAN       = errors.New("未确认新盘暂存条件、空闲映射或目标位置，未开始提交。")
 )
 
 // v2 is a separate, narrowly scoped action. The file hash MUST come from
@@ -106,4 +107,18 @@ func (j *job) destination() string {
 		return j.derived.UnsignedRootfsSHA256
 	}
 	return j.plan.Request.Rootfs
+}
+
+// Cross-check the measured digests; never manufacture a missing source
+// measurement from the request. The MAC is part of the approved operator
+// record, not an observable field of either guest file.
+func (r request) matchesSourceFiles(files *lxcportable.LANFileDigests) bool {
+	if r.Action != "export-lan" {
+		return files == nil
+	}
+	if r.OperatorSourceLAN == nil || files == nil {
+		return false
+	}
+	network, dhcp, err := coldlan.StaticPair(*r.OperatorSourceLAN)
+	return err == nil && files.Network == sum([]byte(network)) && files.DHCP == sum([]byte(dhcp))
 }

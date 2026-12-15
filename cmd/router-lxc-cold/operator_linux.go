@@ -15,6 +15,7 @@ import (
 
 	"fnos-router/internal/lxclocal"
 	"fnos-router/internal/lxcportable"
+	"fnos-router/internal/lxcportable/coldlan"
 )
 
 type job struct {
@@ -58,12 +59,19 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 			return denied
 		}
 	}
-	commit := verb == "export" || verb == "restore" || verb == "restore-lan"
+	commit := verb == "export" || verb == "export-lan" || verb == "restore" || verb == "restore-lan"
 	if !commit && (!v.absent(t+".review") || !v.absent(t+".allow")) {
 		return denied
 	}
-	if verb == "restore-lan" && (v.absent(t+".review") || v.absent(t+".allow")) {
+	if (verb == "restore-lan" || verb == "export-lan") && (v.absent(t+".review") || v.absent(t+".allow")) {
 		return denied
+	}
+	if r.Action == "export-lan" {
+		// Reject malformed source parameters before touching key material
+		// or consulting the controller. Only the locked scan measures files.
+		if _, _, err := coldlan.StaticPair(*r.OperatorSourceLAN); err != nil {
+			return unsupportedSourceLAN
+		}
 	}
 	var change lxcportable.LANChange
 	if r.Action == "restore-lan" {
@@ -85,7 +93,7 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 		return denied
 	}
 	j := job{v: v, client: c, codec: codec(r.Limit), now: now, pin: pub, plan: review{Request: r}, change: change}
-	if r.Action == "export" {
+	if r.exporting() {
 		j.signer, err = secret(v, pub)
 		if err != nil {
 			return denied
@@ -148,12 +156,11 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 	if commit {
 		return j.confirm(ctx)
 	}
-	if r.Action == "export" {
-		m, hash, n, err := j.capture(ctx, io.Discard)
+	if r.exporting() {
+		j.plan.archiveRecord, err = j.capture(ctx, io.Discard)
 		if err != nil {
-			return denied
+			return err
 		}
-		j.plan.Manifest, j.plan.Artifact, j.plan.Size = m, hash, n
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -187,17 +194,17 @@ func (j *job) confirm(ctx context.Context) error {
 		return denied
 	}
 	j.plan.Nonce, j.plan.Created, j.plan.Expires = prior.Nonce, prior.Created, prior.Expires
-	if r.Action == "export" {
-		if prior.Manifest.SourceID != r.SourceID || prior.Manifest.Revision != j.evidence.Revision ||
+	if r.exporting() {
+		if !r.matchesSourceFiles(prior.SourceFiles) || prior.Manifest.SourceID != r.SourceID || prior.Manifest.Revision != j.evidence.Revision ||
 			!hexValue(prior.Artifact, 64) || prior.Size <= 0 || prior.Size > r.Limit+maxFrame {
 			return denied
 		}
 		// The second export must reproduce these exact bytes. Nothing
 		// receives the final filename until the independent readback agrees.
-		j.plan.Manifest, j.plan.Artifact, j.plan.Size = prior.Manifest, prior.Artifact, prior.Size
+		j.plan.archiveRecord = prior.archiveRecord
 	}
-	// Compare the entire canonical record, including any v2 nested values,
-	// to fresh data. Never take a target, preview or digest from the approval.
+	// Compare the entire canonical record, including nested fields.
+	// Receiver data is fresh here; exports remeasure the archive in publish.
 	if !bytes.Equal(b, encode(j.plan)) || !j.ready(ctx) || !j.v.absent(".pending") {
 		return denied
 	}
@@ -217,11 +224,14 @@ func (j *job) confirm(ctx context.Context) error {
 	}
 	out := receipt{Review: prior, Approved: approved}
 	switch r.Action {
-	case "export":
+	case "export", "export-lan":
 		if j.publish(ctx) != nil {
 			return pending
 		}
 		out.Result = "exported"
+		if r.Action == "export-lan" {
+			out.Result = "exported-with-lan-evidence"
+		}
 	case "restore", "restore-lan":
 		id, err := j.prepare(ctx)
 		if err != nil {
@@ -258,16 +268,30 @@ func (w *measured) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
-func (j *job) capture(ctx context.Context, dst io.Writer) (lxcportable.Manifest, string, int64, error) {
+func (j *job) capture(ctx context.Context, dst io.Writer) (archiveRecord, error) {
 	h := sha256.New()
 	out := &measured{to: io.MultiWriter(dst, h)}
 	s := &pinnedSource{native: j.client, observed: j.evidence, ready: func() bool { return j.ready(ctx) }}
-	m, err := j.codec.Export(ctx, s, j.plan.Request.SourceID, j.signer, out)
-	if err != nil || !s.used || !j.ready(ctx) || m.SourceID != j.evidence.ID || m.Revision != j.evidence.Revision ||
-		!hexValue(m.SourceBinding, 64) || !hexValue(m.SHA256, 64) || out.size <= m.TarBytes || out.size > j.plan.Request.Limit+maxFrame {
-		return lxcportable.Manifest{}, "", 0, denied
+	r := j.plan.Request
+	var a archiveRecord
+	var err error
+	if r.Action == "export-lan" {
+		var files lxcportable.LANFileDigests
+		a.Manifest, files, err = j.codec.ExportLAN(ctx, s, r.SourceID, j.signer, out, *r.OperatorSourceLAN)
+		if errors.Is(err, coldlan.ErrSource) || errors.Is(err, coldlan.ErrLayout) {
+			return archiveRecord{}, unsupportedSourceLAN
+		}
+		a.SourceFiles = &files
+	} else {
+		a.Manifest, err = j.codec.Export(ctx, s, r.SourceID, j.signer, out)
 	}
-	return m, hex.EncodeToString(h.Sum(nil)), out.size, nil
+	m := a.Manifest
+	if err != nil || !r.matchesSourceFiles(a.SourceFiles) || !s.used || !j.ready(ctx) || m.SourceID != j.evidence.ID || m.Revision != j.evidence.Revision ||
+		!hexValue(m.SourceBinding, 64) || !hexValue(m.SHA256, 64) || out.size <= m.TarBytes || out.size > j.plan.Request.Limit+maxFrame {
+		return archiveRecord{}, denied
+	}
+	a.Artifact, a.Size = hex.EncodeToString(h.Sum(nil)), out.size
+	return a, nil
 }
 
 // The pinned descriptor must reach EOF at the expected SHA-256. In restore,
@@ -309,10 +333,13 @@ func (j *job) publish(ctx context.Context) error {
 			out.Close()
 		}
 	}()
-	m, h, n, err := j.capture(ctx, out)
-	if err != nil || m != j.plan.Manifest || h != j.plan.Artifact || n != j.plan.Size || out.Sync() != nil {
+	// Capture again under the stopped-source lock. Compare the full v1
+	// manifest, stream digest, size and any measured source file hashes.
+	gotArchive, err := j.capture(ctx, out)
+	if err != nil || !bytes.Equal(encode(gotArchive), encode(j.plan.archiveRecord)) || out.Sync() != nil {
 		return denied
 	}
+	m, h, n := gotArchive.Manifest, gotArchive.Artifact, gotArchive.Size
 	st, err := out.Stat()
 	if err != nil || st.Size() != n || !private(out, st, 0400) {
 		return denied

@@ -264,8 +264,14 @@ func TestLANRejectAuthenticCustomOrAliasedInputs(t *testing.T) {
 			case "executable":
 				must(t, os.Chmod(n, 0700))
 			}
+			var out bytes.Buffer
+			measured, files, err := x.store.exportLAN(t.Context(), x.src, sampleID, x.key, &out, c.Source, x.local, privateRoot)
+			if err == nil || measured != (Manifest{}) || files != (LANFileDigests{}) || out.Len() != 0 {
+				t.Fatal("unsupported pair produced a source measurement or archive")
+			}
+			// Ordinary v1 export and exact verification still work.
 			m, wire := x.export(t)
-			_, err := x.store.Verify(t.Context(), bytes.NewReader(wire), x.pub)
+			_, err = x.store.Verify(t.Context(), bytes.NewReader(wire), x.pub)
 			must(t, err)
 			r, err := x.store.ReviewLAN(t.Context(), bytes.NewReader(wire), x.pub, m, c)
 			if err == nil || r != (LANReview{}) || x.dst.calls != 0 {
@@ -406,4 +412,66 @@ func TestLANReviewSnapshotsAndBounds(t *testing.T) {
 	}
 	noFiles(t, x.dst.private)
 	noFiles(t, x.store.Dir)
+}
+
+func TestExportLANOnlyAfterCompleteStoppedCapture(t *testing.T) {
+	for _, name := range []string{"stale-ip", "stale-mask", "stale-gateway", "dns-order", "dhcp", "invalid-mac", "busy", "after-failure", "omit", "duplicate", "owner", "live", "short-output", "cancel", "unshifted"} {
+		t.Run(name, func(t *testing.T) {
+			x, change := lanFixture(t)
+			n := change.Source
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var b bytes.Buffer
+			var out io.Writer = &b
+			switch name {
+			case "stale-ip":
+				n.Address = "10.91.1.10/24"
+			case "stale-mask":
+				n.Address = "10.91.1.9/25"
+			case "stale-gateway":
+				n.Gateway = "10.91.1.2"
+			case "dns-order":
+				n.DNS = []string{"10.91.1.1", "10.91.1.2"}
+				network, _, err := guest.InitialLAN(n)
+				must(t, err)
+				must(t, os.WriteFile(filepath.Join(x.src.root, networkFile), []byte(network), 0600))
+				slices.Reverse(n.DNS)
+			case "dhcp":
+				n = guest.Network{AddressMode: "dhcp", MAC: n.MAC}
+			case "invalid-mac":
+				n.MAC = ""
+			case "busy":
+				x.src.busy = true
+			case "after-failure":
+				x.src.afterFailure = true
+			case "omit":
+				x.src.omit = true
+			case "duplicate":
+				x.src.duplicate = true
+			case "owner":
+				x.src.wrongOwner = true
+			case "live":
+				x.src.liveRevision = true
+			case "short-output":
+				out = shortWriter{}
+			case "cancel":
+				cancel()
+			}
+			var m Manifest
+			var files LANFileDigests
+			var err error
+			if name == "unshifted" {
+				m, files, err = x.store.ExportLAN(ctx, x.src, sampleID, x.key, out, n)
+			} else {
+				m, files, err = x.store.exportLAN(ctx, x.src, sampleID, x.key, out, n, x.local, privateRoot)
+			}
+			if err == nil || m != (Manifest{}) || files != (LANFileDigests{}) || b.Len() != 0 {
+				t.Fatal("incomplete or mismatched source produced evidence", err)
+			}
+			if name == "short-output" && !errors.Is(err, io.ErrShortWrite) {
+				t.Fatal("did not reach output failure", err)
+			}
+			noFiles(t, x.store.Dir)
+		})
+	}
 }

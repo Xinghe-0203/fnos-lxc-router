@@ -199,6 +199,10 @@ func checkedMapping(m Mapping) error {
 }
 
 func (s Store) export(ctx context.Context, source Source, id string, key ed25519.PrivateKey, dst io.Writer, checkMapping func(Mapping) error, policy diskPolicy) (Manifest, error) {
+	return s.exportObserved(ctx, source, id, key, dst, checkMapping, policy, nil)
+}
+
+func (s Store) exportObserved(ctx context.Context, source Source, id string, key ed25519.PrivateKey, dst io.Writer, checkMapping func(Mapping) error, policy diskPolicy, lan *sourceLANCheck) (Manifest, error) {
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
@@ -226,6 +230,11 @@ func (s Store) export(ctx context.Context, source Source, id string, key ed25519
 		binding := sha256.Sum256(append([]byte(magic+"source\x00"+id+"\x00"), identity[:]...))
 		base := Manifest{SourceID: id, SourceBinding: hex.EncodeToString(binding[:]), Revision: revision, Arch: runtime.GOARCH}
 		m, status = writeTree(ctx, root, base, s.limit(), tmp, checkMapping, policy)
+		if status == nil && lan != nil {
+			// Validate exactly the spool bound to this stopped-source scan,
+			// before releasing the lock. Never reopen a guest or incoming path.
+			status = readTree(ctx, tmp, m, lan)
+		}
 		return status
 	})
 	if err != nil {
