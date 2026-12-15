@@ -232,28 +232,32 @@ func checkManager(ctx context.Context, t http.RoundTripper, key []byte, visible 
 		time.Since(status.ObservedAt) < 0 || time.Since(status.ObservedAt) >= 30*time.Second {
 		return false, errors.New("package_mode_or_status_unverified")
 	}
-	required := map[string]bool{"lxc-start": true, "lxc-stop": true, "lxc-info": true, "lxc-attach": true, "userns": true, "netns": true, "cgroup2": true}
-	incusHidden := false
-	seen := map[string]bool{}
+	checks := make(map[string]lxcprobe.Check)
 	for _, c := range status.Report.Checks {
-		if seen[c.ID] || c.ID == "" || c.ID == "probe" || (c.Status != "available" && c.Status != "missing" && c.Status != "unknown") || c.OK != (c.Status == "available") || !c.Optional && !c.OK && status.Report.Ready {
+		if _, duplicate := checks[c.ID]; duplicate || c.ID == "" || c.ID == "probe" ||
+			(c.Status != "available" && c.Status != "missing" && c.Status != "unknown") ||
+			c.OK != (c.Status == "available") || !c.Optional && !c.OK && status.Report.Ready {
 			return false, errors.New("inconsistent_host_checks")
 		}
-		seen[c.ID] = true
-		if c.ID == "incus-api" {
-			incusHidden = c.Optional && !c.OK && c.Status == "unknown"
-		}
-		if !c.Optional && c.OK {
-			delete(required, c.ID)
+		checks[c.ID] = c
+	}
+	if status.Report.Arch != "amd64" || status.Report.Backend != "lxc" || !checks["incus-client"].Optional ||
+		!checks["incus-api"].Optional || checks["incus-api"].Status != "unknown" {
+		return false, errors.New("native_prerequisites_unconfirmed")
+	}
+	for _, id := range []string{"lxc-start", "lxc-stop", "lxc-info", "lxc-attach", "userns", "netns", "cgroup2"} {
+		if c := checks[id]; !c.OK || c.Optional {
+			return false, errors.New("native_prerequisites_unconfirmed")
 		}
 	}
-	for _, id := range []string{"ovs", "tun", "veth", "nf_tables", "nft_tproxy", "nft_socket"} {
-		if !seen[id] {
+	// An isolated guest does not need forwarding. The FPK must still report
+	// every network and Firewall4 check as mandatory: unknown/missing with
+	// ready=false is evidence, but an omitted or downgraded check is not.
+	for _, id := range []string{"ovs", "tun", "veth", "nf_tables", "nft_tproxy", "nft_socket",
+		"nf_tables_inet", "ip_multiple_tables", "nf_conntrack", "nft_ct", "nf_nat", "nft_chain_nat", "nft_redir", "nft_fib_inet"} {
+		if c, ok := checks[id]; !ok || c.Optional {
 			return false, errors.New("incomplete_host_checks")
 		}
-	}
-	if len(required) != 0 || !incusHidden || status.Report.Arch != "amd64" || status.Report.Backend != "lxc" {
-		return false, errors.New("native_prerequisites_unconfirmed")
 	}
 	var i struct {
 		Runtime, ReviewProtocol, InstanceControl string

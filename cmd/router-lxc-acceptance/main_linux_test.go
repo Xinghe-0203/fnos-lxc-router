@@ -103,8 +103,15 @@ type stub func(*http.Request) (*http.Response, error)
 func (f stub) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestProbeIsReadOnlyAndCannotAssumeReadiness(t *testing.T) {
-	for _, mode := range []string{"off", "open", "missing-auth", "key-only", "partial-report", "wrong-key", "echo", "network-error", "incus", "missing-tool",
-		"plain", "missing-protocol", "stale", "demo", "wrong-switch", "busy", "stale-guest", "incomplete", "direct-control", "unexpected-probe"} {
+	network := []string{"ovs", "tun", "veth", "nf_tables", "nft_tproxy", "nft_socket",
+		"nf_tables_inet", "ip_multiple_tables", "nf_conntrack", "nft_ct", "nf_nat", "nft_chain_nat", "nft_redir", "nft_fib_inet"}
+	modes := []string{"off", "open", "ready", "known-missing", "missing-auth", "key-only", "partial-report", "wrong-key", "echo", "network-error", "incus", "missing-tool",
+		"plain", "missing-protocol", "stale", "demo", "wrong-switch", "busy", "stale-guest", "incomplete", "direct-control", "unexpected-probe",
+		"missing-client-check", "duplicate", "legacy-report"}
+	for _, id := range network {
+		modes = append(modes, "omit/"+id, "optional/"+id)
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			rt := stub(func(r *http.Request) (*http.Response, error) {
@@ -138,17 +145,34 @@ func TestProbeIsReadOnlyAndCannotAssumeReadiness(t *testing.T) {
 					if mode == "stale" {
 						when = when.Add(-31 * time.Second)
 					}
-					checks := []lxcprobe.Check{{ID: "incus-api", Optional: true, Status: "unknown"}, {ID: "ovs", Status: "unknown"}}
+					checks := []lxcprobe.Check{{ID: "incus-api", Optional: true, Status: "unknown"}}
+					if mode != "missing-client-check" {
+						checks = append(checks, lxcprobe.Check{ID: "incus-client", Optional: true, Status: "missing"})
+					}
 					for _, id := range []string{"lxc-start", "lxc-info", "lxc-stop", "lxc-attach", "userns", "netns", "cgroup2"} {
 						if mode == "missing-tool" && id == "lxc-info" {
 							continue
 						}
 						checks = append(checks, lxcprobe.Check{ID: id, Status: "available", OK: true})
 					}
-					if mode != "partial-report" {
-						for _, id := range []string{"tun", "veth", "nf_tables", "nft_tproxy", "nft_socket"} {
-							checks = append(checks, lxcprobe.Check{ID: id, Status: "unknown"})
+					positive := mode == "ready" || mode == "legacy-report" || strings.HasPrefix(mode, "omit/") || strings.HasPrefix(mode, "optional/")
+					for _, id := range network {
+						if mode == "legacy-report" && id == "nf_tables_inet" {
+							break // Earlier reports ended before Firewall4.
 						}
+						if mode == "partial-report" || mode == "omit/"+id {
+							continue
+						}
+						c := lxcprobe.Check{ID: id, Status: "available", OK: true, Optional: mode == "optional/"+id}
+						if mode == "known-missing" && id == "nft_ct" {
+							c.Status, c.OK = "missing", false
+						} else if !positive && mode != "known-missing" {
+							c.Status, c.OK = "unknown", false
+						}
+						checks = append(checks, c)
+					}
+					if mode == "duplicate" {
+						checks = append(checks, checks[len(checks)-1])
 					}
 					if mode == "incus" {
 						checks[0].OK = true
@@ -161,7 +185,7 @@ func TestProbeIsReadOnlyAndCannotAssumeReadiness(t *testing.T) {
 						checks[1].Detail = fakeKey
 					}
 					value = map[string]any{"demo": mode == "demo", "live": false, "runtime": "lxc", "observedAt": when,
-						"report": lxcprobe.Report{Arch: "amd64", Backend: "lxc", Ready: mode == "incomplete", Checks: checks}}
+						"report": lxcprobe.Report{Arch: "amd64", Backend: "lxc", Ready: positive || mode == "incomplete", Checks: checks}}
 				case path == "instances":
 					i := map[string]any{"runtime": "lxc", "reviewProtocol": "local-once/v1", "instanceControl": "unavailable",
 						"instances": []string{}, "guest": map[string]string{"source": "none", "state": "unknown"}}
@@ -197,8 +221,8 @@ func TestProbeIsReadOnlyAndCannotAssumeReadiness(t *testing.T) {
 				return &http.Response{StatusCode: code, Header: headers, Body: io.NopCloser(bytes.NewReader(b))}, nil
 			})
 			ready, err := checkManager(t.Context(), rt, []byte(fakeKey), mode == "open")
-			good := mode == "open" || mode == "off"
-			if (err == nil) != good || ready || good && calls != 18 || err != nil && strings.Contains(err.Error(), fakeKey) {
+			good := mode == "open" || mode == "off" || mode == "ready" || mode == "known-missing"
+			if (err == nil) != good || ready != (mode == "ready") || good && calls != 18 || err != nil && strings.Contains(err.Error(), fakeKey) {
 				t.Fatalf("wrong probe result (%d requests)", calls)
 			}
 		})
