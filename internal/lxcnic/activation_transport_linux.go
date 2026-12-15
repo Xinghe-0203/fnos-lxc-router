@@ -54,57 +54,208 @@ func databasePeer(c *net.UnixConn) (int32, error) {
 	return cred.Pid, nil
 }
 
-func readLocalSwitch(ctx context.Context, p AccessPin) ([32]byte, error) {
-	var none [32]byte
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return none, ErrActivationTopology
+// Recheck both the protected socket and the kernel-reported peer before
+// writing and after reading. Inode numbers and a PID alone are reusable.
+type switchFile struct {
+	Device, Inode uint64
+	Changed       syscall.Timespec
+}
+
+type switchEndpoint struct {
+	Socket, Executable switchFile
+	PID                int32
+	Start, NetNS       uint64
+}
+
+func switchIdentity(st os.FileInfo) switchFile {
+	s := st.Sys().(*syscall.Stat_t)
+	return switchFile{uint64(s.Dev), s.Ino, s.Ctim}
+}
+
+func (p switchEndpoint) valid() bool {
+	return p.PID > 1 && p.Start != 0 && p.NetNS != 0 && p.Socket.Inode != 0 && p.Executable.Inode != 0
+}
+
+func switchStart(pid int32, stat string) uint64 {
+	end := strings.LastIndex(stat, ") ")
+	if pid <= 1 || end < 0 || !strings.HasPrefix(stat, strconv.Itoa(int(pid))+" (") {
+		return 0
 	}
-	id := hex.EncodeToString(nonce[:])
-	query, err := selectOnly(p, id)
-	if err != nil || ctx.Err() != nil {
-		return none, ErrActivationTopology
+	fields := strings.Fields(stat[end+2:])
+	if len(fields) < 20 || (fields[0] != "R" && fields[0] != "S" && fields[0] != "D") {
+		return 0
 	}
-	pinned, err := socketFile()
+	n, err := strconv.ParseUint(fields[19], 10, 64)
 	if err != nil {
-		return none, ErrActivationTopology
+		return 0
 	}
-	// Fixed local socket only. No TCP, manager connection, subscription,
-	// shell, locks, OVSDB writes, initialization or fallback.
+	return n
+}
+
+// This is a continuity check on a trusted host, not signature verification
+// of the installed OVS package. Reject a replaced or deleted executable.
+func switchProcess(pid int32) (switchFile, uint64, error) {
+	dir := "/proc/" + strconv.Itoa(int(pid))
+	birth := func() uint64 {
+		b, err := os.ReadFile(dir + "/stat")
+		if err != nil || len(b) > 4096 {
+			return 0
+		}
+		return switchStart(pid, string(b))
+	}
+	start := birth()
+	exe := dir + "/exe"
+	path, err := os.Readlink(exe)
+	if err != nil || !filepath.IsAbs(path) || filepath.Base(path) != "ovsdb-server" || start == 0 {
+		return switchFile{}, 0, ErrActivationTopology
+	}
+	st, err := os.Stat(exe)
+	named, e := os.Lstat(path)
+	if err != nil || e != nil || !os.SameFile(st, named) || !st.Mode().IsRegular() ||
+		st.Mode()&(os.ModeSetuid|os.ModeSetgid|0022) != 0 || st.Sys().(*syscall.Stat_t).Uid != 0 || birth() != start {
+		return switchFile{}, 0, ErrActivationTopology
+	}
+	return switchIdentity(st), start, nil
+}
+
+type switchDial func(context.Context) (net.Conn, func() (switchEndpoint, error), error)
+
+func openLocalSwitch(ctx context.Context) (net.Conn, func() (switchEndpoint, error), error) {
+	pinned, err := socketFile()
+	if err != nil || ctx.Err() != nil {
+		return nil, nil, ErrActivationTopology
+	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", activationSocket)
 	if err != nil {
-		return none, ErrActivationTopology
+		return nil, nil, ErrActivationTopology
+	}
+	c, ok := conn.(*net.UnixConn)
+	if !ok {
+		conn.Close()
+		return nil, nil, ErrActivationTopology
+	}
+	return c, func() (switchEndpoint, error) {
+		pid, err := databasePeer(c)
+		if err != nil {
+			return switchEndpoint{}, ErrActivationTopology
+		}
+		exe, born, err := switchProcess(pid)
+		if err != nil {
+			return switchEndpoint{}, ErrActivationTopology
+		}
+		// The cycle reader can run outside the original sample() call.
+		// Recheck the narrow host-namespace assumption on every read.
+		host, e1 := os.Stat("/proc/1/ns/net")
+		local, e2 := os.Stat("/proc/thread-self/ns/net")
+		remote, e3 := os.Stat("/proc/" + strconv.Itoa(int(pid)) + "/ns/net")
+		st, e := socketFile()
+		if e1 != nil || e2 != nil || e3 != nil || !os.SameFile(host, local) || !os.SameFile(host, remote) ||
+			e != nil || switchIdentity(st) != switchIdentity(pinned) {
+			return switchEndpoint{}, ErrActivationTopology
+		}
+		return switchEndpoint{switchIdentity(st), exe, pid, born, host.Sys().(*syscall.Stat_t).Ino}, nil
+	}, nil
+}
+
+// Only the two fixed SELECT forms can reach Write. No caller supplies wire
+// bytes, verb, table, columns, endpoint path, fallback or retry policy.
+type switchSelection struct {
+	preflight AccessPin
+	id        string
+	cycle     cycleSelection
+}
+
+func (open switchDial) read(ctx context.Context, q switchSelection, expected switchEndpoint) ([]byte, switchEndpoint, error) {
+	var none switchEndpoint
+	if ctx == nil || ctx.Err() != nil || open == nil {
+		return nil, none, ErrActivationTopology
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var query []byte
+	var err error
+	if q.cycle == (cycleSelection{}) && expected == none {
+		query, err = selectOnly(q.preflight, q.id)
+	} else if q.preflight == (AccessPin{}) && q.id == "" && expected.valid() {
+		query, err = q.cycle.encode()
+	} else {
+		return nil, none, ErrActivationTopology
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil, none, ErrActivationTopology
+	}
+	conn, peer, err := open(ctx)
+	if conn == nil {
+		return nil, none, ErrActivationTopology
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	deadline, _ := ctx.Deadline()
-	c, ok := conn.(*net.UnixConn)
-	if !ok || c.SetDeadline(deadline) != nil {
-		return none, ErrActivationTopology
+	if err != nil || peer == nil || conn.SetDeadline(deadline) != nil {
+		return nil, none, ErrActivationTopology
 	}
-	pid, err := databasePeer(c)
-	ready, e := socketFile()
-	if err != nil || e != nil || !os.SameFile(pinned, ready) || ctx.Err() != nil {
-		return none, ErrActivationTopology
+	before, err := peer()
+	if err != nil || !before.valid() || (expected != none && before != expected) || ctx.Err() != nil {
+		return nil, none, ErrActivationTopology
 	}
-	n, err := c.Write(query)
-	if err != nil || n != len(query) {
-		return none, ErrActivationTopology
+	n, err := conn.Write(query)
+	if err != nil || n != len(query) || ctx.Err() != nil {
+		return nil, none, ErrActivationTopology
 	}
-	state, err := readSwitchReply(c, id, p)
-	after, e := socketFile()
-	if err != nil || e != nil || !os.SameFile(pinned, after) || ctx.Err() != nil {
-		return none, ErrActivationTopology
+	raw, err := readSwitchFrame(conn)
+	after, e := peer()
+	if err != nil || e != nil || before != after || ctx.Err() != nil {
+		return nil, none, ErrActivationTopology
 	}
-	raw := pinned.Sys().(*syscall.Stat_t)
-	return digest(struct {
-		State         switchState
-		Device, Inode uint64
-		PID           int32
-	}{state, uint64(raw.Dev), raw.Ino, pid}), nil
+	return raw, before, nil
+}
+
+type switchObservation struct {
+	Pin      AccessPin
+	State    switchState
+	Endpoint switchEndpoint
+}
+
+func (open switchDial) preflight(ctx context.Context, p AccessPin) (switchObservation, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return switchObservation{}, ErrActivationTopology
+	}
+	id := hex.EncodeToString(nonce[:])
+	raw, peer, err := open.read(ctx, switchSelection{preflight: p, id: id}, switchEndpoint{})
+	if err != nil {
+		return switchObservation{}, err
+	}
+	state, err := verifySwitch(raw, id, p)
+	if err != nil || ctx.Err() != nil {
+		return switchObservation{}, ErrActivationTopology
+	}
+	return switchObservation{p, state, peer}, nil
+}
+
+// A separate read-only adapter for an isolated controller/supervisor. It
+// needs its own verified before-image; no published digest can substitute.
+// The application does not start a cycle or supply a mutation transport.
+func (open switchDial) observer(before switchObservation, intent portIntent) cycleReader {
+	if open == nil || !intent.valid() || before.State != intent.Before || before.Pin != intent.Pin || !before.Endpoint.valid() {
+		return nil
+	}
+	return func(ctx context.Context, q cycleSelection) ([]byte, error) {
+		if q.intent != intent {
+			return nil, ErrActivationTopology
+		}
+		raw, _, err := open.read(ctx, switchSelection{cycle: q}, before.Endpoint)
+		return raw, err
+	}
+}
+
+func readLocalSwitch(ctx context.Context, p AccessPin) ([32]byte, error) {
+	before, err := switchDial(openLocalSwitch).preflight(ctx, p)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return digest(before), nil
 }
 
 func kernelFields(m AccessMember, mtu int) map[string]string {

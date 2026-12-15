@@ -100,7 +100,7 @@ func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
 		f.seen[string(nonce[:])] = true
 		return cycleWitness{epoch, nonce, f.watch.ID, k, true, true, true, true}, nil
 	}
-	f.c.read = func(ctx context.Context, q string) ([]byte, error) {
+	f.c.read = func(ctx context.Context, q cycleSelection) ([]byte, error) {
 		event("read" + strconv.Itoa(int(f.stage)))
 		if ctx.Err() != nil {
 			t.Fatal("cancelled query")
@@ -160,10 +160,18 @@ func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
 
 // Build synthetic rows from the existing independent two-port fixture, not
 // from the implementation's cycleProjection. Check every read verb and key.
-func (f *cycleLab) snapshot(query string) []byte {
+func (f *cycleLab) snapshot(query cycleSelection) []byte {
 	t := f.t
 	t.Helper()
-	q, err := strictActivationObject([]byte(query))
+	raw, err := query.encode()
+	check(t, err)
+	return f.snapshotBytes(raw)
+}
+
+func (f *cycleLab) snapshotBytes(raw []byte) []byte {
+	t := f.t
+	t.Helper()
+	q, err := strictActivationObject(raw)
 	check(t, err)
 	id := q["id"].(string)
 	params := q["params"].([]any)
@@ -426,7 +434,7 @@ func TestIsolatedCycleRejectsSwitchDrift(t *testing.T) {
 		t.Run(tc.fault, func(t *testing.T) {
 			f := newCycleLab(t)
 			read := f.c.read
-			f.c.read = func(ctx context.Context, request string) ([]byte, error) {
+			f.c.read = func(ctx context.Context, request cycleSelection) ([]byte, error) {
 				raw, err := read(ctx, request)
 				if f.stage == tc.cut {
 					data, decodeErr := strictActivationObject(raw)

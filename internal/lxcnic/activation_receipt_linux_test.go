@@ -99,7 +99,7 @@ func TestInsertionArchiveRequiresBothPins(t *testing.T) {
 				}
 				return got, err
 			}
-			f.c.read = func(ctx context.Context, q string) ([]byte, error) {
+			f.c.read = func(ctx context.Context, q cycleSelection) ([]byte, error) {
 				if f.stage == cutInserted {
 					switch fault {
 					case "damage":

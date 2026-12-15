@@ -11,9 +11,16 @@ import (
 	"strconv"
 )
 
-// The cycle uses a separate observer. Never pass these requests to the
-// existing six-row preflight transport. One reply must cover the whole cut.
-type cycleReader func(context.Context, string) ([]byte, error)
+// The observer never accepts wire bytes, arbitrary operations or columns.
+// Each request is regenerated from the exact intent and insert ownership.
+type cycleSelection struct {
+	intent portIntent
+	cut    cycleCut
+	rows   ownedRows
+	id     string
+}
+
+type cycleReader func(context.Context, cycleSelection) ([]byte, error)
 
 type cycleCut uint8
 
@@ -100,17 +107,12 @@ func cycleRow(result any, want ovsOp, absent bool) (string, bool) {
 	return version, validOVSID(version) && reflect.DeepEqual(row, want)
 }
 
-func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut, rows ownedRows) (removalPin, error) {
-	var none removalPin
-	want, err := i.cycleProjection(cut, rows)
-	if err != nil || read == nil || ctx == nil || ctx.Err() != nil {
-		return none, ErrActivationTopology
+func (s cycleSelection) encode() ([]byte, error) {
+	i := s.intent
+	want, err := i.cycleProjection(s.cut, s.rows)
+	if err != nil || !validID(s.id) {
+		return nil, ErrActivationTopology
 	}
-	var nonce [16]byte
-	if _, err = rand.Read(nonce[:]); err != nil || nonce == [16]byte{} {
-		return none, ErrActivationTopology
-	}
-	id := hex.EncodeToString(nonce[:])
 	params := []any{"Open_vSwitch"}
 	for j, row := range want {
 		where := match("_uuid", row["_uuid"])
@@ -126,11 +128,21 @@ func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut,
 		}
 		params = append(params, readSelection{"select", accessTable(index), where, cols})
 	}
-	q, err := json.Marshal(ovsOp{"id": id, "method": "transact", "params": params})
-	if err != nil {
+	return json.Marshal(ovsOp{"id": s.id, "method": "transact", "params": params})
+}
+
+func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut, rows ownedRows) (removalPin, error) {
+	var none removalPin
+	want, err := i.cycleProjection(cut, rows)
+	if err != nil || read == nil || ctx == nil || ctx.Err() != nil {
 		return none, ErrActivationTopology
 	}
-	raw, err := read(ctx, string(q))
+	var nonce [16]byte
+	if _, err = rand.Read(nonce[:]); err != nil || nonce == [16]byte{} {
+		return none, ErrActivationTopology
+	}
+	id := hex.EncodeToString(nonce[:])
+	raw, err := read(ctx, cycleSelection{i, cut, rows, id})
 	if err != nil || ctx.Err() != nil {
 		return none, ErrActivationTopology
 	}

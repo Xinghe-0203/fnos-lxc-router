@@ -84,7 +84,7 @@ func TestSupervisedCycleChild(t *testing.T) {
 		}
 		return got, nil
 	}
-	f.c.read = func(ctx context.Context, s string) ([]byte, error) {
+	f.c.read = func(ctx context.Context, s cycleSelection) ([]byte, error) {
 		if f.stage == cutInserted && in.Fault != "ordinary" && in.Fault != "lost-ordinary" {
 			os.Exit(73)
 		}
@@ -216,7 +216,7 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				}
 				return w, nil
 			}
-			s.read = func(_ context.Context, query string) ([]byte, error) {
+			s.read = func(_ context.Context, query cycleSelection) ([]byte, error) {
 				raw := f.snapshot(query)
 				if fault == "drift" {
 					db, e := strictActivationObject(raw)

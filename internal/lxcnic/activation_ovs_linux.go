@@ -216,15 +216,23 @@ func verifySwitch(b []byte, id string, p AccessPin) (switchState, error) {
 
 // OVSDB uses a JSON stream, not HTTP. Read one bounded response to our
 // random ID; reject extra buffered content and never reuse the connection.
-func readSwitchReply(in io.Reader, id string, p AccessPin) (switchState, error) {
+func readSwitchFrame(in io.Reader) ([]byte, error) {
 	var raw json.RawMessage
 	d := json.NewDecoder(io.LimitReader(in, maxActivationReply+1))
 	if d.Decode(&raw) != nil || d.InputOffset() > maxActivationReply {
-		return switchState{}, ErrActivationTopology
+		return nil, ErrActivationTopology
 	}
 	extra, err := io.ReadAll(d.Buffered())
 	if err != nil || strings.TrimSpace(string(extra)) != "" {
-		return switchState{}, ErrActivationTopology
+		return nil, ErrActivationTopology
+	}
+	return raw, nil
+}
+
+func readSwitchReply(in io.Reader, id string, p AccessPin) (switchState, error) {
+	raw, err := readSwitchFrame(in)
+	if err != nil {
+		return switchState{}, err
 	}
 	return verifySwitch(raw, id, p)
 }
