@@ -58,7 +58,10 @@ type Snapshot struct {
 	Identity [32]byte
 	Revision uint64
 	State    string
-	binding  [32]byte // also binds the exact verb, local inputs and observed state
+	// Local-only disk receipt, never an instance ID or a ticket. Create
+	// requires an independent operator comparison; all other actions omit it.
+	PreparedIdentity [32]byte `json:"-"`
+	binding          [32]byte // also binds the exact verb, local inputs and observed state
 }
 type Status struct {
 	ID, State string
@@ -281,6 +284,9 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 		if err != nil || confirm != live || c.verify(ctx, r) != nil || ctx.Err() != nil || (op.Action == "stop" && !c.host.gone(s.pid)) {
 			return ErrPending
 		}
+		if op.Action == "create" && !c.createdFrom(ctx, r, expected.PreparedIdentity) {
+			return ErrPending
+		}
 		var stillPending struct {
 			Request Request
 			Prior   record
@@ -310,36 +316,20 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 	}
 	var r record
 	var pid int
-	var tree [32]byte
+	var tree, disk [32]byte
 	state := "bound"
 	if op.Action == "create" {
 		if !absent(c.meta(op.ID, ".json")) || !absent(c.dir(op.ID)) {
 			return checked{}, ErrOwnership
 		}
-		if c.available(ctx, op.Mapping, allocation{approved: op.RootfsSHA256}) != nil {
-			return checked{}, ErrOwnership
-		}
 		if err := c.host.ready(ctx, op.Action, op.Mapping); err != nil {
 			return checked{}, err
 		}
-		src := c.prep(op.RootfsSHA256)
-		if c.privateDir(src) != nil || c.readJSON(filepath.Join(src, "seal.json"), &r.Source) != nil ||
-			r.Source.Source != op.RootfsSHA256 || r.Source.Mapping != op.Mapping || !r.Source.valid() {
-			return checked{}, ErrOwnership
-		}
-		if parent, err := c.guestParent(op.Mapping, ""); err != nil || parent != r.Source.GuestParent {
-			return checked{}, ErrOwnership
-		}
-		var err error
-		tree, err = c.tree(ctx, filepath.Join(src, "rootfs"), op.Mapping, &r.Source)
+		p, source, err := c.preparedLocked(ctx, op.RootfsSHA256, op.Mapping)
 		if err != nil {
 			return checked{}, err
 		}
-		var current seal
-		if c.available(ctx, op.Mapping, allocation{approved: op.RootfsSHA256}) != nil ||
-			c.readJSON(filepath.Join(src, "seal.json"), &current) != nil || current != r.Source {
-			return checked{}, ErrChanged
-		}
+		r.Source, tree, disk = source, source.Tree, p.Identity
 		r.ID = op.ID
 		r.Revision = 1
 		state = "create-checked"
@@ -389,11 +379,12 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 		return checked{}, ctx.Err()
 	}
 	proof := hash(struct {
-		Op     Request
-		Record record
-		Tree   [32]byte
-	}{op, r, tree})
-	return checked{Snapshot{r.identity(), r.Revision, state, proof}, r, pid}, nil
+		Op         Request
+		Record     record
+		Tree, Disk [32]byte
+	}{op, r, tree, disk})
+	return checked{Snapshot{Identity: r.identity(), Revision: r.Revision, State: state,
+		PreparedIdentity: disk, binding: proof}, r, pid}, nil
 }
 
 func (s seal) valid() bool {

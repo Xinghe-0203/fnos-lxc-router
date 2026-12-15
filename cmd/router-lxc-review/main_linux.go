@@ -22,7 +22,7 @@ import (
 	"fnos-router/internal/offlinerequest"
 )
 
-var usage = errors.New("用法：router-lxc-review <管理器PID> <专用UID> <专用GID> <管理器SHA256> <status|create|start|stop> <实例ID> [创建专用：rootfs摘要 UID基址 GID基址]")
+var usage = errors.New("用法：router-lxc-review <管理器PID> <专用UID> <专用GID> <管理器SHA256> <status|create|start|stop> <实例ID> [创建专用：rootfs摘要 UID基址 GID基址]；仅 create 可用 new 生成实例ID，另须在本机输入待用磁盘标识")
 
 func decimal(s string) uint32 {
 	n, err := strconv.ParseUint(s, 10, 32)
@@ -54,7 +54,7 @@ func parse(args []string) (managerRef, lxclocal.Request, error) {
 	}
 	m.pid = int32(decimal(args[0]))
 	m.uid, m.gid = decimal(args[1]), decimal(args[2])
-	if m.pid <= 1 || m.uid == 0 || m.gid == 0 || !exactHex(args[3], 32) || !exactHex(args[5], 16) {
+	if m.pid <= 1 || m.uid == 0 || m.gid == 0 || !exactHex(args[3], 32) {
 		return m, op, usage
 	}
 	hex.Decode(m.digest[:], []byte(args[3]))
@@ -79,6 +79,12 @@ func parse(args []string) (managerRef, lxclocal.Request, error) {
 	default:
 		return m, op, usage
 	}
+	if op.Action == "create" && op.ID == "new" {
+		op.ID = lxclocal.NewID()
+	}
+	if !exactHex(op.ID, 16) {
+		return m, op, usage
+	}
 	return m, op, nil
 }
 
@@ -86,6 +92,34 @@ type console interface {
 	io.Reader
 	io.Writer
 	SetReadDeadline(time.Time) error
+}
+
+func isControlTTY(tty *os.File) bool {
+	st, err := tty.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0 && st.Sys().(*syscall.Stat_t).Rdev == 0x500
+}
+
+// Read only from the verified controlling terminal. The disk receipt stays
+// out of argv, HTTP, the one-shot socket and the printed challenge.
+func preparedInput(ctx context.Context, tty console, op lxclocal.Request) ([32]byte, error) {
+	var disk [32]byte
+	if op.Action != "create" {
+		return disk, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if ctx.Err() != nil {
+		return disk, offlinerequest.ErrDeclined
+	}
+	if _, err := fmt.Fprint(tty, "仅限私有终端，输入可能在本机回显。请在 60 秒内输入另行保存的待用磁盘标识（64 位小写十六进制），不是配方摘要或实例 ID。此步不授权创建。\n> "); err != nil {
+		return disk, offlinerequest.ErrDeclined
+	}
+	line, err := readAnswer(ctx, tty)
+	if err != nil || !exactHex(line, 32) || line == op.RootfsSHA256 {
+		return disk, offlinerequest.ErrDeclined
+	}
+	hex.Decode(disk[:], []byte(line))
+	return disk, nil
 }
 
 func prompt(ctx context.Context, tty console, op lxclocal.Request, r offlinerequest.Review) error {
@@ -102,24 +136,33 @@ func prompt(ctx context.Context, tty console, op lxclocal.Request, r offlinerequ
 		return err
 	}
 	if op.Action == "create" {
-		if _, err := fmt.Fprintf(tty, "根目录摘要 %s；UID/GID 基址 %d/%d。\n", op.RootfsSHA256, op.Mapping.UIDBase, op.Mapping.GIDBase); err != nil {
+		if _, err := fmt.Fprintf(tty, "已匹配待用磁盘标识；登记摘要 %s；UID/GID 基址 %d/%d。\n", op.RootfsSHA256, op.Mapping.UIDBase, op.Mapping.GIDBase); err != nil {
 			return err
 		}
 	}
 	if _, err := fmt.Fprintf(tty, "本次不会接入网络。确认请逐字输入：%s\n> ", expected); err != nil {
 		return err
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok || tty.SetReadDeadline(deadline) != nil {
-		return offlinerequest.ErrDeclined
-	}
-	stop := context.AfterFunc(ctx, func() { _ = tty.SetReadDeadline(time.Now()) })
-	defer stop()
-	line, err := bufio.NewReader(io.LimitReader(tty, 128)).ReadString('\n')
-	if err != nil || ctx.Err() != nil || line != expected+"\n" {
+	line, err := readAnswer(ctx, tty)
+	if err != nil || line != expected {
 		return offlinerequest.ErrDeclined
 	}
 	return nil
+}
+
+func readAnswer(ctx context.Context, tty console) (string, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil || tty.SetReadDeadline(deadline) != nil {
+		return "", offlinerequest.ErrDeclined
+	}
+	stop := context.AfterFunc(ctx, func() { _ = tty.SetReadDeadline(time.Now()) })
+	defer stop()
+	in := bufio.NewReader(io.LimitReader(tty, 128))
+	line, err := in.ReadString('\n')
+	if err != nil || in.Buffered() != 0 || ctx.Err() != nil || !time.Now().Before(deadline) {
+		return "", offlinerequest.ErrDeclined
+	}
+	return line[:len(line)-1], nil
 }
 
 func rootTerminal() bool {
@@ -152,11 +195,14 @@ func run(ctx context.Context, args []string) error {
 		return offlinerequest.ErrUnavailable
 	}
 	defer tty.Close()
-	st, err := tty.Stat()
-	if err != nil || st.Mode()&os.ModeCharDevice == 0 || st.Sys().(*syscall.Stat_t).Rdev != 0x500 {
+	if !isControlTTY(tty) {
 		return offlinerequest.ErrUnavailable
 	}
-	t := terminal{backend: lxclocal.New(), operation: op, stillSame: m.matches,
+	disk, err := preparedInput(ctx, tty, op)
+	if err != nil {
+		return err
+	}
+	t := terminal{backend: lxclocal.New(), operation: op, prepared: disk, stillSame: m.matches,
 		rendezvous: func(ctx context.Context, deadline time.Time, ticket string, process handler) error {
 			l, err := m.listen()
 			if err != nil {
@@ -165,6 +211,11 @@ func run(ctx context.Context, args []string) error {
 			defer l.Close()
 			if ctx.Err() != nil || !time.Now().Before(deadline) {
 				return offlinerequest.ErrUnavailable
+			}
+			if op.Action == "create" {
+				if _, err := fmt.Fprintln(tty, "请单独保存以下实例 ID，创建成功后用同一 ID 核实状态和启停。"); err != nil {
+					return offlinerequest.ErrUnavailable
+				}
 			}
 			_, err = fmt.Fprintf(tty, "仅限本次本机核对：实例 %s，动作 %s。\n在已解锁的飞牛面板选择同一动作并输入一次性票号：%s\n自预检开始不足 60 秒有效，仍需在此终端逐项确认。\n", op.ID, op.Action, ticket)
 			if err != nil {

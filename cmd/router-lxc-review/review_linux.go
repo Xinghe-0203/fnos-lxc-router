@@ -47,6 +47,7 @@ type handler func(context.Context, []byte) ([]byte, error)
 type terminal struct {
 	backend    backend
 	operation  lxclocal.Request
+	prepared   [32]byte // independent local disk receipt, create only
 	rendezvous func(context.Context, time.Time, string, handler) error
 	consume    func(string) error
 	confirm    func(context.Context, offlinerequest.Review) error
@@ -69,6 +70,9 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 	ctx, cancel := context.WithTimeout(ctx, lxcreview.MaxWait-5*time.Second)
 	defer cancel()
 	op := t.operation
+	if (op.Action == "create") != (t.prepared != [32]byte{}) {
+		return proof{}, offlinerequest.ErrUnavailable
+	}
 	action := offlinerequest.Action(op.Action)
 	var first lxclocal.Snapshot
 	local := offlinerequest.Local{
@@ -77,7 +81,7 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 				return offlinerequest.Snapshot{}, offlinerequest.ErrInvalid
 			}
 			s, err := t.backend.Snapshot(ctx, op)
-			if err != nil {
+			if err != nil || s.PreparedIdentity != t.prepared {
 				return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
 			}
 			// Preserve the original opaque backend snapshot. Never reconstruct

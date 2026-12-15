@@ -47,6 +47,22 @@ func TestReviewCLIArgumentsAndNoImplicitPrivilege(t *testing.T) {
 	if _, _, err := parse(good[:6]); err == nil {
 		t.Fatal("create requires local source and mappings")
 	}
+	auto := append([]string{}, good...)
+	auto[5] = "new"
+	_, first, err := parse(auto)
+	_, second, other := parse(auto)
+	if err != nil || other != nil || !exactHex(first.ID, 16) || !exactHex(second.ID, 16) || first.ID == second.ID {
+		t.Fatal("fresh local instance ID not generated")
+	}
+	if _, _, err := parse(append(auto, strings.Repeat("1", 64))); err == nil {
+		t.Fatal("accepted a disk identity in the process arguments")
+	}
+	for _, action := range []string{"status", "start", "stop"} {
+		auto[4] = action
+		if _, _, err := parse(auto[:6]); err == nil {
+			t.Fatal("generated a new ID for an existing-instance action", action)
+		}
+	}
 	good[1] = "100123"
 	if _, _, err := parse(good); err == nil {
 		t.Fatal("package uid overlaps mapping")
@@ -68,6 +84,9 @@ func (f *fixtureBackend) Snapshot(ctx context.Context, op lxclocal.Request) (lxc
 	b := f.before
 	if f.fail == "changed-after-prompt" && f.reads == 3 {
 		b.Revision++
+	}
+	if f.fail == "disk-after-prompt" && f.reads == 3 {
+		b.PreparedIdentity[0]++
 	}
 	if f.fail == "pending" && f.reads == 1 {
 		return lxclocal.Snapshot{}, lxclocal.ErrPending
@@ -107,6 +126,8 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 		calls   int
 	}{
 		{"create", "", 1}, {"start", "", 1}, {"stop", "", 1}, {"status", "", 1},
+		{"create", "missing-disk", 0}, {"create", "wrong-disk", 0}, {"create", "disk-after-prompt", 0},
+		{"create", "denied", 0}, {"start", "unexpected-disk", 0},
 		{"start", "wrong-action", 0}, {"start", "changed-after-prompt", 0}, {"start", "pending", 0},
 		{"start", "revoked", 0}, {"start", "denied", 0}, {"start", "disk", 0}, {"start", "duplicate", 0},
 		{"stop", "lost", 1}, {"start", "wrong-id", 1}, {"start", "wrong-identity", 1},
@@ -121,12 +142,24 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 			}
 			state := map[string]string{"create": "create-checked", "start": "stopped", "stop": "running", "status": "bound"}[test.a]
 			f := &fixtureBackend{op: op, before: lxclocal.Snapshot{Identity: [32]byte{42}, Revision: 2, State: state}, fail: test.fail}
+			var disk [32]byte
+			if op.Action == "create" {
+				f.before.Revision = 1
+				f.before.PreparedIdentity = [32]byte{91}
+				disk = f.before.PreparedIdentity
+			}
+			switch test.fail {
+			case "missing-disk":
+				disk = [32]byte{}
+			case "wrong-disk", "unexpected-disk":
+				disk[0]++
+			}
 			consumed := false
 			var wire []byte
 			var ticket string
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			term := terminal{backend: f, operation: op, stillSame: func() bool { return test.fail != "manager-changed" || f.dispatches == 0 },
+			term := terminal{backend: f, operation: op, prepared: disk, stillSame: func() bool { return test.fail != "manager-changed" || f.dispatches == 0 },
 				rendezvous: func(c context.Context, deadline time.Time, nonce string, process handler) error {
 					if nonce == "" || !deadline.After(time.Now()) || time.Until(deadline) > time.Minute {
 						t.Fatal("missing operator ticket or deadline")
@@ -137,6 +170,9 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 						a = offlinerequest.Stop
 					}
 					p, _ := offlinerequest.Proposal(nonce, a)
+					if op.Action == "create" && bytes.Contains(p, []byte(fmt.Sprintf("%x", disk))) {
+						t.Fatal("disk identifier crossed proposal boundary")
+					}
 					if test.fail == "duplicate" {
 						if err := burn(dir, nonce); err != nil {
 							t.Fatal(err)
@@ -176,7 +212,7 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 					if test.fail == "denied" {
 						return errors.New("declined")
 					}
-					return nil
+					return prompt(c, &fixtureTTY{answer: "expected"}, op, item)
 				},
 			}
 			p, err := term.run(ctx)
@@ -185,6 +221,16 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 			}
 			if consumed && burn(dir, ticket) == nil {
 				t.Fatal("reusable ticket after session end")
+			}
+			switch test.fail {
+			case "missing-disk", "wrong-disk", "unexpected-disk":
+				if consumed || ticket != "" {
+					t.Fatal("unmatched disk reached the panel")
+				}
+			case "disk-after-prompt":
+				if !consumed || len(wire) != 0 {
+					t.Fatal("changed disk was acknowledged or ticket was not burned")
+				}
 			}
 			if test.fail == "manager-changed" && (!errors.Is(err, lxcreview.ErrUnknown) || len(wire) != 0) {
 				t.Fatal("manager changed after dispatch: must not release receipt or allow replay")
@@ -200,7 +246,8 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 			}
 			var observed lxcreview.Receipt
 			if json.Unmarshal(wire, &observed) != nil || string(observed.Action) != op.Action || observed.State != p.State ||
-				bytes.Contains(wire, []byte(ticket)) || bytes.Contains(wire, []byte(fixtureID)) || bytes.Contains(wire, []byte(p.Identity)) {
+				bytes.Contains(wire, []byte(ticket)) || bytes.Contains(wire, []byte(fixtureID)) || bytes.Contains(wire, []byte(p.Identity)) ||
+				bytes.Contains(wire, []byte(fmt.Sprintf("%x", disk))) {
 				t.Fatal("invalid projection")
 			}
 			entries, err := os.ReadDir(dir)
@@ -214,6 +261,37 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 				t.Fatal("tombstone format")
 			}
 		})
+	}
+}
+
+func TestPreparedDiskInputIsLocalAndCreateOnly(t *testing.T) {
+	op := lxclocal.Request{Action: "create", ID: fixtureID, RootfsSHA256: fixtureSHA}
+	correct := strings.Repeat("4f", 32)
+	for _, value := range []string{correct, "", " ", fixtureID, fixtureSHA, strings.ToUpper(correct), correct + " ", correct + "\nmore", strings.Repeat("0", 64), strings.Repeat("a", 129)} {
+		tty := &fixtureTTY{answer: value}
+		disk, err := preparedInput(t.Context(), tty, op)
+		if (err == nil) != (value == correct) || (err == nil && fmt.Sprintf("%x", disk) != value) ||
+			(err != nil && disk != [32]byte{}) || strings.Contains(tty.String(), correct) {
+			t.Fatal("wrong independent disk input handling")
+		}
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if disk, err := preparedInput(canceled, &fixtureTTY{answer: correct}, op); err == nil || disk != [32]byte{} {
+		t.Fatal("canceled input accepted")
+	}
+	for _, action := range []string{"status", "start", "stop"} {
+		if disk, err := preparedInput(t.Context(), nil, lxclocal.Request{Action: action, ID: fixtureID}); err != nil || disk != [32]byte{} {
+			t.Fatal("existing-instance action required a new disk")
+		}
+	}
+	f, err := os.CreateTemp(t.TempDir(), "redirected")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isControlTTY(f) {
+		t.Fatal("accepted regular file as controlling terminal")
 	}
 }
 

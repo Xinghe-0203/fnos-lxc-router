@@ -19,6 +19,12 @@ type Prepared struct {
 // receiverLocation is called only within the same private .lock lease. Do not include
 // timestamps or directory sizes: creating a temporary stage changes both.
 func (c *Client) receiverLocation(ctx context.Context, m Mapping) ([32]byte, error) {
+	return c.receiverLocationAt(ctx, m, "")
+}
+
+// The same receiver must remain pinned across the one authorized rename.
+// A nonempty id is permitted only for the final, already occupied location.
+func (c *Client) receiverLocationAt(ctx context.Context, m Mapping, id string) ([32]byte, error) {
 	var empty [32]byte
 	if !m.valid() {
 		return empty, ErrInvalid
@@ -29,7 +35,7 @@ func (c *Client) receiverLocation(ctx context.Context, m Mapping) ([32]byte, err
 	if c.host.ready(ctx, "prepare", m) != nil {
 		return empty, ErrOwnership
 	}
-	guest, err := c.guestParent(m, "")
+	guest, err := c.guestParent(m, id)
 	if err != nil {
 		return empty, err
 	}
@@ -109,6 +115,14 @@ func (c *Client) WithReviewedMapping(ctx context.Context, digest string, uidBase
 	})
 }
 
+func preparedIdentity(receiver [32]byte, s seal) [32]byte {
+	return hash(struct {
+		Domain   string
+		Receiver [32]byte
+		Seal     seal
+	}{"fnos-lxc-prepared/v1", receiver, s})
+}
+
 // CheckPrepared independently reopens and hashes a committed, unused local
 // stage under lock. It neither calls LXC nor allocates an instance or ticket.
 func (c *Client) CheckPrepared(ctx context.Context, digest string, uidBase, gidBase uint32) (Prepared, error) {
@@ -118,51 +132,81 @@ func (c *Client) CheckPrepared(ctx context.Context, digest string, uidBase, gidB
 	}
 	var out Prepared
 	err := c.locked(ctx, func(ctx context.Context) error {
-		if err := c.available(ctx, m, allocation{approved: digest}); err != nil {
-			return err
-		}
-		receiver, err := c.receiverLocation(ctx, m)
-		if err != nil {
-			return err
-		}
-		src := c.prep(digest)
-		if c.privateDir(src) != nil {
-			return ErrOwnership
-		}
-		entries, err := boundedNames(src, 2)
-		if err != nil || len(entries) != 2 || entries[0] != "rootfs" || entries[1] != "seal.json" {
-			return ErrOwnership
-		}
-		meta := filepath.Join(src, "seal.json")
-		var s seal
-		if c.readJSON(meta, &s) != nil || !s.valid() || s.Source != digest || s.Mapping != m {
-			return ErrOwnership
-		}
-		parent, err := c.guestParent(m, "")
-		if err != nil || parent != s.GuestParent {
-			return ErrChanged
-		}
-		if _, err = c.tree(ctx, filepath.Join(src, "rootfs"), m, &s); err != nil {
-			return err
-		}
-		var saved seal
-		fresh, err := c.receiverLocation(ctx, m)
-		if err != nil || receiver != fresh || c.available(ctx, m, allocation{approved: digest}) != nil || c.readJSON(meta, &saved) != nil || saved != s {
-			return ErrChanged
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		id := hash(struct {
-			Domain   string
-			Receiver [32]byte
-			Seal     seal
-		}{"fnos-lxc-prepared/v1", receiver, s})
-		out = Prepared{RootfsSHA256: digest, Mapping: m, Identity: id, Receiver: receiver}
-		return nil
+		var err error
+		out, _, err = c.preparedLocked(ctx, digest, m)
+		return err
 	})
 	if err != nil {
 		return Prepared{}, err
 	}
 	return out, nil
+}
+
+// Seed readback and the create snapshot must use the very same seal, disk
+// and receiver. Never call CheckPrepared recursively while holding .lock.
+func (c *Client) preparedLocked(ctx context.Context, digest string, m Mapping) (Prepared, seal, error) {
+	if err := c.available(ctx, m, allocation{approved: digest}); err != nil {
+		return Prepared{}, seal{}, err
+	}
+	receiver, err := c.receiverLocation(ctx, m)
+	if err != nil {
+		return Prepared{}, seal{}, err
+	}
+	src := c.prep(digest)
+	if c.privateDir(src) != nil {
+		return Prepared{}, seal{}, ErrOwnership
+	}
+	entries, err := boundedNames(src, 2)
+	if err != nil || len(entries) != 2 || entries[0] != "rootfs" || entries[1] != "seal.json" {
+		return Prepared{}, seal{}, ErrOwnership
+	}
+	meta := filepath.Join(src, "seal.json")
+	var s seal
+	if c.readJSON(meta, &s) != nil || !s.valid() || s.Source != digest || s.Mapping != m {
+		return Prepared{}, seal{}, ErrOwnership
+	}
+	parent, err := c.guestParent(m, "")
+	if err != nil || parent != s.GuestParent {
+		return Prepared{}, seal{}, ErrChanged
+	}
+	if _, err = c.tree(ctx, filepath.Join(src, "rootfs"), m, &s); err != nil {
+		return Prepared{}, seal{}, err
+	}
+	var saved seal
+	fresh, err := c.receiverLocation(ctx, m)
+	if err != nil || receiver != fresh || c.available(ctx, m, allocation{approved: digest}) != nil || c.readJSON(meta, &saved) != nil || saved != s {
+		return Prepared{}, seal{}, ErrChanged
+	}
+	if ctx.Err() != nil {
+		return Prepared{}, seal{}, ctx.Err()
+	}
+	return Prepared{RootfsSHA256: digest, Mapping: m, Identity: preparedIdentity(receiver, s), Receiver: receiver}, s, nil
+}
+
+// A create still has a pending marker, so it cannot use available or
+// CheckPrepared. Recheck the original seal and destination after moving the
+// rootfs. A different tree, receipt or destination keeps the marker in place.
+func (c *Client) createdFrom(ctx context.Context, r record, expected [32]byte) bool {
+	s := r.Source
+	if expected == [32]byte{} {
+		return false
+	}
+	if _, err := c.tree(ctx, c.guestRoot(r), s.Mapping, &s); err != nil {
+		return false
+	}
+	receiver, err := c.receiverLocationAt(ctx, s.Mapping, r.ID)
+	if err != nil || preparedIdentity(receiver, s) != expected {
+		return false
+	}
+	dir := c.prep(s.Source)
+	if c.privateDir(dir) != nil {
+		return false
+	}
+	names, err := boundedNames(dir, 2)
+	if err != nil || len(names) != 2 || names[0] != "seal.json" || names[1] != "seed" {
+		return false
+	}
+	var saved seal
+	seed, _, err := c.privateBytes(filepath.Join(dir, "seed"))
+	return err == nil && string(seed) == seedConfig && c.readJSON(filepath.Join(dir, "seal.json"), &saved) == nil && saved == s
 }
