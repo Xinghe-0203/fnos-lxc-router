@@ -34,7 +34,10 @@ func TestOperatorWorker(t *testing.T) {
 	}
 	s := storage{cwd, uint32(os.Geteuid())}
 	scope := operatorScope{s}
-	scope.controller(t.Context(), privateControllerArgs, func(ctx context.Context, target cycleTarget) (controllerInputs, error) {
+	scope.controller(t.Context(), privateControllerArgs, func(ctx context.Context, target cycleTarget, round [32]byte) (controllerInputs, error) {
+		if round != [32]byte{} {
+			return testAuthenticatedController(t, ctx, s, target, round)
+		}
 		f := cycleLabAt(t, s, target)
 		read, insert := f.memoryChannel(controllerInsert, func(raw []byte) []byte {
 			if !f.owner || f.stage != cutBefore {

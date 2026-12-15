@@ -41,6 +41,9 @@ func (s operatorScope) local(parent int) bool {
 type operatorStart struct {
 	Target        cycleTarget
 	Parent, Child int
+	// Optional digest only. The child must independently authenticate the same
+	// assignment, never trust its parent to supply an owner or an adapter.
+	Round [32]byte `json:",omitzero"`
 }
 
 type operatorPin struct {
@@ -63,6 +66,7 @@ type operatorReview struct {
 
 type operatorInputs struct {
 	supervisorInputs
+	round   [32]byte
 	review  func(context.Context, cycleReview) (cycleConsent, error)
 	approve func(context.Context, operatorReview) (cycleConsent, error)
 	bind    func(context.Context, rollbackWatch) error
@@ -100,28 +104,37 @@ func (o operatorInputs) authorize(ctx context.Context, r cycleReview, pid int) (
 // locks are held across either question. A prior vault cannot be reset.
 type operatorSnapshot struct{ catalog, vault os.FileInfo }
 
-func (o operatorInputs) ready() (operatorSnapshot, error) {
+func (s operatorScope) snapshot(r Receipt, expected *record) (operatorSnapshot, error) {
 	var none operatorSnapshot
-	d, err := o.catalog.lock()
+	d, err := s.catalog.lock()
 	if err != nil {
 		return none, err
 	}
 	defer d.close()
 	st, err := d.f.Stat()
-	i := o.target.Intent
-	if err != nil || d.records[i.Approved.ID] != i.Saved || !sameProfile(d, st, i.Saved) {
+	saved, readErr := d.read(r.ID)
+	if err != nil || readErr != nil || saved.receipt() != r || (expected != nil && saved != *expected) ||
+		!saved.Profile.valid() || !sameProfile(d, st, saved) {
 		return none, ErrChanged
 	}
-	vault, err := o.privateVault().lock()
+	vault, err := (supervisorInputs{catalog: s.catalog}).privateVault().lock()
 	if err != nil {
 		return none, err
 	}
 	defer vault.close()
 	v, err := vault.f.Stat()
-	if err != nil || len(vault.records) != 0 || os.SameFile(st, v) {
+	if err != nil || len(vault.records) != 0 || os.SameFile(st, v) || !vault.pinned() || !vault.sameActivationCatalog() {
 		return none, ErrPrivate
 	}
+	if !d.sameActivationCatalog() || !sameProfile(d, st, saved) {
+		return none, ErrChanged
+	}
 	return operatorSnapshot{st, v}, nil
+}
+
+func (o operatorInputs) ready() (operatorSnapshot, error) {
+	i := o.target.Intent
+	return (operatorScope{o.catalog}).snapshot(i.Approved, &i.Saved)
 }
 
 func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (operatorEvidence, error) {
@@ -161,7 +174,7 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 		}
 	}()
 	pid := cmd.Process.Pid
-	if sendOperator(ctx, pipe, "begin", operatorStart{o.target, os.Getpid(), pid}) != nil {
+	if sendOperator(ctx, pipe, "begin", operatorStart{o.target, os.Getpid(), pid, o.round}) != nil {
 		return none, ErrReview
 	}
 	r, err := receiveOperator[cycleReview](ctx, pipe, "review")

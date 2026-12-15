@@ -17,7 +17,7 @@ type controllerInputs struct {
 	isolate func(context.Context, rollbackPlan) error
 }
 
-type controllerFactory func(context.Context, cycleTarget) (controllerInputs, error)
+type controllerFactory func(context.Context, cycleTarget, [32]byte) (controllerInputs, error)
 
 // The private bootstrap returns without an acknowledgement on refusal. Its
 // caller must exit normally on refusal: an abnormal Wait result is reserved
@@ -41,7 +41,7 @@ func (scope operatorScope) controller(ctx context.Context, args []string, prepar
 	if err != nil || start.Parent != parent || start.Child != os.Getpid() || !start.Target.valid() || !scope.local(parent) {
 		return
 	}
-	in, err := prepare(ctx, start.Target)
+	in, err := prepare(ctx, start.Target, start.Round)
 	if err != nil || in.bind == nil || in.isolate == nil || in.witness == nil {
 		return
 	}
