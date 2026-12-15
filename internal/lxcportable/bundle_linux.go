@@ -359,9 +359,18 @@ func (s Store) restore(ctx context.Context, src io.Reader, pinned ed25519.Public
 	if m != approved {
 		return ErrOwner
 	}
+	return prepareVerified(ctx, f, m, target, mapping)
+}
+
+// Both unchanged and LAN-derived disks go through the same fresh-stage,
+// full readback and no-replacement contract, keyed by their actual tar hash.
+func prepareVerified(ctx context.Context, f *os.File, m Manifest, target Destination, mapping Mapping) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	status := ErrStage
 	called := false
-	err = target.WithPreparedMapping(ctx, m.SHA256, mapping.UIDBase, mapping.GIDBase, func(root string) error {
+	err := target.WithPreparedMapping(ctx, m.SHA256, mapping.UIDBase, mapping.GIDBase, func(root string) error {
 		if called {
 			status = ErrStage
 			return status

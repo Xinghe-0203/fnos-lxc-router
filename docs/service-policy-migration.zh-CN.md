@@ -9,6 +9,7 @@
 ```sh
 export GOTOOLCHAIN=local GOPROXY=off
 go test -race -count=1 ./internal/lxcportable/coldlan
+go test -race -count=1 -v -run '^TestLAN' ./internal/lxcportable
 go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcportable ./internal/lxcnic
 # 另一个后端的库测试，不能替代原生 LXC 验收
 go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
@@ -22,7 +23,7 @@ go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
 | [原生网卡档案](../internal/lxcnic/service_policy_linux_test.go) | 用独立夹具跑 `Stage`。旧网段、仅 IP 不符、仅上游 DNS 不符均须返回 `ErrLAN`，不能进入查桥或确认步骤。匹配的独立样本只生成离线档案；模拟停机修订号变化后旧回执失效，档案可撤回。 | 桥和运行时由测试替身提供，**没有**修改来宾或接桥，也没有检测实际地址冲突。 |
 | [Incus 备选路径](../internal/lxcmigrate/service_policy_linux_test.go) | 选择器、LAN 和 hosts 在根盘，策略在挂到 `/etc/openclash` 的受管依赖卷。复核新桥、复制、禁用自启、断开网卡和清空设备层旧地址的计划，核对模拟导入器收到的完整压缩流。 | 只测库和模拟适配器。未执行 Incus 导入，未恢复真实卷。不能替代原生 LXC；[缺少复制能力或不允许离线网卡](migration.md#4-恢复与验收)时仍须停止。 |
 
-日志分别列出原生归档 tar、完整封装和 LAN 文件的 SHA-256。时间戳和临时密钥会随运行变化，只比较**同一轮**源盘与原样恢复盘，不能把这些值当成正式备份、签名包或真实迁移的摘要。
+日志分别列出原生归档 tar、完整封装、LAN 文件及本地派生盘 tar 的 SHA-256。时间戳和临时密钥会随运行变化，只比较**同一轮**源盘与原样恢复盘，不能把这些值当成正式备份、签名包或真实迁移的摘要。
 
 ### 为什么换了桥仍应停在断网状态
 
@@ -30,18 +31,27 @@ go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
 | --- | --- | --- | --- |
 | 源端 S | `ovs-1` / VLAN 111 | `10.91.1.9/24`，网关和上游 DNS 均为 `10.91.1.1` | 保存原始配置和清单。 |
 | 原样恢复 R0 | 目标计划为 `ovs-2` / VLAN 222，另选 MAC | 仍为 S 的地址、网关和上游 DNS | 五个文件与 S 逐字节一致。**配置保全通过，目标匹配失败，不能接网。** |
-| 目标预览 R1 | 同一目标计划 | `10.91.2.19/24`，网关和上游 DNS 均为 `10.91.2.1` | 测试只把预览结果写入第三份临时副本，S 和 R0 不变。 |
+| 隔离候选盘 R1 | 同一目标计划 | `10.91.2.19/24`，网关和上游 DNS 均为 `10.91.2.1` | 测试从原始签名流生成独立完整根盘，回读全部条目。S 和 R0 不变，R1 没有来源签名。 |
 
 五个文件是 `/etc/config/network`、`/etc/config/dhcp`、`/etc/config/openclash`、`/etc/openclash/config/test.yaml` 和 `/etc/hosts`。R1 只允许第一项变化。原生根盘不包含宿主网卡档案，Incus 清空设备地址也不会清掉来宾 UCI。真实迁移还要另核插件、核心、规则库、脚本、挂载和外部数据。
 
-### 只预览静态 LAN 差异
+### 先预览静态 LAN 差异
 
-[冷备预览库](../internal/lxcportable/coldlan/plan.go)没有操作入口，也不读写磁盘。只有测试调用它。它不验证来宾是否停机、根盘归属、地址可用性或操作者身份；这些都要独立核实。**不能把提案当作改址、启动或接网许可。**
+[冷备预览库](../internal/lxcportable/coldlan/plan.go)不读写磁盘。原生冷备库在生成候选盘时会重做这次预览。它不验证来宾是否停机、根盘归属、地址可用性或操作者身份；这些都要独立核实。**不能把提案当作改址、启动或接网许可。**
 
 1. 从源端 S 独立保管的记录取得旧参数和 `/etc/config/network` 文件 SHA-256，另取已核实的 R0 的 `network`、`dhcp` 原始字节。没有源端摘要就停止，不能把刚收到的 R0 文件自行计算的摘要当作预期值。归档摘要也不能替代文件摘要。
 2. `coldlan.Preview` 只接受与已知旧参数对应的规范静态配置，两份文件分别不超过 4 KiB，均须与[参考模板](../internal/guest/initial_lan.go)逐字节相同。附加段、注释、换行差异、自定义 DHCP 或地址自动获取模式都会被拒绝，不猜测或覆盖旧设置。
 3. 目标由本机复核后明确提供。[项目校验器](../internal/guest/network.go)检查静态私网 IPv4 及前缀、同网段独立网关、1 至 3 个不重复的 IPv4 DNS 和 MAC 参数。DNS 保留给定顺序。输出只有候选 `network` 字节、前后文件摘要及精确行差异（行号从 1 开始，保留换行，空侧表示末尾 DNS 增删）。不变或只换 MAC 时返回 `ErrUnchanged`。MAC、桥和 VLAN 不在该摘要内，仍需分别核对。
-4. 在合成样本中，IP、网关、上游 DNS 分别改变第 14、16、17 行；前缀仍为 /24。另测 /25 掩码、/30 边界、DNS 增删与顺序，并逐字节模拟原文件受损。独立临时副本中其余四个文件必须原样保留。**未对恢复盘运行新装脚本，未实现管理员改址流程。**
+4. 在合成样本中，IP、网关、上游 DNS 分别改变第 14、16、17 行；前缀仍为 /24。另测 /25 掩码、/30 边界、DNS 增删与顺序，并逐字节模拟原文件受损。**不在恢复盘运行新装脚本。**
+
+### 从签名备份另存隔离候选盘
+
+[原生冷备库](../internal/lxcportable/lan_linux.go)仅供受信本机控制器集成，没有接入管理员命令、FPK 或网页。它不接收待编辑的来宾路径。**只读原始签名流，不打开或覆盖 S、R0。**
+
+1. `Store.ReviewLAN` 按独立固定的来源公钥重新验签，并比对已确认的完整源清单。用归档内的文件、源端独立记录的网络文件摘要、旧参数和目标参数重算预览，逐一核对前后摘要、目标字节及每处行差异。两份文件及上级目录须为来宾 root 所有，拒绝不安全权限、链接替代、指向这些路径的链接别名和大小写异名。
+2. 只在匿名暂存中重写 `etc/config/network` 的内容和长度。其余条目以及原有权限、所有者和修改时间不变。读取并核验新 tar，得到 `LANReview`。**来源签名只认证原始清单，不能认证 R1。** 新摘要 `UnsignedRootfsSHA256` 仅标识本地派生内容；不颁发新签名，不生成可替代原包的备份流。
+3. 控制器必须独立核对整份审查记录、目标接收位置及全新未占用的 UID/GID 映射。另读原始签名流调用 `Store.RestoreLAN`，再次验签和派生，核对完整记录（含源封装摘要及两端 MAC 文本）后才交给接收方。在独占锁下只填充新空目录，整盘回读符合新摘要后才允许不覆盖提交。此处不创建实例、配置宿主网卡或检查地址冲突。
+4. [合成回归](../internal/lxcportable/lan_linux_test.go)逐项比对根盘及链接、修改时间和权限，检查 DNS 增删、复用旧审查、伪造预览、配置别名、暂存损坏、提交前取消和回滚。真实映射与提交由模拟接收方代替。若真实提交结果不明，应保留现场、独立对账，不自动重试。
 
 ### 分流预期：看服务，不看设备
 

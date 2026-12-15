@@ -176,7 +176,14 @@ func (q *quotaReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readTree(ctx context.Context, f *os.File, m Manifest, stage *stageWriter) error {
+// treeWriter must feed exactly the original file data to canonical; readTree
+// authenticates it before finish. Never publish from put or finish.
+type treeWriter interface {
+	put(context.Context, *tar.Header, io.Reader, io.Writer) error
+	finish(context.Context) error
+}
+
+func readTree(ctx context.Context, f *os.File, m Manifest, stage treeWriter) error {
 	q := &quotaReader{r: reader{ctx, io.NewSectionReader(f, 0, m.TarBytes)}}
 	tr := tar.NewReader(q)
 	hash := sha256.New()

@@ -55,7 +55,7 @@ func serviceFixture(t *testing.T) (serviceLab, map[string]string) {
 	}
 }
 
-// Only the synthetic source and a separate five-file projection are writable.
+// Only write the five synthetic inputs at source. R1 must use the real pipeline.
 // Neither the archive nor the pristine restored tree is ever reconfigured.
 func writeServiceFiles(t *testing.T, root string, files map[string]string) {
 	t.Helper()
@@ -191,19 +191,15 @@ func TestServicePolicyNativeColdCopy(t *testing.T) {
 	t.Logf("fixture LAN SHA-256: source=pristine-restore %x; target-preview %x", plan.BeforeSHA256, plan.AfterSHA256)
 	projected := maps.Clone(got)
 	projected[lanPath] = plan.Network
-	modelRoot := t.TempDir()
-	writeServiceFiles(t, modelRoot, projected)
-	t.Run("preview-only-network-changed", func(t *testing.T) {
-		after := readServiceFiles(t, modelRoot)
-		if after[lanPath] == got[lanPath] || after[lanPath] != plan.Network {
-			t.Fatal("projection did not contain exactly the proposed LAN")
-		}
-		for _, name := range []string{dhcpPath, selectorPath, profilePath, hostsPath} {
-			if after[name] != got[name] {
-				t.Fatal("unexpected change outside LAN", name)
-			}
-		}
+	change := LANChange{Source: lab.Source.Network, Target: lab.Target.Network, ExpectedSourceSHA256: sourcePin, Reviewed: plan}
+	r1, err := x.store.ReviewLAN(t.Context(), bytes.NewReader(wire), x.pub, review, change)
+	must(t, err)
+	must(t, x.store.restoreLAN(t.Context(), bytes.NewReader(wire), x.pub, r1, change, x.dst, x.mapping))
+	modelRoot := filepath.Join(x.dst.private, r1.UnsignedRootfsSHA256, "rootfs")
+	t.Run("derived-disk-only-network-changed", func(t *testing.T) {
+		checkLANDisk(t, x, wire, r1, change)
 	})
+	t.Logf("unsigned R1 tar SHA-256: %s; %d entries", r1.UnsignedRootfsSHA256, r1.Entries)
 	for _, phase := range []struct {
 		name, root  string
 		down        []string
