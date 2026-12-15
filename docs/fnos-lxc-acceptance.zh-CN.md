@@ -53,7 +53,7 @@ fnos-lxc-lab/v1 <LAUNCH> <MANAGER> <ROOTFS> <过期时刻的Unix秒数>
 | 3 | `runtime created` | 创建回执与原生回读均为 `stopped`，修订 2，未自动启动，无网卡配置 |
 | 4 | `probe open-start` | 另开一次启动窗口，不复用上一张票 |
 | 5 | `runtime started` | 启动回执与回读均为 `running`，修订 3，非特权映射，隔离网络命名空间内只有 `lo` |
-| 6 | `runtime stable` | 距上一行至少 30 秒，同一实例、进程标记与修订；只回读，不再次启动 |
+| 6 | `runtime stable` | 距上一行至少 30 秒，同一实例、init 启动代次与修订；只回读，不再次启动 |
 | 7 | `probe open-stop` | 单独确认目标及正常关机窗口 |
 | 8 | `runtime stopped` | 正常关机回执与回读均为 `stopped`，修订 4，无运行 PID；不允许强停代替 |
 | 9 | `probe closed` | 回到无窗口状态，管理器身份和密钥文件代次未变化 |
@@ -66,6 +66,7 @@ fnos-lxc-lab/v1 <LAUNCH> <MANAGER> <ROOTFS> <过期时刻的Unix秒数>
 router-lxc-acceptance verify "$LAUNCH" "$MANAGER" "$ROOTFS" < "$PRIVATE_TRACE"
 ```
 
+- 九行记录均须使用 `schema=fnos-lxc-lab/v2`。隔离标记文件仍使用上文的 `fnos-lxc-lab/v1` 格式。v2 的 `processTag` 来自原生双回读核实的 init 启动代次（含宿主引导标识和进程启动时刻），不是单独比较 PID，也不输出原始代次。拒绝旧记录或混合版本，不能靠改字段迁移证据，须用同版观察器重新采样。
 - 仅离线读九行原样 JSON Lines，每行最多 2,048 字节（含 LF），时间严格递增，首尾最多一小时。返回 0 且 `status=offline_records_consistent_only` 只代表记录之间未发现矛盾。`gatewayVerified`、`forwardingVerified`、`releaseAuthorized` 仍为 `false`。`hostPreflightAllSamples` 仅汇总面板的宿主读数。程序不验证签名或凭证签发者，不能判断人为重写、遗漏的外部事件、两次采样之间的异常或实际 VM 隔离情况。
 - 返回 2 是调用错误；返回 3、`status=hold`、无输出、中断或写入失败均不通过。`package_manager_not_verified` 先核对包账户、进程和固定路径；`unexpected_review_switch` 对照一次窗口和状态；`missing_or_stale_operator_receipt` 检查同轮终端原件与时钟；`native_readback_unavailable` 或 `native_subject_or_state_changed` 则按结果未知处理。保留现场交原操作者对账，不自动发第二次指令、强停、删除记录或降低权限要求。
 - 私下保存时间与时区、源码与最终包摘要、工具摘要、网关正反例、终端回执、脱敏记录及失败阶段。分别复核真实 Unix 套接字对端、管理器和终端进程身份、回执 SHA-256（含 LF）、同一受管根目录和两次运行态读数。不要公开日志、密钥、实例 ID、票号、订阅或备份。

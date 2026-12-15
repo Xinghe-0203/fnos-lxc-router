@@ -2,6 +2,7 @@ package lxcnic
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,10 @@ import (
 type childExercise struct {
 	Target cycleTarget
 	Fault  string
+}
+type childWithdrawal struct {
+	Bound    guardedRows
+	Proposal withdrawalProposal
 }
 type childReply struct {
 	Bound guardedRows
@@ -84,17 +89,25 @@ func TestSupervisedCycleChild(t *testing.T) {
 		}
 		return got, nil
 	}
+	read, send := f.memoryChannel(controllerInsert, func(raw []byte) []byte {
+		if f.stage != cutBefore || !f.owner {
+			t.Fatal("repeated or unowned insertion")
+		}
+		f.stage = cutInserted
+		return raw
+	})
+	f.c.attach = send
 	f.c.read = func(ctx context.Context, s cycleSelection) ([]byte, error) {
-		if f.stage == cutInserted && in.Fault != "ordinary" && in.Fault != "lost-ordinary" {
+		if f.stage == cutInserted && in.Fault != "ordinary" && in.Fault != "lost-ordinary" && in.Fault != "stale-proposal" {
 			os.Exit(73)
 		}
-		return src.read(ctx, s)
+		return read(ctx, s)
 	}
-	f.c.recovery.remove = func(ctx context.Context, b guardedRows, req string) ([]byte, error) {
-		check(t, enc.Encode(childReply{b, req}))
+	f.c.recovery.remove = func(ctx context.Context, b guardedRows, req withdrawalProposal) ([]byte, error) {
+		check(t, enc.Encode(childWithdrawal{b, req}))
 		var raw []byte
 		check(t, dec.Decode(&raw))
-		if in.Fault == "lost-ordinary" {
+		if in.Fault == "lost-ordinary" || in.Fault == "stale-proposal" {
 			os.Exit(73)
 		}
 		_, err := src.recovery.remove(ctx, b, req)
@@ -149,7 +162,7 @@ func checkSupervisorCrash(t *testing.T) {
 }
 
 func TestSupervisorControllerLoss(t *testing.T) {
-	for _, fault := range []string{"abrupt", "supervisor-loss", "before-pin", "no-local", "wrong-digest", "damaged-copy", "rebound-local", "fence-damaged", "different-owner", "no-isolation", "drift", "fence-exists", "lost-remove", "not-absent", "ordinary", "lost-ordinary"} {
+	for _, fault := range []string{"abrupt", "supervisor-loss", "before-pin", "no-local", "wrong-digest", "damaged-copy", "rebound-local", "fence-damaged", "different-owner", "no-isolation", "drift", "fence-exists", "lost-remove", "not-absent", "ordinary", "lost-ordinary", "stale-proposal"} {
 		t.Run(fault, func(t *testing.T) {
 			if fault == "supervisor-loss" && os.Getenv("FNOS_CYCLE_TEST_SUPERVISOR") != "crash" {
 				checkSupervisorCrash(t)
@@ -216,8 +229,32 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				}
 				return w, nil
 			}
-			s.read = func(_ context.Context, query cycleSelection) ([]byte, error) {
-				raw := f.snapshot(query)
+			read, send := f.memoryChannel(supervisorWithdraw, func(raw []byte) []byte {
+				if attempts.Add(1) != 1 {
+					t.Error("repeated withdrawal")
+					return nil
+				}
+				if _, err := os.Stat(filepath.Join(vault.dir, ".withdrawal-attempted")); err != nil {
+					t.Error("dispatched without a fence")
+					return nil
+				}
+				f.stage = cutRemoved
+				if fault == "supervisor-loss" {
+					if err := json.NewEncoder(os.Stdout).Encode(lostSupervisor{f.s.dir, p.Hold.Digest}); err != nil {
+						os.Exit(75)
+					}
+					os.Exit(74)
+				}
+				if fault == "lost-remove" || fault == "lost-ordinary" {
+					return nil
+				}
+				return raw
+			})
+			s.read = func(ctx context.Context, query cycleSelection) ([]byte, error) {
+				raw, err := read(ctx, query)
+				if err != nil {
+					return nil, err
+				}
 				if fault == "drift" {
 					db, e := strictActivationObject(raw)
 					if e != nil {
@@ -231,26 +268,13 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				}
 				return raw, nil
 			}
-			s.remove = func(_ context.Context, b guardedRows, req string) ([]byte, error) {
-				if attempts.Add(1) != 1 || b.Watch != *watch.Load() || b.Rows != current.Rows || req != string(undo.request) {
+			s.remove = func(ctx context.Context, grant switchGrant) ([]byte, error) {
+				b := grant.order.binding()
+				if b.Watch != *watch.Load() || b.Rows != current.Rows || grant.order.current != current || grant.order.fence != withdrawalFence(b, sha256.Sum256(undo.request)) {
 					t.Error("unexpected withdrawal")
 					return nil, ErrPending
 				}
-				if _, err := os.Stat(filepath.Join(vault.dir, ".withdrawal-attempted")); err != nil {
-					t.Error("dispatched without a fence")
-					return nil, ErrPending
-				}
-				f.stage = cutRemoved
-				if fault == "supervisor-loss" {
-					if err := json.NewEncoder(os.Stdout).Encode(lostSupervisor{f.s.dir, p.Hold.Digest}); err != nil {
-						os.Exit(75)
-					}
-					os.Exit(74)
-				}
-				if fault == "lost-remove" || fault == "lost-ordinary" {
-					return nil, ErrPending
-				}
-				return frame(txReply(undo)), nil
+				return send(ctx, grant)
 			}
 			s.isolate = func(_ context.Context, plan rollbackPlan) error {
 				if plan != p || signals.Add(1) != 1 {
@@ -281,6 +305,7 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				func(p *rollbackPlan) { p.Hold.Digest[0]++ }, func(p *rollbackPlan) { p.Approval[0]++ },
 				func(p *rollbackPlan) { p.Link.Identity[1]++ }, func(p *rollbackPlan) { p.Epoch[0]++ },
 				func(p *rollbackPlan) { p.Until = time.Now().Add(-time.Second) },
+				func(p *rollbackPlan) { p.Link.Switch.Socket.Inode++ },
 			} {
 				other := p
 				breakPlan(&other)
@@ -305,10 +330,13 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				}
 				check(t, enc.Encode(ack))
 			}
-			if fault == "ordinary" || fault == "lost-ordinary" {
-				var call childReply
+			if fault == "ordinary" || fault == "lost-ordinary" || fault == "stale-proposal" {
+				var call childWithdrawal
 				check(t, dec.Decode(&call))
-				response, err := g.ordinary(ctx, call.Bound, call.Raw)
+				if fault == "stale-proposal" {
+					call.Proposal.Current.PortVersion = rowID(787)
+				}
+				response, err := g.ordinary(ctx, call.Bound, call.Proposal)
 				if (err == nil) != (fault == "ordinary") {
 					t.Fatal("unexpected regular result", err)
 				}
@@ -340,7 +368,7 @@ func TestSupervisorControllerLoss(t *testing.T) {
 			if attempts.Load() != wantAttempts || signals.Load() != 1 || (proof != [32]byte{}) != (fault == "abrupt") {
 				t.Fatal("unexpected loss result", attempts.Load(), signals.Load(), proof != [32]byte{})
 			}
-			if _, err := g.ordinary(ctx, event.Bound, string(undo.request)); !errors.Is(err, ErrPending) || attempts.Load() != wantAttempts {
+			if _, err := g.ordinary(ctx, event.Bound, withdrawalProposal{current, sha256.Sum256(undo.request)}); !errors.Is(err, ErrPending) || attempts.Load() != wantAttempts {
 				t.Fatal("late controller retry")
 			}
 			if h, err := vault.lock(); h != nil || err == nil {
@@ -361,7 +389,10 @@ func TestSupervisorTimeoutAndReopen(t *testing.T) {
 	signals := atomic.Int32{}
 	s := supervisorInputs{target: f.target, epoch: p.Epoch, catalog: f.s,
 		approval: cycleConsent{Consent{p.Approval, true, true, true, true}, true},
-		witness:  f.c.witness, read: f.c.read, remove: f.c.recovery.remove,
+		witness:  f.c.witness, read: f.c.read, remove: func(context.Context, switchGrant) ([]byte, error) {
+			t.Error("unexpected withdrawal")
+			return nil, ErrPending
+		},
 		isolate: func(context.Context, rollbackPlan) error { signals.Add(1); return nil }}
 	check(t, os.Mkdir(s.privateVault().dir, 0700))
 	exe, err := os.Executable()

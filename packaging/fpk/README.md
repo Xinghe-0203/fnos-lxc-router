@@ -1,6 +1,6 @@
 # 飞牛旁路由管理器 · FPK 构建与安装
 
-仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**当前仅可构建未签名调试包，不能用于生产网络。** 本包固定 `--runtime lxc`，不传 `--enable-live`。只做环境检查、镜像管理与网络方案预览，不会启动容器或虚拟机。没有独立 TCP 端口，也没有将虚拟机、OpenClash、固件、虚拟化运行时或安装工具打包。
+仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**当前仅可构建未签名调试包，不能用于生产网络。** 本包固定 `--runtime lxc`，不传 `--enable-live`。可检查环境、管理镜像、预览网络方案并提交本机复核请求。Web 进程不能直接启动容器或虚拟机。没有独立 TCP 端口，也没有将虚拟机、OpenClash、固件、虚拟化运行时或安装工具打包。
 
 应用中心和桌面入口使用「飞牛旁路由管理器」。应用 ID、桌面启动键和统一网关路径不变。名称不表示通过生产验收；调试包仍按下文处理。
 
@@ -32,6 +32,23 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 打包与暂存检查都会用当前源码及本地 Go 工具链离线重建管理器，并与传入的已测试文件逐字节比较。即使面板相同，后端或构建参数不同也可能导致检查失败。请用上面的命令在同一源码树、同一工具链下重新构建并复测，不要跳过检查。比对只证明本次构建一致，不验证代码来源、签名或运行能力。
 
 开发构建不写入本机源码路径或 Git 提交戳。复核时仍应分别记录源码树、Go 和 fnpack 版本、管理器与整包的 SHA-256。相同管理器字节不意味着整个 FPK 可逐字节复现。
+
+## 首次准备无网根盘：配套独立工具
+
+从零准备[固定版本的 OpenWrt 根盘](../../cmd/router-lxc-seed/README.md)时，除了普通包用户运行的管理器、独立复核工具和观察器，还需要 `router-lxc-seed`。按[离线配对说明](../../docs/helper-pair.zh-CN.md)分别取得和独立复核各项摘要；新装流程的三个命令都要带 `-fresh`：
+
+```sh
+python3 -IB packaging/fpk/helper_pair.py export-fresh "$TREE" "$TARGET" "$FPK" "$FPK_SHA" "$BUNDLE"
+# 审核人在独立可信环境重新构建和比对；不得将导出结果直接当作批准摘要。
+python3 -IB packaging/fpk/helper_pair.py check-fresh "$TREE" "$TARGET" "$FPK" "$FPK_SHA" "$BUNDLE" "$APPROVED_PAIR_SHA"
+# 仅在获准的隔离测试结束并取得独立见证记录后使用。
+python3 -IB packaging/fpk/helper_pair.py audit-fresh "$TREE" "$TARGET" "$FPK" "$FPK_SHA" \
+  "$BUNDLE" "$APPROVED_PAIR_SHA" "$EVIDENCE" "$LAUNCH_SHA" "$WITNESS_SHA" "$RECIPE_SHA"
+```
+
+- `fnos-helper-pair/fresh-v1` 从同一 Git 树重建四个程序，核对配对脚本本身，外部目录多一个不可直接执行的 0600 文件 `router-lxc-seed`。原三个命令和 v1 文件集不变，不能混用或降级核验。
+- `fnos-helper-witness/fresh-v1` 在原见证字段上增加 `seed`（与 `helper` 相同的单独安装、属主和权限要求，摘要改为 seed 的摘要）。`proofs` 另需五份不同的原件索引：`approvedSeedSource`、`separateSeedInstall`、`seedInspect`、`seedPrepare`、`seedVerify`。准备工作先于 `create`，原九行观察记录不变。配方摘要与准备盘身份须按根盘说明分别核验，不要上传私密资料。
+- 配对工具不安装、授权或执行 seed 和 root 复核工具；二者均不得放入 FPK 或配成服务。离线核对不能证明系统支持、安装成功或已放行。只适用于未签名的隔离调试包，不能替代正式签名和真机验收。
 
 ## 签名前交接（不生成安装包）
 

@@ -11,6 +11,7 @@ python3 -OB tests/test_openwrt_metadata.py
 python3 -OB tests/test_vm_closeout.py
 python3 -IB tests/test_legacy_copy.py
 python3 -IB tests/test_helper_pair.py
+python3 -IB packaging/fpk/test_fresh_pair.py
 for script in packaging/fpk/{*.sh,src/cmd/*}; do bash -n "$script"; done
 for script in internal/panel/static/*.js; do node --check "$script"; done
 node --test tests/ruby_cache_ui.js tests/local_review.test.js tests/dashboard_expiry.test.js

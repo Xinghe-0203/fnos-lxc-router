@@ -76,6 +76,10 @@ type Evidence struct {
 	PID          int
 	NoNIC        bool
 	Mapping      Mapping
+	// InitGeneration is the boot- and start-bound token verified against
+	// both live observations and the stored record under the control lock.
+	// It is zero when stopped and must not be serialized or shown directly.
+	InitGeneration [32]byte `json:"-"`
 }
 
 // Client has no caller-selectable paths, executables or configuration fragments.
@@ -177,7 +181,10 @@ func (c *Client) Inspect(ctx context.Context, id string) (Evidence, error) {
 	err := c.locked(ctx, func(ctx context.Context) error {
 		s, e := c.check(ctx, Request{Action: "status", ID: id})
 		if e == nil {
-			out = Evidence{s.status(), s.rec.Source.Source, s.pid, true, s.rec.Source.Mapping}
+			out = Evidence{
+				Status: s.status(), RootfsSHA256: s.rec.Source.Source, PID: s.pid,
+				NoNIC: true, Mapping: s.rec.Source.Mapping, InitGeneration: s.rec.Running,
+			}
 		}
 		return e
 	})

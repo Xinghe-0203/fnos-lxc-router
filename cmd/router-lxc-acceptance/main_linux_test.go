@@ -53,7 +53,7 @@ func TestRolesAndLabMarker(t *testing.T) {
 		}
 	}
 	p := testPins
-	line := fmt.Sprintf("%s %s %s %s 2000\n", schema, p.launch, p.manager, p.rootfs)
+	line := fmt.Sprintf("%s %s %s %s 2000\n", markerSchema, p.launch, p.manager, p.rootfs)
 	if got, e := parsePins(line, p.launch, 1000, 1500); e != nil || got != p {
 		t.Fatal("valid pin rejected")
 	}
@@ -235,6 +235,7 @@ func sample(phase string, now int64) (lxclocal.Evidence, receipt) {
 	e := lxclocal.Evidence{Status: s, NoNIC: true, RootfsSHA256: testPins.rootfs, Mapping: lxclocal.Mapping{UIDBase: 100000, GIDBase: 200000}}
 	if s.State == "running" {
 		e.PID = 1234
+		e.InitGeneration = sha256.Sum256([]byte("private init generation"))
 	}
 	return e, receipt{"native-lxc", a.action, a.state, hex.EncodeToString(s.Identity[:]), a.revision, now - 50, "root"}
 }
@@ -253,7 +254,7 @@ func watch(phase string, e lxclocal.Evidence, a receipt, now int64) (record, err
 }
 
 func TestReceiptDoesNotReplaceReadback(t *testing.T) {
-	for _, mode := range []string{"foreign-id", "rootfs", "wrong-role", "other-backend", "edited", "wrong-state", "no-pid", "nic", "mapping",
+	for _, mode := range []string{"foreign-id", "rootfs", "wrong-role", "other-backend", "edited", "wrong-state", "no-pid", "no-generation", "nic", "mapping",
 		"replayed", "future", "old", "different-action", "revision-jump"} {
 		t.Run(mode, func(t *testing.T) {
 			e, a := sample("started", baseMS)
@@ -272,6 +273,8 @@ func TestReceiptDoesNotReplaceReadback(t *testing.T) {
 				e.State = "stopped"
 			case "no-pid":
 				e.PID = 0
+			case "no-generation":
+				e.InitGeneration = [32]byte{}
 			case "nic":
 				e.NoNIC = false
 			case "mapping":
@@ -306,7 +309,7 @@ func trace(t *testing.T) []record {
 		if isProbe(phase) {
 			m := &managerProof{testPins.manager, digest([]byte("lease")), digest([]byte("inode")), "package-user", true,
 				phase != "off" && phase != "closed", false}
-			rows = append(rows, record{schema, testPins.launch, phase, at, m, nil})
+			rows = append(rows, record{traceSchema, testPins.launch, phase, at, m, nil})
 			continue
 		}
 		e, a := sample(phase, at)
@@ -374,6 +377,45 @@ func TestTraceOrderingPinsAndPrivacy(t *testing.T) {
 		rows := trace(t)
 		mutate(rows)
 		verify(t, wire(rows), 3)
+	}
+}
+
+func TestTraceRequiresSameInitGenerationAndRejectsOldSchema(t *testing.T) {
+	rows := trace(t)
+	verify(t, wire(rows), 0)
+	started, _ := sample("started", rows[4].At)
+	stable, receipt := sample("stable", rows[5].At)
+	if started.InitGeneration != stable.InitGeneration || started.PID != stable.PID ||
+		rows[4].Native.Process != rows[5].Native.Process {
+		t.Fatal("the same checked generation must yield the same trace tag")
+	}
+	if strings.Contains(wire(rows), hex.EncodeToString(started.InitGeneration[:])) {
+		t.Fatal("exposed the unscoped native token")
+	}
+
+	stable.InitGeneration = sha256.Sum256([]byte("different init, same host PID and guest identity"))
+	reused, err := watch("stable", stable, receipt, rows[5].At)
+	if err != nil || reused.Native.Subject != rows[5].Native.Subject ||
+		reused.Native.Process == rows[4].Native.Process {
+		t.Fatal("a different verified generation behind the same PID needs a different tag")
+	}
+	rows[5] = reused
+	verify(t, wire(rows), 3)
+
+	for _, onlyOld := range []bool{false, true} {
+		rows = trace(t)
+		for i := range rows {
+			if onlyOld || i == 5 {
+				rows[i].Schema = "fnos-lxc-lab/v1"
+			}
+		}
+		verify(t, wire(rows), 3)
+	}
+
+	stopped, receipt := sample("stopped", baseMS)
+	stopped.InitGeneration = started.InitGeneration
+	if _, err := watch("stopped", stopped, receipt, baseMS); err == nil {
+		t.Fatal("accepted stale running token on stopped evidence")
 	}
 }
 

@@ -107,16 +107,20 @@ func observe(ctx context.Context, p pins, phase string, r *bufio.Reader, inspect
 		return record{}, errors.New("native_subject_or_state_changed")
 	}
 	uid, gid := evidence.Mapping.UIDBase, evidence.Mapping.GIDBase
+	hasGeneration := evidence.InitGeneration != [32]byte{}
 	if !evidence.NoNIC || uid < 65536 || gid < 65536 || uid > 4294901759 || gid > 4294901759 ||
-		(want.state == "running" && evidence.PID <= 1) || (want.state == "stopped" && evidence.PID != 0) {
+		(want.state == "running" && (evidence.PID <= 1 || !hasGeneration)) ||
+		(want.state == "stopped" && (evidence.PID != 0 || hasGeneration)) {
 		return record{}, errors.New("native_isolation_or_pid_unconfirmed")
 	}
 	n.Subject = tag(p.launch, "subject", fmt.Sprintf("%s:%s:%d:%d", id, identity, uid, gid))
 	if want.state == "running" {
-		n.Process = tag(p.launch, "process", fmt.Sprintf("%s:%d", identity, evidence.PID))
+		// The checked token already binds boot, PID, start time and namespaces.
+		// Only emit its launch-scoped, domain-separated derivative.
+		n.Process = tag(p.launch, "init-generation", fmt.Sprintf("%s:%x", identity, evidence.InitGeneration))
 	}
 	n.NoNIC = true
-	return record{schema, p.launch, phase, at, nil, n}, nil
+	return record{traceSchema, p.launch, phase, at, nil, n}, nil
 }
 
 func checkTrace(r *bufio.Reader, p pins) (any, error) {
@@ -132,7 +136,7 @@ func checkTrace(r *bufio.Reader, p pins) (any, error) {
 		if first == 0 {
 			first = row.At
 		}
-		if row.Schema != schema || row.Launch != p.launch || row.Phase != phase || row.At <= previous || row.At-first > 3600000 {
+		if row.Schema != traceSchema || row.Launch != p.launch || row.Phase != phase || row.At <= previous || row.At-first > 3600000 {
 			return nil, errors.New("wrong_run_phase_or_clock")
 		}
 		if isProbe(phase) {

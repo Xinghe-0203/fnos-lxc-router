@@ -71,7 +71,16 @@ func privateDB(t *testing.T) func([]byte) []byte {
 	}
 }
 
-func TestOVSDBPrivateFixture(t *testing.T) {
+func engineNamed(s string) []any { return []any{"named-uuid", s} }
+func engineInsert(table, s string, row ovsOp) ovsOp {
+	return ovsOp{"op": "insert", "table": table, "uuid-name": s, "row": row}
+}
+func engineUpdate(table, id string, row ovsOp) ovsOp {
+	return ovsOp{"op": "update", "table": table, "where": match("_uuid", uuidAtom(id)), "row": row}
+}
+
+func engineLab(t *testing.T) (func([]byte) []byte, func(...ovsOp) []any, AccessPin) {
+	t.Helper()
 	call := privateDB(t)
 	transact := func(ops ...ovsOp) []any {
 		t.Helper()
@@ -96,26 +105,27 @@ func TestOVSDBPrivateFixture(t *testing.T) {
 		}
 		return result
 	}
-	named := func(s string) []any { return []any{"named-uuid", s} }
-	insert := func(table, s string, row ovsOp) ovsOp {
-		return ovsOp{"op": "insert", "table": table, "uuid-name": s, "row": row}
-	}
 	p := labPin()
 	// Only synthetic rows; no actual network device exists.
 	iface := func(m AccessMember, kind string) ovsOp {
 		return ovsOp{"name": m.Name, "type": kind, "ifindex": m.IfIndex, "ofport": m.OFPort, "mtu": p.MTU, "mac_in_use": m.MAC, "admin_state": "up", "link_state": "up"}
 	}
 	port := func(m AccessMember, ref string) ovsOp {
-		return ovsOp{"name": m.Name, "interfaces": named(ref), "vlan_mode": "access", "tag": m.AccessVLAN}
+		return ovsOp{"name": m.Name, "interfaces": engineNamed(ref), "vlan_mode": "access", "tag": m.AccessVLAN}
 	}
-	created := transact(insert("Interface", "local", iface(p.Local, "internal")), insert("Interface", "up", iface(p.Uplink, "system")),
-		insert("Port", "lp", port(p.Local, "local")), insert("Port", "upstream", port(p.Uplink, "up")),
-		insert("Bridge", "lab", ovsOp{"name": p.Local.Name, "ports": []any{"set", []any{named("lp"), named("upstream")}}}),
-		insert("Open_vSwitch", "db", ovsOp{"bridges": named("lab"), "next_cfg": 41, "cur_cfg": 41}))
+	created := transact(engineInsert("Interface", "local", iface(p.Local, "internal")), engineInsert("Interface", "up", iface(p.Uplink, "system")),
+		engineInsert("Port", "lp", port(p.Local, "local")), engineInsert("Port", "upstream", port(p.Uplink, "up")),
+		engineInsert("Bridge", "lab", ovsOp{"name": p.Local.Name, "ports": []any{"set", []any{engineNamed("lp"), engineNamed("upstream")}}}),
+		engineInsert("Open_vSwitch", "db", ovsOp{"bridges": engineNamed("lab"), "next_cfg": 41, "cur_cfg": 41}))
 	uid := func(n int) string { return created[n].(ovsOp)["uuid"].([]any)[1].(string) }
 	p.DatabaseUUID, p.BridgeUUID = uid(5), uid(4)
 	p.Local.PortUUID, p.Local.InterfaceUUID = uid(2), uid(0)
 	p.Uplink.PortUUID, p.Uplink.InterfaceUUID = uid(3), uid(1)
+	return call, transact, p
+}
+
+func TestOVSDBPrivateFixture(t *testing.T) {
+	call, transact, p := engineLab(t)
 	read := func() switchState {
 		t.Helper()
 		q, e := selectOnly(p, testID)
@@ -126,9 +136,6 @@ func TestOVSDBPrivateFixture(t *testing.T) {
 			t.Fatalf("read fixed: %v %s", e, raw)
 		}
 		return s
-	}
-	update := func(table, id string, row ovsOp) ovsOp {
-		return ovsOp{"op": "update", "table": table, "where": match("_uuid", uuidAtom(id)), "row": row}
 	}
 	refused := func(tx portTransaction) {
 		t.Helper()
@@ -144,16 +151,16 @@ func TestOVSDBPrivateFixture(t *testing.T) {
 	before := read()
 	stale, e := testPortIntent(t, p, before).attach()
 	check(t, e)
-	transact(update("Port", p.Uplink.PortUUID, ovsOp{"tag": 77}))
-	transact(update("Port", p.Uplink.PortUUID, ovsOp{"tag": 88}))
+	transact(engineUpdate("Port", p.Uplink.PortUUID, ovsOp{"tag": 77}))
+	transact(engineUpdate("Port", p.Uplink.PortUUID, ovsOp{"tag": 88}))
 	refused(stale)
 	// Existing owner marker elsewhere must refuse a fresh attach even if the name is free.
 	claim := testPortIntent(t, p, read())
-	transact(update("Port", p.Uplink.PortUUID, ovsOp{"external_ids": []any{"map", []any{claim.tags()[0]}}}))
+	transact(engineUpdate("Port", p.Uplink.PortUUID, ovsOp{"external_ids": []any{"map", []any{claim.tags()[0]}}}))
 	conflict, e := testPortIntent(t, p, read()).attach()
 	check(t, e)
 	refused(conflict)
-	transact(update("Port", p.Uplink.PortUUID, ovsOp{"external_ids": []any{"map", []any{}}}))
+	transact(engineUpdate("Port", p.Uplink.PortUUID, ovsOp{"external_ids": []any{"map", []any{}}}))
 	i := testPortIntent(t, p, read())
 	tx, e := i.attach()
 	check(t, e)
@@ -215,29 +222,29 @@ func TestOVSDBPrivateFixture(t *testing.T) {
 	// acknowledged the change or observed the expected kernel veth.
 	refused(rollback())
 	// Simulate the system daemon's acknowledgement and interface observations.
-	transact(update("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 42}),
-		update("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
+	transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 42}),
+		engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
 	// Refuse a stale rollback and a fresh one if a third party changed ownership.
 	staleremove := rollback()
-	transact(update("Port", rows.Port, ovsOp{"external_ids": []any{"map", []any{}}}))
+	transact(engineUpdate("Port", rows.Port, ovsOp{"external_ids": []any{"map", []any{}}}))
 	refused(staleremove)
 	refused(rollback())
-	transact(update("Port", rows.Port, ovsOp{"external_ids": i.labels()}))
+	transact(engineUpdate("Port", rows.Port, ovsOp{"external_ids": i.labels()}))
 	for _, wrong := range []ovsOp{{"ifindex": 9999}, {"mac_in_use": "02:08:08:08:08:08"}, {"mtu": 1280}} {
-		transact(update("Interface", rows.Intf, wrong))
+		transact(engineUpdate("Interface", rows.Intf, wrong))
 		refused(rollback())
-		transact(update("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
+		transact(engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
 	}
 	// A mirror on a different bridge is a weak reference. OVS would
 	// silently prune it on deletion without the explicit exclusion.
-	transact(insert("Mirror", "watch", ovsOp{"name": "mirror_lab", "output_port": uuidAtom(rows.Port)}),
-		insert("Bridge", "other", ovsOp{"name": "other_lab", "mirrors": named("watch")}),
-		update("Open_vSwitch", p.DatabaseUUID, ovsOp{"bridges": []any{"set", []any{uuidAtom(p.BridgeUUID), named("other")}}}))
+	transact(engineInsert("Mirror", "watch", ovsOp{"name": "mirror_lab", "output_port": uuidAtom(rows.Port)}),
+		engineInsert("Bridge", "other", ovsOp{"name": "other_lab", "mirrors": engineNamed("watch")}),
+		engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"bridges": []any{"set", []any{uuidAtom(p.BridgeUUID), engineNamed("other")}}}))
 	refused(rollback())
 	if len(readRows("Mirror", "output_port")) != 1 {
 		t.Fatal("weak reference was disturbed")
 	}
-	transact(update("Open_vSwitch", p.DatabaseUUID, ovsOp{"bridges": uuidAtom(p.BridgeUUID)}))
+	transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"bridges": uuidAtom(p.BridgeUUID)}))
 	if len(readRows("Port", "_uuid")) != 3 || len(readRows("Interface", "_uuid")) != 3 {
 		t.Fatal("failed rollback modified state")
 	}
@@ -250,7 +257,7 @@ func TestOVSDBPrivateFixture(t *testing.T) {
 	if len(readRows("Port", "_uuid")) != 2 || len(readRows("Interface", "_uuid")) != 2 {
 		t.Fatal("rollback left residual rows")
 	}
-	transact(update("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 43}))
+	transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 43}))
 	if read().Sequence != 43 {
 		t.Fatal("unexpected final configuration")
 	}

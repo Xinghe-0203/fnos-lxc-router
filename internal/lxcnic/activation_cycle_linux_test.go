@@ -37,11 +37,17 @@ func newCycleLab(t *testing.T) *cycleLab {
 	t.Helper()
 	m, _, d, i := pendingFixture(t)
 	d.close()
+	return cycleLabAt(t, m.store, labTarget(i))
+}
+
+func labTarget(i portIntent) cycleTarget {
 	k := cycleLink{Identity: i.Saved.Profile.Identity, UCI: i.Saved.Profile.UCI, Revision: i.Approved.Revision,
 		HostNS: 310, PeerNS: 401, HostLinkNS: 401, PeerLinkNS: 310, HostKind: "veth", PeerKind: "veth", PeerName: "eth0",
 		HostIndex: i.HostIndex, PeerIndex: 3, HostIfLink: 3, PeerIfLink: i.HostIndex,
 		HostName: i.name(), HostMAC: i.HostMAC, PeerMAC: i.Saved.Profile.Request.MAC, MTU: i.Pin.MTU, Baseline: [32]byte{71}}
-	return cycleLabAt(t, m.store, cycleTarget{i, k})
+	k.Switch = sampleEndpoint()
+	k.Switch.NetNS = k.HostNS
+	return cycleTarget{i, k}
 }
 
 func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
@@ -121,9 +127,9 @@ func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
 		f.watch = rollbackWatch{p, [32]byte{99}}
 		return f.watch, nil
 	}
-	f.c.attach = func(ctx context.Context, w rollbackWatch, request string) ([]byte, error) {
+	f.c.attach = func(ctx context.Context, grant switchGrant) ([]byte, error) {
 		event("attach")
-		if w != f.watch || request != string(attached.request) || ctx.Err() != nil || f.stage != cutBefore {
+		if grant.order != (switchOrder{watch: f.watch}) || ctx.Err() != nil || f.stage != cutBefore {
 			t.Fatal("unexpected write")
 		}
 		f.stage = cutInserted
@@ -137,10 +143,10 @@ func cycleLabAt(t *testing.T, s storage, target cycleTarget) *cycleLab {
 		}
 		return b, nil
 	}
-	f.c.recovery.remove = func(ctx context.Context, b guardedRows, request string) ([]byte, error) {
+	f.c.recovery.remove = func(ctx context.Context, b guardedRows, request withdrawalProposal) ([]byte, error) {
 		event("remove")
 		deadline, ok := ctx.Deadline()
-		if b.Watch != f.watch || b.Rows != remove.Rows || request != string(removed.request) || f.stage != cutInserted ||
+		if b.Watch != f.watch || b.Rows != remove.Rows || request != (withdrawalProposal{remove, sha256.Sum256(removed.request)}) || f.stage != cutInserted ||
 			ctx.Err() != nil || !ok || !deadline.Equal(b.Watch.Plan.Until) {
 			t.Fatal("unguarded removal")
 		}
@@ -272,6 +278,7 @@ func TestIsolatedCycleMissingBoundary(t *testing.T) {
 		func(x *cycleTarget) { x.Link.HostIfLink++ }, func(x *cycleTarget) { x.Link.PeerIfLink++ },
 		func(x *cycleTarget) { x.Link.PeerMAC = x.Link.HostMAC }, func(x *cycleTarget) { x.Link.Baseline = [32]byte{} },
 		func(x *cycleTarget) { x.Intent.Approved.Revision += 2 },
+		func(x *cycleTarget) { x.Link.Switch.NetNS++ }, func(x *cycleTarget) { x.Link.Switch.Start = 0 },
 	} {
 		x := f.target
 		edit(&x)
@@ -350,8 +357,8 @@ func TestIsolatedCycleFaults(t *testing.T) {
 				}
 				return w, err
 			}
-			f.c.attach = func(ctx context.Context, w rollbackWatch, s string) ([]byte, error) {
-				response, err := original.attach(ctx, w, s)
+			f.c.attach = func(ctx context.Context, grant switchGrant) ([]byte, error) {
+				response, err := original.attach(ctx, grant)
 				switch fault {
 				case "lost-reply":
 					return response, private
@@ -369,7 +376,7 @@ func TestIsolatedCycleFaults(t *testing.T) {
 				}
 				return v, err
 			}
-			f.c.recovery.remove = func(ctx context.Context, b guardedRows, s string) ([]byte, error) {
+			f.c.recovery.remove = func(ctx context.Context, b guardedRows, s withdrawalProposal) ([]byte, error) {
 				response, err := original.recovery.remove(ctx, b, s)
 				if fault == "remove" {
 					return response, private

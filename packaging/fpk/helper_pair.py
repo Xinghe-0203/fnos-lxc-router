@@ -23,8 +23,11 @@ sys.path.insert(0, str(HERE))
 import compare_return as fpk
 
 MANAGER, REVIEW, OBSERVER = "router-manager", "router-lxc-review", "router-lxc-acceptance"
+SEED = "router-lxc-seed"
 TOOLS = (MANAGER, REVIEW, OBSERVER)
 FILES = {"pair.json", REVIEW, OBSERVER}
+FRESH_SCHEMA = "fnos-helper-pair/fresh-v1"
+SEED_PROOFS = {"approvedSeedSource", "separateSeedInstall", "seedInspect", "seedPrepare", "seedVerify"}
 EVIDENCE = {"launch.json", "trace.jsonl", "witness.json"}
 ZERO = "0000000000000000"
 PROOFS = {"targetSupport", "appCenterInstall", "approvedHelperSource", "separateRootInstall",
@@ -36,7 +39,8 @@ ACCESS = {"anonymous": "denied", "ordinary": "denied", "ordinaryWithKey": "denie
           "submission": "fnos-gateway", "confirmation": "separate-tty"}
 USAGE = """helper_pair.py export TREE TARGET_VERSION FPK FPK_SHA256 NEW_PRIVATE_DIR
 helper_pair.py check  TREE TARGET_VERSION FPK FPK_SHA256 PRIVATE_DIR APPROVED_PAIR_SHA256
-helper_pair.py audit  TREE TARGET_VERSION FPK FPK_SHA256 PRIVATE_DIR APPROVED_PAIR_SHA256 EVIDENCE_DIR LAUNCH_SHA256 WITNESS_SHA256 RECIPE_SHA256"""
+helper_pair.py audit  TREE TARGET_VERSION FPK FPK_SHA256 PRIVATE_DIR APPROVED_PAIR_SHA256 EVIDENCE_DIR LAUNCH_SHA256 WITNESS_SHA256 RECIPE_SHA256
+For first disk preparation use export-fresh, check-fresh, audit-fresh with the same arguments."""
 
 
 class Hold(Exception):
@@ -97,11 +101,13 @@ def command(argv, cwd, env, data=b""):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
-def snapshot(tree, dest, env):
+def snapshot(tree, dest, env, fresh=False):
     """Read exact tracked blobs. No checkout, untracked embeds, filters or project scripts."""
     git = ["/usr/bin/git", "--no-optional-locks", "--no-replace-objects"]
     paths = ["go.mod", "internal", *(f"cmd/{t}" for t in TOOLS), "packaging/fpk/src",
              "packaging/fpk/assets", "packaging/fpk/verify.py", "packaging/fpk/compare_return.py"]
+    if fresh:
+        paths.extend(["cmd/" + SEED, "packaging/fpk/helper_pair.py"])
     need(command(git + ["cat-file", "-t", tree], ROOT, env) == b"tree\n", "expected_tree")
     listing = command(git + ["ls-tree", "-rlz", tree, "--", *paths], ROOT, env)
     entries = {}
@@ -135,6 +141,10 @@ def snapshot(tree, dest, env):
     need(not contents.read(1) and "go.mod" in hashes and
          all(name in hashes for name in ("packaging/fpk/verify.py", "packaging/fpk/compare_return.py",
                                         "packaging/fpk/src/manifest")), "incomplete_source")
+    if fresh:
+        need("packaging/fpk/helper_pair.py" in hashes and
+             any(p.startswith("cmd/" + SEED + "/") and p.endswith(".go") for p in hashes),
+             "missing_fresh_source")
     return fpk.digest(canonical(hashes))
 
 
@@ -156,7 +166,7 @@ def package(data, manager):
         raise Hold("unexpected_debug_package") from None
 
 
-def build(work, tree, target, source, expected):
+def build(work, tree, target, source, expected, fresh=False):
     need(pin(tree, 40) and pin(expected), "invalid_build_pin")
     data = read(source, fpk.LIMIT, private=False)
     need(fpk.digest(data) == expected, "package_pin_mismatch")
@@ -171,11 +181,12 @@ def build(work, tree, target, source, expected):
     env["GOCACHE"] = str(work / "cache")
     src = work / "source"
     src.mkdir()
-    inputs = snapshot(tree, src, env)
+    inputs = snapshot(tree, src, env, fresh)
     toolchain = command([go, "version"], src, env).decode("ascii").strip()
     need(re.fullmatch(r"go version go1\.[0-9]+(?:\.[0-9]+)? linux/amd64", toolchain), "unexpected_go")
     bins = {}
-    for name in TOOLS:
+    tools = TOOLS + (SEED,) if fresh else TOOLS
+    for name in tools:
         exe = work / name
         command([go, "build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w",
                  "-o", str(exe), "./cmd/" + name], src, env)
@@ -185,32 +196,41 @@ def build(work, tree, target, source, expected):
         bins[name] = exe.read_bytes()
     meta = package(data, bins[MANAGER])
     need(version(target) >= version(meta["os_min_version"]), "target_too_old")
-    pair = {"schema": "fnos-helper-pair/v1", "app": meta["appname"], "version": meta["version"],
+    pair = {"schema": FRESH_SCHEMA if fresh else "fnos-helper-pair/v1",
+            "app": meta["appname"], "version": meta["version"],
             "target": target, "arch": "amd64", "go": toolchain, "tree": tree, "inputsSha256": inputs,
             "packageSha256": expected, "kind": "unsigned-debug-only", "profile": "linux-amd64-v1-static",
             "binaries": {key: fpk.digest(val) for key, val in bins.items()}}
     need(distinct([expected, inputs, *pair["binaries"].values()]), "duplicate_build_digest")
-    return pair, {"pair.json": canonical(pair), REVIEW: bins[REVIEW], OBSERVER: bins[OBSERVER]}
+    return pair, {"pair.json": canonical(pair), **{name: bins[name] for name in tools if name != MANAGER}}
+
+
+def artifacts(files):
+    # Only the trusted rebuild chooses the profile, never the received directory.
+    need(set(files) in (FILES, FILES | {SEED}), "unexpected_rebuild_outputs")
+    return (REVIEW, OBSERVER, SEED, "pair.json") if SEED in files else (REVIEW, OBSERVER, "pair.json")
 
 
 def export(directory_path, files):
     # Never reuse a directory or publish an executable helper. Write the
     # manifest last. Discard any failed export, including a failed sync.
+    names = artifacts(files)
     directory(directory_path.parent)
     directory_path.mkdir(mode=0o700)
-    for name in (REVIEW, OBSERVER, "pair.json"):
+    for name in names:
         fd = os.open(directory_path / name, os.O_EXCL | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(files[name])
             f.flush()
             os.fsync(f.fileno())
-    directory(directory_path, FILES)
+    directory(directory_path, set(names))
 
 
 def match(directory_path, files, expected):
     need(pin(expected) and fpk.digest(files["pair.json"]) == expected, "unapproved_pair")
-    directory(directory_path, FILES)
-    for name in FILES:
+    names = artifacts(files)
+    directory(directory_path, set(names))
+    for name in names:
         need(read(directory_path / name, fpk.LIMIT) == files[name], "pair_artifact_mismatch")
 
 
@@ -239,8 +259,11 @@ def witness_check(raw, witness_pin, pair, launch, rootfs, trace):
     proofs = w.get("proofs")
     uid, gid = w.get("packageUid"), w.get("packageGid")
     need(all(type(n) is int and 0 < n < 2**32 - 1 for n in (uid, gid)), "invalid_package_account")
-    need(type(proofs) is dict and set(proofs) == PROOFS, "incomplete_install_or_access_proof")
+    fresh = pair.get("schema") == FRESH_SCHEMA
     binaries = pair["binaries"]
+    need(set(binaries) == (set(TOOLS) | {SEED} if fresh else set(TOOLS)), "unexpected_tool_set")
+    required = PROOFS | SEED_PROOFS if fresh else PROOFS
+    need(type(proofs) is dict and set(proofs) == required, "incomplete_install_or_access_proof")
     pair_pin, trace_pin = fpk.digest(canonical(pair)), fpk.digest(trace)
     rows = [record(line) for line in trace.splitlines(keepends=True)]
     need(len(rows) == 9, "incomplete_trace")
@@ -266,6 +289,11 @@ def witness_check(raw, witness_pin, pair, launch, rootfs, trace):
                    "trustedAncestors": True, "links": 1},
         "access": ACCESS, "operators": operators, "proofs": proofs,
     }
+    if fresh:
+        # Preparation precedes the existing nine observations; it is not a fourth
+        # runtime control verb and must not be handed to the package user.
+        expected["schema"] = "fnos-helper-witness/fresh-v1"
+        expected["seed"] = {**expected["helper"], "sha256": binaries[SEED]}
     # Distinguish booleans and integers; do not accept extra or unbound fields.
     need(canonical(w) == canonical(expected), "different_install_account_or_receipt")
 
@@ -289,10 +317,12 @@ def audit(work, evidence, pair, launch, witness_pin, rootfs):
 
 
 def main(args):
-    if not args or len(args) != {"export": 6, "check": 7, "audit": 11}.get(args[0], -1):
+    mode = args[0].removesuffix("-fresh") if args else ""
+    if len(args) != {"export": 6, "check": 7, "audit": 11}.get(mode, -1):
         print(USAGE, file=sys.stderr)
         return 2
-    mode, tree, target, package_path, package_pin, bundle_path, *extra = args
+    action, tree, target, package_path, package_pin, bundle_path, *extra = args
+    fresh = action != mode
     os.umask(0o077)
     try:
         need(0 < os.getuid() == os.geteuid() and 0 < os.getgid() == os.getegid(), "nonroot_required")
@@ -303,7 +333,9 @@ def main(args):
              (mode != "audit" or Path(extra[1]).is_absolute()), "absolute_paths_required")
         with tempfile.TemporaryDirectory(prefix="fnos-pair.") as temp:
             work = Path(temp).resolve()
-            pair, files = build(work, tree, target, Path(package_path), package_pin)
+            pair, files = build(work, tree, target, Path(package_path), package_pin, fresh)
+            need(fresh == (pair.get("schema") == FRESH_SCHEMA) == (SEED in files),
+                 "different_pair_profile")
             if mode == "export":
                 export(bundle, files)
             expected = fpk.digest(files["pair.json"]) if mode == "export" else extra[0]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -237,6 +238,26 @@ func created(t *testing.T) (*Client, *fakeHost, Request) {
 	return c, h, Request{Action: "start", ID: op.ID}
 }
 
+func TestInspectDoesNotTrustReusedPIDOrSerializeInitGeneration(t *testing.T) {
+	c, h, op := created(t)
+	run(t, c, op)
+	e, err := c.Inspect(t.Context(), op.ID)
+	must(t, err)
+	if e.PID != 321 || e.InitGeneration == [32]byte{} {
+		t.Fatal("missing running evidence")
+	}
+	b, err := json.Marshal(e)
+	must(t, err)
+	if strings.Contains(string(b), "InitGeneration") {
+		t.Fatal("serialized private init generation")
+	}
+	n := len(h.writes())
+	h.token[0]++ // The two new observations agree on PID 321, but not on the saved generation.
+	if stale, err := c.Inspect(t.Context(), op.ID); !errors.Is(err, ErrChanged) || stale != (Evidence{}) || len(h.writes()) != n {
+		t.Fatal("accepted a different init behind the same PID")
+	}
+}
+
 func TestNativeLifecycleAndIndependentReopen(t *testing.T) {
 	c, h, op := prepared(t)
 	ctx := t.Context()
@@ -268,6 +289,13 @@ func TestNativeLifecycleAndIndependentReopen(t *testing.T) {
 		must(t, err)
 		if h.reads-before != 2 || e.Status != got || e.RootfsSHA256 != op.RootfsSHA256 || !e.NoNIC || e.PID != step.pid || e.Mapping != shifted {
 			t.Fatalf("bad evidence after %s", step.action)
+		}
+		wantGeneration := [32]byte{}
+		if e.State == "running" {
+			wantGeneration = h.token
+		}
+		if e.InitGeneration != wantGeneration {
+			t.Fatalf("wrong confirmed init generation after %s", step.action)
 		}
 		if !absent(c.meta(op.ID, ".pending")) {
 			t.Fatal("settled mutation still pending")

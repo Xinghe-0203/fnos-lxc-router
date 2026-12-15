@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// Package-private, transport-free rehearsal of one attach AND its mandatory
+// Package-private, isolated rehearsal of one attach AND its mandatory
 // removal while forwarding stays inhibited. There is no "keep attached"
-// branch. Only test doubles implement these boundaries. In particular the
+// branch. Only tests assemble these boundaries. In particular the
 // existing read-only Native.WithStoppedIdentity must never be used here.
 type cycleLink struct {
 	Identity, UCI                                [32]byte
@@ -22,6 +22,8 @@ type cycleLink struct {
 	MTU                                          int
 	// Independently pinned control path, host routes, DNS and bridge devices.
 	Baseline [32]byte
+	// Bind both actors and the one-time consent to the same OVS generation.
+	Switch switchEndpoint
 }
 
 type cycleTarget struct {
@@ -36,7 +38,7 @@ func (t cycleTarget) valid() bool {
 		k.HostLinkNS == k.PeerNS && k.PeerLinkNS == k.HostNS && k.HostKind == "veth" && k.PeerKind == "veth" &&
 		k.PeerIndex > 1 && k.PeerIndex <= 2147483647 && k.HostIfLink == k.PeerIndex && k.PeerIfLink == k.HostIndex &&
 		k.HostName == i.name() && k.PeerName == "eth0" && k.HostMAC == i.HostMAC && k.PeerMAC == i.Saved.Profile.Request.MAC && k.MTU == i.Pin.MTU &&
-		k.Baseline != [32]byte{}
+		k.Baseline != [32]byte{} && k.Switch.valid() && k.Switch.NetNS == k.HostNS
 }
 
 type cycleReview struct {
@@ -88,7 +90,7 @@ type guardedRows struct {
 type cycleRollback struct {
 	arm     func(context.Context, rollbackPlan) (rollbackWatch, error)
 	pin     func(context.Context, guardedRows, string) (guardedRows, error)
-	remove  func(context.Context, guardedRows, string) ([]byte, error)
+	remove  func(context.Context, guardedRows, withdrawalProposal) ([]byte, error)
 	isolate func(context.Context, rollbackPlan) error
 }
 
@@ -100,7 +102,7 @@ type isolatedCycle struct {
 	acquire  func(context.Context, cycleTarget) (cycleLease, error)
 	witness  func(context.Context, [32]byte) (cycleWitness, error)
 	read     cycleReader
-	attach   func(context.Context, rollbackWatch, string) ([]byte, error)
+	attach   cycleWriter
 	recovery cycleRollback
 }
 
@@ -223,7 +225,7 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.File
 		}
 	}()
 	watch, err := c.recovery.arm(apply, p)
-	if err != nil || watch.Plan != p || watch.ID == none || watch.ID == p.Epoch || apply.Err() != nil || recovery.Err() != nil {
+	if err != nil || watch.Plan != p || watch.ID == none || watch.ID == p.Epoch || watch.ID == p.Approval || p.Epoch == p.Approval || apply.Err() != nil || recovery.Err() != nil {
 		return none
 	}
 	tx, err := i.attach()
@@ -234,7 +236,9 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.File
 		!c.witnessed(apply, t, p.Epoch, watch.ID) || !stable() || apply.Err() != nil || recovery.Err() != nil {
 		return none
 	}
-	raw, err := c.attach(apply, watch, string(tx.request))
+	raw, err := c.attach.attempt(apply, switchOrder{watch: watch}, func(ctx context.Context) bool {
+		return apply.Err() == nil && recovery.Err() == nil && c.witnessed(ctx, t, p.Epoch, watch.ID) && stable()
+	})
 	if err != nil {
 		return none
 	}
@@ -268,7 +272,7 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.File
 	if err != nil || !c.witnessed(recovery, t, p.Epoch, watch.ID) || !stable() || recovery.Err() != nil {
 		return none
 	}
-	raw, err = c.recovery.remove(recovery, bound, string(undo.request))
+	raw, err = c.recovery.remove(recovery, bound, withdrawalProposal{after, sha256.Sum256(undo.request)})
 	if err != nil {
 		return none
 	}

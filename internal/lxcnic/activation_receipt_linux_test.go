@@ -26,8 +26,8 @@ func TestInsertionArchivalBeforeRemoval(t *testing.T) {
 	src := f.c
 	path := filepath.Join(f.s.dir, activationInsertName)
 	var reply []byte
-	f.c.attach = func(ctx context.Context, w rollbackWatch, req string) ([]byte, error) {
-		b, err := src.attach(ctx, w, req)
+	f.c.attach = func(ctx context.Context, grant switchGrant) ([]byte, error) {
+		b, err := src.attach(ctx, grant)
 		// The exact frame is evidence, not just the normalized JSON.
 		reply = append(b, bytes.Repeat([]byte(" "), maxActivationReply-len(b))...)
 		return reply, err
@@ -38,7 +38,7 @@ func TestInsertionArchivalBeforeRemoval(t *testing.T) {
 		}
 		return src.recovery.pin(ctx, b, raw)
 	}
-	f.c.recovery.remove = func(ctx context.Context, b guardedRows, req string) ([]byte, error) {
+	f.c.recovery.remove = func(ctx context.Context, b guardedRows, req withdrawalProposal) ([]byte, error) {
 		st, err := os.Lstat(path)
 		check(t, err)
 		e := readInsertFixture(t, path)
@@ -75,8 +75,8 @@ func TestInsertionArchiveRequiresBothPins(t *testing.T) {
 			f := newCycleLab(t)
 			path := filepath.Join(f.s.dir, activationInsertName)
 			original := f.c
-			f.c.attach = func(ctx context.Context, w rollbackWatch, s string) ([]byte, error) {
-				data, err := original.attach(ctx, w, s)
+			f.c.attach = func(ctx context.Context, grant switchGrant) ([]byte, error) {
+				data, err := original.attach(ctx, grant)
 				switch fault {
 				case "lost":
 					return data, ErrPending

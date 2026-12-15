@@ -22,7 +22,11 @@ import (
 )
 
 const marker = "/run/fnos-router-acceptance.pin"
-const schema = "fnos-lxc-lab/v1"
+
+// The local authorization marker is unchanged. Old trace rows used only
+// the numeric PID; they do not establish continuity of an init generation.
+const markerSchema = "fnos-lxc-lab/v1"
+const traceSchema = "fnos-lxc-lab/v2"
 const usage = "router-lxc-acceptance [probe|runtime] --isolated-fnos-test-vm PHASE LAUNCH_SHA256 | verify LAUNCH_SHA256 MANAGER_SHA256 ROOTFS_SHA256"
 
 type pins struct{ launch, manager, rootfs string }
@@ -76,7 +80,7 @@ func private(path string, owner uint32, mode os.FileMode, limit int64) ([]byte, 
 func parsePins(line, run string, created, now int64) (pins, error) {
 	fields := strings.Fields(line)
 	bad := errors.New("lab_pin_invalid_or_expired")
-	if len(fields) != 5 || fields[0] != schema || line != strings.Join(fields, " ")+"\n" || fields[1] != run {
+	if len(fields) != 5 || fields[0] != markerSchema || line != strings.Join(fields, " ")+"\n" || fields[1] != run {
 		return pins{}, bad
 	}
 	p := pins{run, fields[2], fields[3]}

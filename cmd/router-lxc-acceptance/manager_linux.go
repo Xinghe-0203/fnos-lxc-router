@@ -183,7 +183,7 @@ func probe(ctx context.Context, p pins, phase string) (record, error) {
 	}
 	generation := tag(p.launch, "file", fmt.Sprintf("%d:%d:%d", st.Dev, st.Ino, st.Ctim.Nano()))
 	m := &managerProof{p.manager, tag(p.launch, "lease", string(lease)), generation, "package-user", true, visible, ready}
-	return record{schema, p.launch, phase, time.Now().UnixMilli(), m, nil}, nil
+	return record{traceSchema, p.launch, phase, time.Now().UnixMilli(), m, nil}, nil
 }
 
 func checkManager(ctx context.Context, t http.RoundTripper, key []byte, visible bool) (bool, error) {

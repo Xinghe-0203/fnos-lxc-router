@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-// Offline codec only. There is deliberately no transport for these messages.
+// The private exercise transport reconstructs these transactions by role.
 // A future controller must own the lease, veth and an independent recovery
 // channel; neither the preflight digest nor this value grants authorization.
 type portIntent struct {

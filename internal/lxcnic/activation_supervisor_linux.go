@@ -24,7 +24,7 @@ type supervisorInputs struct {
 	catalog  storage
 	read     cycleReader
 	witness  func(context.Context, [32]byte) (cycleWitness, error)
-	remove   func(context.Context, guardedRows, string) ([]byte, error)
+	remove   cycleWriter
 	isolate  func(context.Context, rollbackPlan) error
 }
 
@@ -147,7 +147,7 @@ func (g *cycleSupervisor) pin(ctx context.Context, b guardedRows, raw string) (g
 // The normal and controller-loss paths share a single write-ahead fence.
 // An uncertain response, an interrupted send or an earlier claim permanently
 // forbids a second call, even if an observation still shows the two rows.
-func (g *cycleSupervisor) dispatch(ctx context.Context, b guardedRows, request string, stable func() bool) ([]byte, removalPin, error) {
+func (g *cycleSupervisor) dispatch(ctx context.Context, b guardedRows, request withdrawalProposal, stable func() bool) ([]byte, removalPin, error) {
 	var empty removalPin
 	if g.spent || !g.pinned || b != g.bound || ctx == nil || ctx.Err() != nil || !g.intact() {
 		g.spent = true
@@ -162,18 +162,19 @@ func (g *cycleSupervisor) dispatch(ctx context.Context, b guardedRows, request s
 		return nil, empty, ErrPending
 	}
 	tx, err := i.rollback(current)
-	if err != nil || (!g.ended && request != string(tx.request)) {
+	proposal := withdrawalProposal{current, sha256.Sum256(tx.request)}
+	if err != nil || (!g.ended && request != proposal) {
 		return nil, empty, ErrPending
 	}
-	g.fence = digest(struct {
-		Bound   guardedRows
-		Request [32]byte
-	}{b, sha256.Sum256(tx.request)})
+	g.fence = withdrawalFence(b, proposal.Request)
 	if g.fence == [32]byte{} || g.d.createJSON(".withdrawal-attempted", g.fence, g.intact) != nil ||
 		!g.witnessed(deadline) || !g.intact() || !stable() || deadline.Err() != nil {
 		return nil, empty, ErrPending
 	}
-	raw, err := g.remove(deadline, b, string(tx.request))
+	order := switchOrder{g.watch, current, b.ReplySHA256, g.fence}
+	raw, err := g.remove.attempt(deadline, order, func(ctx context.Context) bool {
+		return g.witnessed(ctx) && g.intact() && stable()
+	})
 	if err != nil || deadline.Err() != nil {
 		return nil, empty, ErrPending
 	}
@@ -189,7 +190,7 @@ func (g *cycleSupervisor) witnessed(ctx context.Context) bool {
 
 // During ordinary removal the controller itself holds and verifies the NIC
 // catalog under lock. Its request must match a fresh supervisor projection.
-func (g *cycleSupervisor) ordinary(ctx context.Context, b guardedRows, req string) ([]byte, error) {
+func (g *cycleSupervisor) ordinary(ctx context.Context, b guardedRows, req withdrawalProposal) ([]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed.Load() || g.ended {
@@ -256,7 +257,7 @@ func (g *cycleSupervisor) afterLoss(ctx context.Context, d *lockedDir) [32]byte 
 	if !stable() || !g.witnessed(ctx) {
 		return none
 	}
-	_, before, err := g.dispatch(ctx, g.bound, "", stable)
+	_, before, err := g.dispatch(ctx, g.bound, withdrawalProposal{}, stable)
 	if err != nil {
 		return none
 	}
