@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -123,16 +124,28 @@ func observe(ctx context.Context, p pins, phase string, r *bufio.Reader, inspect
 	return record{traceSchema, p.launch, phase, at, nil, n}, nil
 }
 
-func checkTrace(r *bufio.Reader, p pins) (any, error) {
+// The network audit may only follow an intact, strictly earlier no-NIC
+// sequence. Keep the original verify command's EOF requirement separate.
+type traceSummary struct {
+	wireSHA256  string
+	first, last int64
+	subject     string
+	full        bool
+}
+
+func nativeSequence(r *bufio.Reader, p pins) (*traceSummary, error) {
 	var first, previous int64
 	var process, subject, lease, key string
 	receipts := make(map[string]bool)
 	full := true
+	traceHash := sha256.New()
 	for _, phase := range order {
 		var row record
-		if _, err := readRow(r, &row); err != nil {
+		b, err := readRow(r, &row)
+		if err != nil {
 			return nil, err
 		}
+		traceHash.Write(b)
 		if first == 0 {
 			first = row.At
 		}
@@ -168,9 +181,17 @@ func checkTrace(r *bufio.Reader, p pins) (any, error) {
 		}
 		previous = row.At
 	}
+	return &traceSummary{hex.EncodeToString(traceHash.Sum(nil)), first, previous, subject, full}, nil
+}
+
+func checkTrace(r *bufio.Reader, p pins) (any, error) {
+	checked, err := nativeSequence(r, p)
+	if err != nil {
+		return nil, err
+	}
 	if !eof(r) {
 		return nil, errors.New("unexpected_trailing_data")
 	}
-	return map[string]any{"status": "offline_records_consistent_only", "hostPreflightAllSamples": full,
+	return map[string]any{"status": "offline_records_consistent_only", "hostPreflightAllSamples": checked.full,
 		"webRole": "package-user", "operatorRole": "root", "gatewayVerified": false, "forwardingVerified": false, "releaseAuthorized": false}, nil
 }

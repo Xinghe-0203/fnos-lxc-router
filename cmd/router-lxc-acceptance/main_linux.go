@@ -27,7 +27,7 @@ const marker = "/run/fnos-router-acceptance.pin"
 // the numeric PID; they do not establish continuity of an init generation.
 const markerSchema = "fnos-lxc-lab/v1"
 const traceSchema = "fnos-lxc-lab/v2"
-const usage = "router-lxc-acceptance [probe|runtime] --isolated-fnos-test-vm PHASE LAUNCH_SHA256 | verify LAUNCH_SHA256 MANAGER_SHA256 ROOTFS_SHA256"
+const usage = "router-lxc-acceptance [probe|runtime] --isolated-fnos-test-vm PHASE LAUNCH_SHA256 | verify LAUNCH_SHA256 MANAGER_SHA256 ROOTFS_SHA256 | verify-ovs LAUNCH_SHA256 MANAGER_SHA256 ROOTFS_SHA256 PLAN_SHA256 AUDIT_SHA256"
 
 type pins struct{ launch, manager, rootfs string }
 
@@ -150,6 +150,13 @@ func readRow(r *bufio.Reader, dst any) ([]byte, error) {
 func eof(r *bufio.Reader) bool { _, err := r.ReadByte(); return err == io.EOF }
 
 func run(args []string, in io.Reader) (any, error) {
+	if len(args) == 6 && args[0] == "verify-ovs" {
+		p := pins{args[1], args[2], args[3]}
+		if !p.valid() || !distinctDigests(args[1:]...) {
+			return nil, errUsage
+		}
+		return checkOVS(in, p, args[4], args[5])
+	}
 	r := bufio.NewReaderSize(in, 2049)
 	if len(args) == 4 && args[0] == "verify" {
 		p := pins{args[1], args[2], args[3]}

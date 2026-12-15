@@ -71,3 +71,5 @@ router-lxc-acceptance verify "$LAUNCH" "$MANAGER" "$ROOTFS" < "$PRIVATE_TRACE"
 - 返回 2 是调用错误；返回 3、`status=hold`、无输出、中断或写入失败均不通过。`package_manager_not_verified` 先核对包账户、进程和固定路径；`unexpected_review_switch` 对照一次窗口和状态；`missing_or_stale_operator_receipt` 检查同轮终端原件与时钟；`native_readback_unavailable` 或 `native_subject_or_state_changed` 则按结果未知处理。保留现场交原操作者对账，不自动发第二次指令、强停、删除记录或降低权限要求。
 - 私下保存时间与时区、源码与最终包摘要、工具摘要、网关正反例、终端回执、脱敏记录及失败阶段。分别复核真实 Unix 套接字对端、管理器和终端进程身份、回执 SHA-256（含 LF）、同一受管根目录和两次运行态读数。不要公开日志、密钥、实例 ID、票号、订阅或备份。
 - 本流程结束后仍需独立核实外层测试机退出。无网卡启动不证明来宾服务已就绪，30 秒抽样不等于连续稳定性测试。网络、OpenClash、跨设备恢复、升级回滚及最终签名仍按[生产发布验收单](production-acceptance.zh-CN.md)逐项验收。
+
+另有[OVS 网络记录的离线交叉核对](../cmd/router-lxc-acceptance/ovs.zh-CN.md)。它复用前九行，但不取得任何新权限，不能把断网或合成演练当作实际转发通过。

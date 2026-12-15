@@ -285,6 +285,10 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.File
 		!c.witnessed(recovery, t, p.Epoch, watch.ID) || !stable() || recovery.Err() != nil || apply.Err() != nil {
 		return none
 	}
+	return isolatedRemovalDigest(bound, after, restored)
+}
+
+func isolatedRemovalDigest(bound guardedRows, after, restored removalPin) [32]byte {
 	return digest(struct {
 		Scope             string
 		Bound             guardedRows

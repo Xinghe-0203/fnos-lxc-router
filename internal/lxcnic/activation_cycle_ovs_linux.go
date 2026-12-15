@@ -146,6 +146,13 @@ func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut,
 	if err != nil || ctx.Err() != nil {
 		return none, ErrActivationTopology
 	}
+	return parseCycleReply(i, cut, rows, id, raw, want)
+}
+
+// Both the live reader and the offline archive checker derive want from the
+// same pinned intent. Only the live reader chooses the fresh challenge.
+func parseCycleReply(i portIntent, cut cycleCut, rows ownedRows, id string, raw []byte, want []ovsOp) (removalPin, error) {
+	var none removalPin
 	obj, err := strictActivationObject(raw)
 	results, ok := obj["result"].([]any)
 	remote, has := obj["error"]
