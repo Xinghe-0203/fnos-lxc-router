@@ -41,7 +41,7 @@ func (d *lockedDir) sameActivationCatalog() bool {
 		return false
 	}
 	fresh := lockedDir{storage: d.storage, f: d.f, records: map[string]record{}}
-	return fresh.scanCatalog() == nil && fresh.hold == d.hold && maps.Equal(fresh.records, d.records)
+	return fresh.scanCatalog() == nil && fresh.hold == d.hold && fresh.inserted == d.inserted && maps.Equal(fresh.records, d.records)
 }
 
 // Validate the exact canonical record, the regenerated transaction (including
@@ -56,7 +56,7 @@ func (d *lockedDir) readActivation() (activationEnvelope, error) {
 	i := h.Pending.Intent
 	want, err := sealActivation(i)
 	if err != nil || h != want || d.records[i.Approved.ID] != i.Saved ||
-		!d.sameActivationCatalog() || !sameProfile(d, before, i.Saved) {
+		!d.sameActivationCatalog() || (d.inserted && !d.verifyInsertion(h)) || !sameProfile(d, before, i.Saved) {
 		return activationEnvelope{}, ErrPending
 	}
 	return h, nil

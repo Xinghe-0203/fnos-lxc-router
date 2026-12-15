@@ -3,6 +3,7 @@ package lxcnic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -123,9 +124,9 @@ func newCycleLab(t *testing.T) *cycleLab {
 		f.before++
 		return frame(txReply(attached)), nil
 	}
-	f.c.recovery.pin = func(ctx context.Context, b guardedRows) (guardedRows, error) {
+	f.c.recovery.pin = func(ctx context.Context, b guardedRows, reply string) (guardedRows, error) {
 		event("pin")
-		if b.Watch != f.watch || b.Rows != remove.Rows || ctx.Err() != nil || f.stage != cutInserted {
+		if b.Watch != f.watch || b.Rows != remove.Rows || b.ReplySHA256 != sha256.Sum256([]byte(reply)) || ctx.Err() != nil || f.stage != cutInserted {
 			t.Fatal("unverified insert receipt")
 		}
 		return b, nil
@@ -347,8 +348,8 @@ func TestIsolatedCycleFaults(t *testing.T) {
 				}
 				return response, err
 			}
-			f.c.recovery.pin = func(ctx context.Context, b guardedRows) (guardedRows, error) {
-				v, err := original.recovery.pin(ctx, b)
+			f.c.recovery.pin = func(ctx context.Context, b guardedRows, reply string) (guardedRows, error) {
+				v, err := original.recovery.pin(ctx, b, reply)
 				if fault == "pin" {
 					v.Rows.Binding[0]++
 				}

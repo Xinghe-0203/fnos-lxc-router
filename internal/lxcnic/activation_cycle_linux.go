@@ -3,6 +3,7 @@ package lxcnic
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"os"
 	"time"
 )
@@ -75,8 +76,9 @@ type rollbackWatch struct {
 }
 
 type guardedRows struct {
-	Watch rollbackWatch
-	Rows  ownedRows
+	Watch       rollbackWatch
+	Rows        ownedRows
+	ReplySHA256 [32]byte
 }
 
 // A separate supervisor must maintain isolation on timeout/lost control
@@ -85,7 +87,7 @@ type guardedRows struct {
 // infer rows or delete by name. There is no retry or disarm operation.
 type cycleRollback struct {
 	arm     func(context.Context, rollbackPlan) (rollbackWatch, error)
-	pin     func(context.Context, guardedRows) (guardedRows, error)
+	pin     func(context.Context, guardedRows, string) (guardedRows, error)
 	remove  func(context.Context, guardedRows, string) ([]byte, error)
 	isolate func(context.Context, rollbackPlan) error
 }
@@ -192,7 +194,7 @@ func (c isolatedCycle) run(ctx context.Context, s storage, t cycleTarget) (proof
 		return none, ErrPending
 	}
 	plan := rollbackPlan{seal, t.Link, lease.epoch, challenge, time.Now().Add(15 * time.Second).UTC()}
-	return c.round(ctx, d, held, plan), ErrPending
+	return c.round(ctx, d, &held, plan), ErrPending
 }
 
 func sameCycleHold(d *lockedDir, dir os.FileInfo, seal activationEnvelope) bool {
@@ -203,11 +205,11 @@ func sameCycleHold(d *lockedDir, dir os.FileInfo, seal activationEnvelope) bool 
 // After dispatch, the caller's cancellation must not cancel isolation or
 // verified cleanup. The independent watchdog remains mandatory: a local
 // context or defer cannot protect against a crash or misbehaving adapter.
-func (c isolatedCycle) round(parent context.Context, d *lockedDir, held os.FileInfo, p rollbackPlan) (proof [32]byte) {
+func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.FileInfo, p rollbackPlan) (proof [32]byte) {
 	var none [32]byte
 	i := p.Hold.Pending.Intent
 	t := cycleTarget{i, p.Link}
-	stable := func() bool { return sameCycleHold(d, held, p.Hold) }
+	stable := func() bool { return sameCycleHold(d, *held, p.Hold) }
 	recovery, cancelRecovery := context.WithDeadline(context.Background(), p.Until)
 	defer cancelRecovery()
 	apply, cancelApply := context.WithTimeout(parent, 5*time.Second)
@@ -240,9 +242,22 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held os.FileI
 	if err != nil || !i.owns(rows) || recovery.Err() != nil {
 		return none
 	}
-	bound := guardedRows{watch, rows}
-	got, err := c.recovery.pin(recovery, bound)
-	if err != nil || got != bound || !stable() || recovery.Err() != nil {
+	bound := guardedRows{watch, rows, sha256.Sum256(raw)}
+	// The independent supervisor gets the exact response first. A local
+	// archive is not a substitute for its confirmation. Preserve valid
+	// evidence even if the supervisor cannot acknowledge the pin.
+	got, pinErr := c.recovery.pin(recovery, bound, string(raw))
+	if !stable() || recovery.Err() != nil {
+		return none
+	}
+	next, err := d.holdInsertion(recovery, bound, raw)
+	if err != nil || pinErr != nil || got != bound {
+		return none
+	}
+	// Exclusive creation modified the directory. Freeze the new cut for
+	// all subsequent checks, including the controller's post-release check.
+	*held = next
+	if !stable() || recovery.Err() != nil {
 		return none
 	}
 	after, err := c.read.observe(recovery, i, cutInserted, rows)

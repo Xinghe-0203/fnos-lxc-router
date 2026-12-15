@@ -284,8 +284,8 @@ func (systemHost) process(ctx context.Context, pid int, r record) ([32]byte, err
 		!exactMap(read("gid_map"), r.Source.Mapping.GIDBase) || !securedInit(read("status"), pid) || !onlyLoopback(read("net/dev")) {
 		return empty, ErrOwnership
 	}
-	label := strings.TrimSpace(read("attr/current"))
-	if label != "lxc-"+r.ID+"_<"+base+"/instances> (enforce)" || !boundedGroup(read("cgroup"), "/sys/fs/cgroup") {
+	label, ok := readBounded(where+"/attr/current", 256)
+	if !ok || !boundedGroup(read("cgroup"), "/sys/fs/cgroup") {
 		return empty, ErrOwnership
 	}
 	var ns []inode
@@ -303,11 +303,33 @@ func (systemHost) process(ctx context.Context, pid int, r record) ([32]byte, err
 	if ctx.Err() != nil || processStart(read("stat"), pid) != born {
 		return empty, ErrChanged
 	}
-	return hash(struct {
-		Boot, Born, Profile string
-		PID                 int
-		Namespaces          []inode
-	}{boot, born, label, pid, ns}), nil
+	return (initBinding{boot, born, label, pid, ns}).token(r.ID)
+}
+
+type initBinding struct {
+	Boot, Born, Profile string
+	PID                 int
+	Namespaces          []inode
+}
+
+// liblxc v6.0.6 src/lxc/lsm/apparmor.c: apparmor_profile_full,
+// apparmor_namespace and apparmor_prepare. The fixed 73-byte profile is
+// below the shortening threshold. Only the namespace replaces '/' with '-'.
+// Linux v6.12 security/apparmor/{policy,label}.c: aa_fqlookupn_profile
+// resolves an empty child profile to its namespace default. label_modename
+// skips that default, not the host profile. Require exact host enforcement
+// in both forms and bind the complete stack to the saved process identity.
+func (v initBinding) token(id string) ([32]byte, error) {
+	if !validHex(id, 32) {
+		return [32]byte{}, ErrOwnership
+	}
+	v.Profile = strings.TrimSuffix(v.Profile, "\n")
+	parent := "lxc-" + id + "_<" + base + "/instances>"
+	child := strings.ReplaceAll(parent, "/", "-")
+	if v.Profile != parent+" (enforce)" && v.Profile != parent+"//&:"+child+":unconfined (enforce)" {
+		return [32]byte{}, ErrOwnership
+	}
+	return hash(v), nil
 }
 
 // A dropped monitor socket can look STOPPED. Require independent proof the

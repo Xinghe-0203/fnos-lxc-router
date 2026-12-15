@@ -39,9 +39,11 @@ type storage struct {
 
 type lockedDir struct {
 	storage
-	f       *os.File
-	records map[string]record
-	hold    string
+	f            *os.File
+	records      map[string]record
+	hold         string
+	inserted     bool
+	insertDigest [32]byte // pinned only by the writer for this attempt
 }
 
 func (d *lockedDir) close()  { d.f.Close() }
@@ -127,7 +129,7 @@ func (d *lockedDir) load() error {
 // Read the full bounded set under the existing exclusive lock. Never acquire
 // or release the lock as part of a post-write rescan.
 func (d *lockedDir) scanCatalog() error {
-	names, err := d.f.Readdirnames(maxEntries + 2)
+	names, err := d.f.Readdirnames(maxEntries + 3)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return ErrPrivate
 	}
@@ -138,6 +140,14 @@ func (d *lockedDir) scanCatalog() error {
 	}
 	if i := slices.Index(names, activationPendingName); i >= 0 {
 		d.hold = activationPendingName
+		names = slices.Delete(names, i, i+1)
+	}
+	if i := slices.Index(names, activationInsertName); i >= 0 {
+		// A receipt by itself never authorizes recovery or an ordinary start.
+		if d.hold != activationPendingName {
+			return ErrPending
+		}
+		d.inserted = true
 		names = slices.Delete(names, i, i+1)
 	}
 	if len(names) > maxEntries {
@@ -192,6 +202,15 @@ func (d *lockedDir) conflicts(r Request) ([32]byte, error) {
 	return prior, nil
 }
 
+// Only the insert sidecar can carry a full base64-encoded, bounded
+// OVSDB reply. All existing profile and pending limits stay unchanged.
+func recordLimit(name string) int64 {
+	if name == activationInsertName {
+		return (maxActivationReply+2)/3*4 + maxRecord
+	}
+	return maxRecord
+}
+
 func (d *lockedDir) readJSON(name string, out any) error {
 	fd, err := syscall.Openat(d.fd(), name, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -200,14 +219,14 @@ func (d *lockedDir) readJSON(name string, out any) error {
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || st.Mode() != 0600 || st.Size() <= 0 || st.Size() > maxRecord {
+	if err != nil || st.Mode() != 0600 || st.Size() <= 0 || st.Size() > recordLimit(name) {
 		return ErrPrivate
 	}
 	raw := st.Sys().(*syscall.Stat_t)
 	if raw.Uid != d.owner || raw.Nlink != 1 {
 		return ErrPrivate
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxRecord+1))
+	b, err := io.ReadAll(io.LimitReader(f, recordLimit(name)+1))
 	if err != nil || int64(len(b)) != st.Size() || json.Unmarshal(b, out) != nil {
 		return ErrPrivate
 	}
@@ -231,7 +250,7 @@ func (d *lockedDir) decode(name string) (record, error) {
 // complete. Equal bytes in a replacement file do not prove it was synced.
 func (d *lockedDir) createJSON(name string, v any, verify func() bool) (result error) {
 	b, err := json.Marshal(v)
-	if err != nil || len(b) > maxRecord || !d.pinned() {
+	if err != nil || int64(len(b)) > recordLimit(name) || !d.pinned() {
 		return ErrPending
 	}
 	fd, err := syscall.Openat(d.fd(), name, syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_WRONLY|syscall.O_CLOEXEC, 0600)
