@@ -60,7 +60,7 @@ func (d *lockedDir) pinned() bool {
 // Every operation takes this lock before asking the native owner for its
 // stopped lease. Neither lock is held during human confirmation.
 func (s storage) lock() (*lockedDir, error) {
-	d, _, err := s.lockOrReport()
+	d, _, err := s.lockWithReport(nil)
 	return d, err
 }
 
@@ -68,6 +68,18 @@ func (s storage) lock() (*lockedDir, error) {
 // No caller, including a diagnostic reader, gets a mutable handle to a
 // directory under a hold. Private records never leave this package.
 func (s storage) lockOrReport() (*lockedDir, [32]byte, error) {
+	return s.lockWithReport(func(d *lockedDir) [32]byte {
+		h, err := d.readActivation()
+		if err != nil {
+			return [32]byte{}
+		}
+		return h.Digest
+	})
+}
+
+// Ordinary operations deny on the directory entry alone. Keep the diagnostic
+// decoder and offline OVS transaction generator out of native start admission.
+func (s storage) lockWithReport(report func(*lockedDir) [32]byte) (*lockedDir, [32]byte, error) {
 	var none [32]byte
 	if !filepath.IsAbs(s.dir) || s.dir == "/" || uint32(os.Geteuid()) != s.owner {
 		return nil, none, ErrPrivate
@@ -91,11 +103,10 @@ func (s storage) lockOrReport() (*lockedDir, [32]byte, error) {
 	}
 	if d.hold == activationPendingName {
 		defer d.close()
-		h, err := d.readActivation()
-		if err != nil {
-			return nil, none, ErrPending
+		if report != nil {
+			return nil, report(d), ErrPending
 		}
-		return nil, h.Digest, ErrPending
+		return nil, none, ErrPending
 	}
 	return d, none, nil
 }
@@ -307,4 +318,23 @@ func (d *lockedDir) commit(ctx context.Context, r record) (Receipt, error) {
 		return Receipt{}, ErrPending
 	}
 	return r.receipt(), nil
+}
+
+// DirectoryName is the fixed sibling of the native controller's private root.
+const DirectoryName = "fnos-router-nic"
+
+// WithDiskOnlyStart holds an existing NIC catalog across the native owner's
+// synchronous disk-only operation. A staged profile never grants permission
+// to attach. Only a negative check is exposed, never a handle or a receipt.
+// The owner must pin the path and recheck at dispatch and before settlement.
+func WithDiskOnlyStart(dir string, run func(stable func() bool) error) error {
+	if run == nil || filepath.Base(dir) != DirectoryName {
+		return ErrInvalid
+	}
+	d, err := (storage{dir: dir, owner: uint32(os.Geteuid())}).lock()
+	if err != nil {
+		return err
+	}
+	defer d.close()
+	return run(func() bool { return d.pinned() && d.sameActivationCatalog() && d.pinned() })
 }

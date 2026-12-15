@@ -157,12 +157,9 @@ func (c *Client) meta(id, ext string) string { return filepath.Join(c.root, "rec
 // copy of the exported fields) throughout the separate local review.
 func (c *Client) Snapshot(ctx context.Context, op Request) (Snapshot, error) {
 	var out Snapshot
-	err := c.locked(ctx, func(ctx context.Context) error {
-		s, e := c.check(ctx, op)
-		if e == nil {
-			out = s.snap
-		}
-		return e
+	err := c.withCheckedAction(ctx, op, func(_ context.Context, s checked, _ func() bool) error {
+		out = s.snap
+		return nil
 	})
 	if err != nil {
 		return Snapshot{}, err
@@ -203,11 +200,7 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 		return Status{}, ErrChanged
 	}
 	var out Status
-	err := c.locked(ctx, func(ctx context.Context) error {
-		s, err := c.check(ctx, op)
-		if err != nil {
-			return err
-		}
+	err := c.withCheckedAction(ctx, op, func(ctx context.Context, s checked, clear func() bool) error {
 		if expected != s.snap || !admissionOpen(validUntil) {
 			return ErrChanged
 		}
@@ -249,7 +242,7 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 			}
 			last, err := c.observe(ctx, r)
 			if err != nil || last.state != r.state() || last.pid != s.pid || last.token != r.Running ||
-				ctx.Err() != nil || !admissionOpen(validUntil) {
+				!clear() || ctx.Err() != nil || !admissionOpen(validUntil) {
 				return ErrPending
 			}
 			if err := c.call(ctx, op.Action, op.ID, ""); err != nil {
@@ -293,7 +286,7 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 			Prior   record
 		}
 		if c.readJSON(p, &stillPending) != nil || stillPending != marker ||
-			c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r || ctx.Err() != nil {
+			c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r || !clear() || ctx.Err() != nil {
 			return ErrPending
 		}
 		if os.Remove(p) != nil || syncDirectory(filepath.Dir(p)) != nil {

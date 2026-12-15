@@ -156,7 +156,7 @@ type Manager struct {
 // New is for the independent administrator helper only. It does not create
 // the private store, install dependencies, open a socket or start a worker.
 func New(native Native) *Manager {
-	return &Manager{native: native, store: storage{dir: "/var/lib/fnos-router-nic", owner: 0}, observe: lxcprobe.ObserveSelected}
+	return &Manager{native: native, store: storage{dir: filepath.Join("/var/lib", DirectoryName), owner: 0}, observe: lxcprobe.ObserveSelected}
 }
 
 func (m *Manager) underLease(ctx context.Context, id string, fn func(string, [32]byte, uint64) error) error {
