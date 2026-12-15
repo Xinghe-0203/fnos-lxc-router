@@ -134,7 +134,7 @@ func (d *lockedDir) scanCatalog() error {
 		return ErrPrivate
 	}
 	for _, name := range names {
-		if name == ".pending" || name == ".publish" {
+		if name == ".pending" || name == ".publish" || name == vethCreatePendingName {
 			return ErrPending
 		}
 	}
