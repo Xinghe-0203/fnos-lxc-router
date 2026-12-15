@@ -131,7 +131,7 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 			if exists("withdraw") {
 				f.stage = cutRemoved
 			} else if exists("insert") {
-				if role == controllerInsert && g.Fault == "loss" {
+				if role == controllerInsert && (g.Fault == "loss" || g.Fault == "loss-replaced-receipt") {
 					os.Exit(79)
 				}
 				f.stage = cutInserted
@@ -145,6 +145,14 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 			}
 			return e, nil
 		}, nil
+	}
+	vault := filepath.Join(base, ".fnos-lxc-supervision")
+	replace := func(name string) {
+		path := filepath.Join(vault, name)
+		raw, err := os.ReadFile(path)
+		check(t, err)
+		check(t, os.Rename(path, filepath.Join(base, "old-journal")))
+		check(t, os.WriteFile(path, raw, 0600))
 	}
 	var mu sync.Mutex
 	seen := map[[32]byte]bool{}
@@ -196,12 +204,19 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 			name := "controller-bound"
 			if role == supervisorWithdraw {
 				name = "supervisor-bound"
+				if g.Fault == "replaced-arm-on-bind" {
+					replace(".armed")
+				}
 			}
 			commit(name, []byte("bound"))
 			if g.Fault == "refuse-bind" {
 				v.Confirmed = false
 			}
 		case labWitness:
+			if role == supervisorWithdraw && g.Fault == "replaced-fence-on-witness" &&
+				exists(".fnos-lxc-supervision/.withdrawal-attempted") && !exists("old-journal") {
+				replace(".withdrawal-attempted")
+			}
 			v.Witness = cycleWitness{a.Generation.Owner.Epoch, q.Nonce, q.Watch.ID, f.target.Link, true, true, true, true}
 			if g.Fault == "no-isolation" && role == controllerInsert && q.Watch.ID != [32]byte{} {
 				v.Witness.Isolated = false
@@ -211,6 +226,20 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 				commit("contained", []byte("retained"))
 				if g.Fault == "lost-guard" {
 					v.Confirmed = false
+				}
+				// After ordinary withdrawal but before closeout; on child
+				// loss this callback precedes the one possible withdrawal.
+				switch g.Fault {
+				case "lost-vault-receipt":
+					check(t, os.Rename(filepath.Join(vault, activationInsertName), filepath.Join(base, "lost-receipt")))
+				case "lost-vault-fence":
+					check(t, os.Truncate(filepath.Join(vault, ".withdrawal-attempted"), 1))
+				case "replaced-vault-arm":
+					replace(".armed")
+				case "replaced-vault-receipt", "loss-replaced-receipt":
+					replace(activationInsertName)
+				case "replaced-vault-fence":
+					replace(".withdrawal-attempted")
 				}
 			}
 		case labRelease:
@@ -265,7 +294,13 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 }
 
 func TestAuthenticatedOperator(t *testing.T) {
-	for _, fault := range []string{"ordinary", "loss", "lost-reply", "one-signer", "declined", "partial", "child-round", "approval-replay", "wrong-key", "provider-error", "wrong-switch", "refuse-bind", "no-isolation", "lost-guard", "bad-release", "lost-archive", "archive-not-attested"} {
+	for _, fault := range []string{
+		"ordinary", "loss", "lost-reply", "one-signer", "declined", "partial", "child-round", "approval-replay",
+		"wrong-key", "provider-error", "wrong-switch", "refuse-bind", "no-isolation", "lost-guard", "bad-release",
+		"lost-archive", "archive-not-attested", "replaced-arm-on-bind", "lost-vault-receipt", "lost-vault-fence",
+		"replaced-vault-arm", "replaced-vault-receipt", "replaced-vault-fence", "loss-replaced-receipt",
+		"replaced-fence-on-witness",
+	} {
 		t.Run(fault, func(t *testing.T) {
 			f, g := syntheticLab(t, fault)
 			s := operatorScope{f.s}
@@ -277,8 +312,10 @@ func TestAuthenticatedOperator(t *testing.T) {
 			}
 			dir := filepath.Dir(f.s.dir)
 			stored := archive || fault == "lost-archive" || fault == "archive-not-attested"
-			writes := stored || fault == "lost-reply" || fault == "lost-guard" || fault == "bad-release"
-			for name, want := range map[string]bool{"insert": writes, "withdraw": writes, "private-copy": stored} {
+			withdrawn := stored || fault == "lost-reply" || fault == "lost-guard" || fault == "bad-release" ||
+				strings.HasPrefix(fault, "lost-vault-") || strings.HasPrefix(fault, "replaced-vault-")
+			inserted := withdrawn || fault == "loss-replaced-receipt" || fault == "replaced-fence-on-witness"
+			for name, want := range map[string]bool{"insert": inserted, "withdraw": withdrawn, "private-copy": stored} {
 				_, e := os.Stat(filepath.Join(dir, name))
 				if (e == nil) != want {
 					t.Fatal("unexpected write count", name, e, err)
@@ -294,7 +331,7 @@ func TestAuthenticatedOperator(t *testing.T) {
 					t.Fatal("wrong archived path")
 				}
 			}
-			if writes || fault == "no-isolation" || fault == "refuse-bind" {
+			if inserted || fault == "no-isolation" || fault == "refuse-bind" || fault == "replaced-arm-on-bind" {
 				if err != ErrPending {
 					t.Fatal("pending state lost", err)
 				}

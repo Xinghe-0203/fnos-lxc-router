@@ -2,7 +2,6 @@ package lxclocal
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 )
 
@@ -39,19 +38,12 @@ func (c *Client) receiverLocationAt(ctx context.Context, m Mapping, id string) (
 	if err != nil {
 		return empty, err
 	}
-	keys := [6]inode{guest}
-	for i, leaf := range []string{".", "prepared", "records", "instances", ".lock"} {
-		path := filepath.Join(c.root, leaf)
-		st, err := os.Lstat(path)
-		mode := os.ModeDir | 0700
-		if leaf == ".lock" {
-			mode = 0600
-		}
-		if err != nil || !private(st, c.owner, mode) || !noAttrs(path) || node(st).Dev != guest.Dev {
-			return empty, ErrOwnership
-		}
-		keys[i+1] = node(st)
+	pin, err := c.storage()
+	if err != nil || pin[0].Dev != guest.Dev {
+		return empty, ErrOwnership
 	}
+	keys := [6]inode{guest}
+	copy(keys[1:], pin[:])
 	if ctx.Err() != nil {
 		return empty, ctx.Err()
 	}

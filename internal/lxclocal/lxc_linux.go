@@ -63,13 +63,13 @@ lxc.cgroup2.cpu.max = 100000 100000
 // without invoking a download/template script. The seed deliberately has no
 // rootfs path. Only after an empty definition exists do we move our own
 // verified tree and install the exact final (unprivileged, disconnected) config.
-func (c *Client) create(ctx context.Context, r *record, validUntil time.Time) error {
+func (c *Client) create(ctx context.Context, r *record, admit, intact func() bool) error {
 	src := c.prep(r.Source.Source)
 	seed := filepath.Join(src, "seed")
 	if err := writeAtomic(seed, []byte(seedConfig), false); err != nil {
 		return ErrUnavailable
 	}
-	if ctx.Err() != nil || !admissionOpen(validUntil) {
+	if !admit() {
 		return ErrChanged
 	}
 	// liblxc 6.0.6 creates an absent directory as 0770 even if the caller
@@ -103,13 +103,13 @@ func (c *Client) create(ctx context.Context, r *record, validUntil time.Time) er
 	if _, err = boundedNames(dir, 0); err != nil || !same() {
 		return ErrOwnership
 	}
-	if ctx.Err() != nil || !admissionOpen(validUntil) {
+	if !admit() {
 		return ErrChanged
 	}
 	if err := c.call(ctx, "create", r.ID, seed); err != nil {
 		return err
 	}
-	if !same() {
+	if !intact() || !same() {
 		return ErrOwnership
 	}
 	entries, err := hold.Readdirnames(2)

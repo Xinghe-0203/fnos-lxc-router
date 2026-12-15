@@ -206,13 +206,6 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 	if _, err = o.read.observe(arm, o.target.Intent, cutBefore, ownedRows{}); err != nil {
 		return none, ErrPending
 	}
-	isolated := false
-	isolate := o.isolate
-	o.isolate = func(c context.Context, p rollbackPlan) error {
-		err := isolate(c, p)
-		isolated = err == nil && c.Err() == nil
-		return err
-	}
 	g, err = o.armChild(cmd, p)
 	if err != nil {
 		return none, ErrPending
@@ -221,7 +214,7 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 	var ordinary [32]byte
 	vault, statErr := g.d.f.Stat()
 	if statErr == nil && os.SameFile(before.vault, vault) && os.SameFile(before.catalog, g.original) &&
-		o.bind(arm, g.watch) == nil && g.witnessed(arm) && sendOperator(arm, pipe, "watch", g.watch) == nil {
+		o.bind(arm, g.watch) == nil && g.witnessed(arm) && g.canHandoff() && sendOperator(arm, pipe, "watch", g.watch) == nil {
 		recovery, done := context.WithDeadline(context.Background(), p.Until)
 		ordinary = supervisedWithdrawal(recovery, pipe, g)
 		done()
@@ -230,7 +223,7 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 	loss := <-g.done
 	stop()
 	<-g.reaped
-	if !isolated || cmd.ProcessState == nil || cmd.ProcessState.Pid() != pid {
+	if !g.retained || cmd.ProcessState == nil || cmd.ProcessState.Pid() != pid {
 		return none, ErrPending
 	}
 	if loss != zero && !cmd.ProcessState.Success() {

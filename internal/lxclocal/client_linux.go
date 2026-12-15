@@ -147,9 +147,22 @@ func (r record) state() string {
 }
 
 type checked struct {
-	snap Snapshot
-	rec  record
-	pid  int
+	snap       Snapshot
+	rec        record
+	pid        int
+	recordNode inode
+}
+
+// The reviewed record must still be the same file, not merely a look-alike.
+// A create has no record until the local transaction commits.
+func (c *Client) sameRecord(r record, expected inode) bool {
+	path := c.meta(r.ID, ".json")
+	if expected == (inode{}) {
+		return r.Revision == 1 && absent(path)
+	}
+	var saved record
+	key, err := c.pinnedJSON(path, &saved)
+	return err == nil && key == expected && saved == r
 }
 
 func (s checked) status() Status {
@@ -178,15 +191,12 @@ func (c *Client) Snapshot(ctx context.Context, op Request) (Snapshot, error) {
 // matches the stored, immutable identity; it cannot adopt a foreign guest.
 func (c *Client) Inspect(ctx context.Context, id string) (Evidence, error) {
 	var out Evidence
-	err := c.locked(ctx, func(ctx context.Context) error {
-		s, e := c.check(ctx, Request{Action: "status", ID: id})
-		if e == nil {
-			out = Evidence{
-				Status: s.status(), RootfsSHA256: s.rec.Source.Source, PID: s.pid,
-				NoNIC: true, Mapping: s.rec.Source.Mapping, InitGeneration: s.rec.Running,
-			}
+	err := c.withCheckedAction(ctx, Request{Action: "status", ID: id}, func(_ context.Context, s checked, _ func() bool) error {
+		out = Evidence{
+			Status: s.status(), RootfsSHA256: s.rec.Source.Source, PID: s.pid,
+			NoNIC: true, Mapping: s.rec.Source.Mapping, InitGeneration: s.rec.Running,
 		}
-		return e
+		return nil
 	})
 	if err != nil {
 		return Evidence{}, err
@@ -225,37 +235,49 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 			return ErrState
 		}
 		p := c.meta(op.ID, ".pending")
-		marker := struct {
-			Request Request
-			Prior   record
-		}{op, s.rec}
+		marker := pendingIntent{op, s.rec}
 		if ctx.Err() != nil || !admissionOpen(validUntil) {
 			return ErrChanged
 		}
 		if err := writeJSON(p, marker, false); err != nil {
 			return ErrPending
 		}
-		if ctx.Err() != nil || !admissionOpen(validUntil) {
+		var written pendingIntent
+		intentNode, err := c.pinnedJSON(p, &written)
+		if err != nil || written != marker {
+			return ErrPending
+		}
+		sameIntent := func() bool {
+			var now pendingIntent
+			key, err := c.pinnedJSON(p, &now)
+			return err == nil && key == intentNode && now == marker
+		}
+		// Recheck on both sides of native calls. A provider may block while
+		// another operator changes the store. Never replace their journal.
+		priorIntact := func() bool {
+			return clear() && c.sameRecord(s.rec, s.recordNode) && sameIntent() && ctx.Err() == nil
+		}
+		admit := func() bool {
+			return admissionOpen(validUntil) && c.host.ready(ctx, op.Action, s.rec.Source.Mapping) == nil &&
+				(op.Action == "create" || c.verify(ctx, s.rec) == nil) && priorIntact() && admissionOpen(validUntil)
+		}
+		if !priorIntact() || !admissionOpen(validUntil) {
 			return ErrPending
 		}
 		r := s.rec
 		if op.Action == "create" {
-			if err := c.create(ctx, &r, validUntil); err != nil {
+			if err := c.create(ctx, &r, admit, priorIntact); err != nil {
 				return ErrPending
 			}
 		} else {
 			// A long tree check can outlast an earlier observation. Re-read the
 			// exact local record and live instance immediately before dispatch.
-			var current record
-			if c.readJSON(c.meta(op.ID, ".json"), &current) != nil || current != r {
-				return ErrPending
-			}
 			last, err := c.observe(ctx, r)
 			if err != nil || last.state != r.state() || last.pid != s.pid || last.token != r.Running ||
-				!clear() || ctx.Err() != nil || !admissionOpen(validUntil) {
+				!admit() {
 				return ErrPending
 			}
-			if err := c.call(ctx, op.Action, op.ID, ""); err != nil {
+			if err := c.call(ctx, op.Action, op.ID, ""); err != nil || !priorIntact() {
 				return ErrPending
 			}
 		}
@@ -277,14 +299,15 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 				return ErrPending
 			}
 		}
-		if ctx.Err() != nil {
+		if !priorIntact() {
 			return ErrPending
 		}
 		if err = writeJSON(c.meta(r.ID, ".json"), r, op.Action != "create"); err != nil {
 			return ErrPending
 		}
 		var saved record
-		if c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r {
+		savedNode, err := c.pinnedJSON(c.meta(r.ID, ".json"), &saved)
+		if err != nil || saved != r {
 			return ErrPending
 		}
 		confirm, err := c.observe(ctx, r)
@@ -294,12 +317,7 @@ func (c *Client) CompareAndRunBefore(ctx context.Context, op Request, expected S
 		if op.Action == "create" && !c.createdFrom(ctx, r, expected.PreparedIdentity) {
 			return ErrPending
 		}
-		var stillPending struct {
-			Request Request
-			Prior   record
-		}
-		if c.readJSON(p, &stillPending) != nil || stillPending != marker ||
-			c.readJSON(c.meta(r.ID, ".json"), &saved) != nil || saved != r || !clear() || ctx.Err() != nil {
+		if !clear() || !c.sameRecord(r, savedNode) || !sameIntent() || ctx.Err() != nil {
 			return ErrPending
 		}
 		if os.Remove(p) != nil || syncDirectory(filepath.Dir(p)) != nil {
@@ -322,6 +340,7 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 		return checked{}, ErrPending
 	}
 	var r record
+	var recordNode inode
 	var pid int
 	var tree, disk [32]byte
 	state := "bound"
@@ -341,7 +360,9 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 		r.Revision = 1
 		state = "create-checked"
 	} else {
-		if c.readJSON(c.meta(op.ID, ".json"), &r) != nil || r.ID != op.ID || r.Revision < 2 ||
+		var err error
+		recordNode, err = c.pinnedJSON(c.meta(op.ID, ".json"), &r)
+		if err != nil || r.ID != op.ID || r.Revision < 2 ||
 			!r.Source.valid() || (r.Revision%2 == 0) != (r.state() == "stopped") {
 			return checked{}, ErrOwnership
 		}
@@ -385,13 +406,20 @@ func (c *Client) check(ctx context.Context, op Request) (checked, error) {
 	if ctx.Err() != nil {
 		return checked{}, ctx.Err()
 	}
+	if !absent(c.meta(op.ID, ".pending")) {
+		return checked{}, ErrPending
+	}
+	if !c.sameRecord(r, recordNode) {
+		return checked{}, ErrChanged
+	}
 	proof := hash(struct {
 		Op         Request
 		Record     record
+		RecordNode inode
 		Tree, Disk [32]byte
-	}{op, r, tree, disk})
+	}{op, r, recordNode, tree, disk})
 	return checked{Snapshot{Identity: r.identity(), Revision: r.Revision, State: state,
-		PreparedIdentity: disk, binding: proof}, r, pid}, nil
+		PreparedIdentity: disk, binding: proof}, r, pid, recordNode}, nil
 }
 
 func (s seal) valid() bool {

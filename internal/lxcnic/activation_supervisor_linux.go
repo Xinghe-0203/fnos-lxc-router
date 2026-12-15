@@ -40,6 +40,36 @@ type supervisorArm struct {
 	Watch  [32]byte
 }
 
+// Remember the actual synced inode and change time, not merely canonical
+// bytes. Capture inside createJSON's verification, while its original FD is
+// still open. createJSON also checks that same inode after the callback.
+type supervisorJournal struct {
+	name string
+	pin  switchFile
+}
+
+func (j *supervisorJournal) create(d *lockedDir, name string, value any, verify func() bool) error {
+	if j.name != "" {
+		return ErrPending
+	}
+	return d.createJSON(name, value, func() bool {
+		st, err := os.Lstat(filepath.Join(d.dir, name))
+		if err != nil {
+			return false
+		}
+		*j = supervisorJournal{name, switchIdentity(st)}
+		return verify()
+	})
+}
+
+func (j supervisorJournal) read(d *lockedDir, out any) bool {
+	current := func() bool {
+		st, err := os.Lstat(filepath.Join(d.dir, j.name))
+		return err == nil && switchIdentity(st) == j.pin
+	}
+	return j.name != "" && d.pinned() && current() && d.readJSON(j.name, out) == nil && current() && d.pinned()
+}
+
 type cycleSupervisor struct {
 	supervisorInputs
 	watch    rollbackWatch
@@ -49,6 +79,9 @@ type cycleSupervisor struct {
 	done     chan [32]byte
 	reaped   chan struct{}
 	fence    [32]byte
+
+	armFile, receiptFile, fenceFile supervisorJournal
+	retained                        bool // written before done is sent; read only after receiving it
 
 	closed               atomic.Bool
 	mu                   sync.Mutex
@@ -90,7 +123,7 @@ func (s supervisorInputs) armChild(cmd *exec.Cmd, p rollbackPlan) (*cycleSupervi
 	}
 	g := &cycleSupervisor{supervisorInputs: s, watch: w, d: d, original: dir, done: make(chan [32]byte, 1), reaped: make(chan struct{}),
 		arm: supervisorArm{"fnos-lxc-ovs-supervision/v1", cmd.Process.Pid, digest(w)}}
-	if d.createJSON(".armed", g.arm, g.armed) != nil || time.Until(p.Until) <= 0 {
+	if g.armFile.create(d, ".armed", g.arm, g.armed) != nil || time.Until(p.Until) <= 0 {
 		d.close()
 		return nil, ErrPending
 	}
@@ -100,18 +133,26 @@ func (s supervisorInputs) armChild(cmd *exec.Cmd, p rollbackPlan) (*cycleSupervi
 
 func (g *cycleSupervisor) armed() bool {
 	var a supervisorArm
-	return g.d.pinned() && g.d.readJSON(".armed", &a) == nil && a == g.arm && a.Watch == digest(g.watch)
+	return g.armFile.read(g.d, &a) && a == g.arm && a.Watch == digest(g.watch)
+}
+
+// The independent bind and witness calls can outlive a changed journal.
+// Recheck before handing a watch to the controller, not just at receipt time.
+func (g *cycleSupervisor) canHandoff() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.closed.Load() && !g.ended && !g.spent && !g.pinned && g.armed()
 }
 
 func (g *cycleSupervisor) intact() bool {
 	if g.fence != [32]byte{} {
 		var got [32]byte
-		if g.d.readJSON(".withdrawal-attempted", &got) != nil || got != g.fence {
+		if !g.fenceFile.read(g.d, &got) || got != g.fence {
 			return false
 		}
 	}
 	var e insertEnvelope
-	return g.armed() && g.d.readJSON(activationInsertName, &e) == nil &&
+	return g.armed() && g.receiptFile.read(g.d, &e) &&
 		e.Digest == g.receipt.Digest && e.Digest == digest(e.Record) &&
 		bytes.Equal(e.Record.Reply, g.receipt.Record.Reply)
 }
@@ -136,7 +177,7 @@ func (g *cycleSupervisor) pin(ctx context.Context, b guardedRows, raw string) (g
 	}
 	r := insertRecord{insertSchema, g.watch.Plan.Hold.Digest, g.arm.Watch, rows, []byte(raw)}
 	g.receipt = insertEnvelope{r, digest(r)}
-	if g.d.createJSON(activationInsertName, g.receipt, g.intact) != nil || ctx.Err() != nil || time.Until(g.watch.Plan.Until) <= 0 {
+	if g.receiptFile.create(g.d, activationInsertName, g.receipt, g.intact) != nil || ctx.Err() != nil || time.Until(g.watch.Plan.Until) <= 0 {
 		g.spent = true
 		return none, ErrPending
 	}
@@ -167,7 +208,7 @@ func (g *cycleSupervisor) dispatch(ctx context.Context, b guardedRows, request w
 		return nil, empty, ErrPending
 	}
 	g.fence = withdrawalFence(b, proposal.Request)
-	if g.fence == [32]byte{} || g.d.createJSON(".withdrawal-attempted", g.fence, g.intact) != nil ||
+	if g.fence == [32]byte{} || g.fenceFile.create(g.d, ".withdrawal-attempted", g.fence, g.intact) != nil ||
 		!g.witnessed(deadline) || !g.intact() || !stable() || deadline.Err() != nil {
 		return nil, empty, ErrPending
 	}
@@ -236,7 +277,12 @@ func (g *cycleSupervisor) await(cmd *exec.Cmd) {
 			stray.close()
 		}
 	}
-	if g.d.f.Close() != nil {
+	// Even an ordinary withdrawal has an interval between the SELECT and
+	// the child's exit/containment. Both paths must still have the exact
+	// independent arm, insert receipt and single-use fence at closeout.
+	intact := safe && g.pinned && g.spent && g.fence != [32]byte{} && g.intact()
+	g.retained = g.d.f.Close() == nil && intact
+	if !g.retained {
 		proof = [32]byte{}
 	}
 	g.done <- proof

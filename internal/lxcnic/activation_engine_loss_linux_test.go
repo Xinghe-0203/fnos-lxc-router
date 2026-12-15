@@ -106,7 +106,7 @@ func TestEngineControllerChild(t *testing.T) {
 // acknowledgements remain synthetic. OVS executes the actual CAS and SELECT
 // arrays and generates every UUID/version; neither process guesses a row.
 func TestOVSDBControllerLoss(t *testing.T) {
-	for _, fault := range []string{"abrupt", "before-pin", "no-local", "no-ack", "no-device", "owner-changed", "stale-cas", "lost-reply", "no-remove-ack", "peer-before-send", "peer-after-send"} {
+	for _, fault := range []string{"abrupt", "before-pin", "no-local", "no-ack", "no-device", "owner-changed", "stale-cas", "lost-reply", "no-remove-ack", "peer-before-send", "peer-after-send", "replaced-receipt", "replaced-fence", "replaced-after-commit"} {
 		t.Run(fault, func(t *testing.T) { runMemoryLoss(t, fault) })
 	}
 }
@@ -276,7 +276,31 @@ func runMemoryLoss(t *testing.T, fault string) {
 		t.Fatal("supervisor preflight drift")
 	}
 	s.read, s.remove = supervisor.isolatedChannel(fresh, f.target, supervisorWithdraw)
+	// Swap a synthetic journal inode, keeping the original bytes.
+	var switched atomic.Bool
+	replace := func(name string) error {
+		path := filepath.Join(vault.dir, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(path, filepath.Join(filepath.Dir(vault.dir), "old-journal")); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			return err
+		}
+		switched.Store(true)
+		return nil
+	}
 	s.witness = func(_ context.Context, nonce [32]byte) (cycleWitness, error) {
+		if fault == "replaced-fence" && !switched.Load() {
+			if _, err := os.Stat(filepath.Join(vault.dir, ".withdrawal-attempted")); err == nil {
+				if err := replace(".withdrawal-attempted"); err != nil {
+					return cycleWitness{}, err
+				}
+			}
+		}
 		w := watch.Load()
 		if w == nil || isolated.Load() != 1 {
 			return cycleWitness{}, ErrPending
@@ -286,6 +310,9 @@ func runMemoryLoss(t *testing.T, fault string) {
 	s.isolate = func(_ context.Context, p rollbackPlan) error {
 		if p != plan || isolated.Add(1) != 1 {
 			return ErrPending
+		}
+		if fault == "replaced-receipt" {
+			return replace(activationInsertName)
 		}
 		return nil
 	}
@@ -369,6 +396,9 @@ wait:
 			} else if fault != "no-remove-ack" {
 				transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 43}))
 			}
+			if fault == "replaced-after-commit" {
+				check(t, replace(".withdrawal-attempted"))
+			}
 			q.result <- out
 		}
 	}
@@ -376,14 +406,17 @@ wait:
 		t.Fatal("missing child wait or isolation")
 	}
 	wantWrites, wantReads, wantCount := 0, 1, 3
+	if switched.Load() != (fault == "replaced-receipt" || fault == "replaced-fence" || fault == "replaced-after-commit") {
+		t.Fatal("fault injection did not run exactly as requested")
+	}
 	switch fault {
-	case "abrupt", "no-remove-ack":
+	case "abrupt", "no-remove-ack", "replaced-after-commit":
 		wantWrites, wantReads, wantCount = 1, 2, 2
 	case "lost-reply", "peer-after-send":
 		wantWrites, wantCount = 1, 2
 	case "stale-cas":
 		wantWrites = 1
-	case "before-pin", "no-local":
+	case "before-pin", "no-local", "replaced-receipt":
 		wantReads = 0
 	}
 	if writes != wantWrites || submitted.Load() != (writes != 0) || reads != wantReads || (proof != [32]byte{}) != (fault == "abrupt") {
@@ -401,7 +434,7 @@ wait:
 	// An attempt fenced before connecting is spent even if the peer no
 	// longer matches. Pre-authorization refusals never create this fence.
 	fence, err := os.Lstat(filepath.Join(vault.dir, ".withdrawal-attempted"))
-	wantFence := wantWrites == 1 || fault == "peer-before-send"
+	wantFence := wantWrites == 1 || fault == "peer-before-send" || fault == "replaced-fence"
 	if wantFence && (err != nil || fence.Mode() != 0600 || fence.Size() == 0) ||
 		!wantFence && !os.IsNotExist(err) {
 		t.Fatal("unexpected dispatch fence", err)

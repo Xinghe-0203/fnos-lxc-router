@@ -31,7 +31,33 @@ func openRaw(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
+// Order matches the existing receiver digest. Exclude directory timestamps:
+// creating an intent and replacing a record legitimately change them.
+type storePin [5]inode
+
+func (c *Client) storage() (storePin, error) {
+	var keys storePin
+	for i, leaf := range []string{".", "prepared", "records", "instances", ".lock"} {
+		path := filepath.Join(c.root, leaf)
+		st, err := os.Lstat(path)
+		mode := os.ModeDir | 0700
+		if leaf == ".lock" {
+			mode = 0600
+		}
+		if err != nil || !private(st, c.owner, mode) || !noAttrs(path) ||
+			(leaf == ".lock" && st.Size() != 0) || (i > 0 && node(st).Dev != keys[0].Dev) {
+			return storePin{}, ErrOwnership
+		}
+		keys[i] = node(st)
+	}
+	return keys, nil
+}
+
 func (c *Client) locked(ctx context.Context, fn func(context.Context) error) error {
+	return c.lockedStore(ctx, func(ctx context.Context, _ storePin) error { return fn(ctx) })
+}
+
+func (c *Client) lockedStore(ctx context.Context, fn func(context.Context, storePin) error) error {
 	if c == nil || ctx == nil || c.host == nil || !filepath.IsAbs(c.root) || c.host.trusted(c.root) != nil {
 		return ErrUnavailable
 	}
@@ -56,21 +82,11 @@ func (c *Client) locked(ctx context.Context, fn func(context.Context) error) err
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return ErrBusy
 	}
-	still, err := os.Lstat(path)
-	if err != nil || !os.SameFile(f, still) {
+	pin, err := c.storage()
+	if err != nil || pin[4] != node(f) {
 		return ErrOwnership
 	}
-	for _, sub := range []string{"instances", "prepared", "records"} {
-		p := filepath.Join(c.root, sub)
-		if c.privateDir(p) != nil {
-			return ErrOwnership
-		}
-		st, err := os.Lstat(p)
-		if err != nil || node(st).Dev != node(f).Dev {
-			return ErrOwnership
-		}
-	}
-	return fn(ctx)
+	return fn(ctx, pin)
 }
 
 func syncDirectory(path string) error {

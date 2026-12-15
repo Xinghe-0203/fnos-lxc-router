@@ -19,8 +19,17 @@ type catalogPin struct {
 // or normal shutdown. Take the NIC lock BEFORE the native lock, including
 // when comparing the original operator snapshot immediately before dispatch.
 func (c *Client) withCheckedAction(ctx context.Context, op Request, fn func(context.Context, checked, func() bool) error) error {
-	enter := func(pin catalogPin, clear func() bool) error {
-		return c.locked(ctx, func(ctx context.Context) error {
+	enter := func(pin catalogPin, nicClear func() bool) error {
+		return c.lockedStore(ctx, func(ctx context.Context, store storePin) error {
+			// A flock protects the opened inode, not a new file at its old
+			// name. Retain the original storage generation across all reads.
+			clear := func() bool {
+				if !nicClear() || c.host.trusted(c.root) != nil || c.host.unmounted(c.root) != nil {
+					return false
+				}
+				current, err := c.storage()
+				return err == nil && current == store
+			}
 			if !clear() {
 				return ErrPending
 			}
@@ -34,14 +43,12 @@ func (c *Client) withCheckedAction(ctx context.Context, op Request, fn func(cont
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if pin != (catalogPin{}) {
-				// The original opaque approval cannot survive replacing the
-				// NIC catalog or switching between provisioned and absent.
-				s.snap.binding = hash(struct {
-					Native  [32]byte
-					Catalog catalogPin
-				}{s.snap.binding, pin})
-			}
+			// A new native store or NIC catalog requires a fresh review.
+			s.snap.binding = hash(struct {
+				Native  [32]byte
+				Store   storePin
+				Catalog catalogPin
+			}{s.snap.binding, store, pin})
 			return fn(ctx, s, clear)
 		})
 	}
