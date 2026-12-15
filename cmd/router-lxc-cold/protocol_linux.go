@@ -33,6 +33,8 @@ type transfer interface {
 	Export(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer) (lxcportable.Manifest, error)
 	Verify(context.Context, io.Reader, ed25519.PublicKey) (lxcportable.Manifest, error)
 	Restore(context.Context, io.Reader, ed25519.PublicKey, lxcportable.Manifest, lxcportable.Destination, lxcportable.Mapping) error
+	ReviewLAN(context.Context, io.Reader, ed25519.PublicKey, lxcportable.Manifest, lxcportable.LANChange) (lxcportable.LANReview, error)
+	RestoreLAN(context.Context, io.Reader, ed25519.PublicKey, lxcportable.LANReview, lxcportable.LANChange, lxcportable.Destination, lxcportable.Mapping) error
 }
 
 type request struct {
@@ -49,6 +51,8 @@ type request struct {
 	Artifact      string `json:"artifactSHA256,omitempty"`
 	UID           uint32 `json:"uidBase,omitempty"`
 	GID           uint32 `json:"gidBase,omitempty"`
+
+	LAN *lanPlan `json:"lan,omitempty"`
 }
 type review struct {
 	Request  request              `json:"request"`
@@ -61,6 +65,7 @@ type review struct {
 	Nonce    string               `json:"nonce"`
 	Created  int64                `json:"created"`
 	Expires  int64                `json:"expires"`
+	Derived  *lanEvidence         `json:"unsignedLAN,omitempty"`
 }
 type receipt struct {
 	Result    string `json:"result"`
@@ -89,7 +94,9 @@ func hexValue(s string, n int) bool {
 	return err == nil
 }
 func (r request) valid(verb string) bool {
-	if r.Version != 1 || !hexValue(r.Ticket, 32) || !hexValue(r.Host, 64) || !hexValue(r.Signer, 64) || !hexValue(r.SourceID, 32) ||
+	lan := r.Action == "restore-lan"
+	if (lan && (r.Version != 2 || r.LAN == nil)) || (!lan && (r.Version != 1 || r.LAN != nil)) ||
+		!hexValue(r.Ticket, 32) || !hexValue(r.Host, 64) || !hexValue(r.Signer, 64) || !hexValue(r.SourceID, 32) ||
 		r.Limit < 1024 || r.Limit > maxTar || r.Limit%512 != 0 {
 		return false
 	}
@@ -103,7 +110,13 @@ func (r request) valid(verb string) bool {
 		return verb == "verify" && r.UID == 0 && r.GID == 0
 	}
 	valid := func(n uint32) bool { return n >= 65536 && n <= ^uint32(0)-65536 }
-	return r.Action == "restore" && (verb == "verify" || verb == "restore") && valid(r.UID) && valid(r.GID)
+	if !valid(r.UID) || !valid(r.GID) {
+		return false
+	}
+	if lan {
+		return verb == "preview-lan" || verb == "review-lan" || verb == "restore-lan"
+	}
+	return r.Action == "restore" && (verb == "verify" || verb == "restore")
 }
 func (r request) matches(m lxcportable.Manifest) bool {
 	return r.SourceID == m.SourceID && r.SourceBinding == m.SourceBinding && r.Revision == m.Revision && r.Rootfs == m.SHA256 && m.TarBytes <= r.Limit
@@ -198,14 +211,15 @@ func (s *pinnedSource) WithStoppedIdentity(ctx context.Context, id string, fn fu
 
 type pinnedReceiver struct {
 	native
-	req      request
+	digest   string
+	mapping  lxcportable.Mapping
 	location [32]byte
 	ready    func() bool
 	used     bool
 }
 
 func (d *pinnedReceiver) WithPreparedMapping(ctx context.Context, digest string, uid, gid uint32, fn func(string) error) error {
-	if d.used || digest != d.req.Rootfs || uid != d.req.UID || gid != d.req.GID || !d.ready() {
+	if d.used || digest != d.digest || uid != d.mapping.UIDBase || gid != d.mapping.GIDBase || !d.ready() {
 		return denied
 	}
 	return d.native.WithReviewedMapping(ctx, digest, uid, gid, d.location, func(root string) error {

@@ -38,7 +38,19 @@ func must(t *testing.T, err error) {
 
 // The test wire is independent of the export implementation. Every verify
 // operation below uses the real decoder; no privileged chown or daemon.
-func packet(t *testing.T, key ed25519.PrivateKey, payload string) (lxcportable.Manifest, []byte) {
+func packet(t *testing.T, key ed25519.PrivateKey, payload string, lan ...[2]string) (lxcportable.Manifest, []byte) {
+	t.Helper()
+	raw, entries, size := fixtureTar(t, payload, lan...)
+	m := lxcportable.Manifest{SourceID: sourceID, SourceBinding: sum([]byte("synthetic-binding")), Revision: 2, Arch: runtime.GOARCH, SHA256: sum(raw), TarBytes: int64(len(raw)), DataBytes: size, Entries: entries}
+	b, err := json.Marshal(m)
+	must(t, err)
+	head := binary.BigEndian.AppendUint32([]byte("fnos-router/native-lxc-rootfs/v1\n"), uint32(len(b)))
+	head = append(head, b...)
+	return m, append(append(head, ed25519.Sign(key, head)...), raw...)
+}
+
+// Build the expected target inventory independently without signing it.
+func fixtureTar(t *testing.T, payload string, lan ...[2]string) ([]byte, int, int64) {
 	t.Helper()
 	var buf bytes.Buffer
 	w := tar.NewWriter(&buf)
@@ -63,16 +75,16 @@ func packet(t *testing.T, key ed25519.PrivateKey, payload string) (lxcportable.M
 	add("bin", tar.TypeDir, 0755, "")
 	add("bin/sh", tar.TypeReg, 0755, "fixture only")
 	add("etc", tar.TypeDir, 0755, "")
+	if len(lan) == 1 {
+		add("etc/config", tar.TypeDir, 0700, "")
+		add("etc/config/dhcp", tar.TypeReg, 0600, lan[0][1])
+		add("etc/config/network", tar.TypeReg, 0600, lan[0][0])
+	}
 	add("etc/openwrt_release", tar.TypeReg, 0644, payload)
 	add("sbin", tar.TypeDir, 0755, "")
 	add("sbin/init", tar.TypeSymlink, 0777, "../bin/sh")
 	must(t, w.Close())
-	m := lxcportable.Manifest{SourceID: sourceID, SourceBinding: sum([]byte("synthetic-binding")), Revision: 2, Arch: runtime.GOARCH, SHA256: sum(buf.Bytes()), TarBytes: int64(buf.Len()), DataBytes: size, Entries: entries}
-	b, err := json.Marshal(m)
-	must(t, err)
-	head := binary.BigEndian.AppendUint32([]byte("fnos-router/native-lxc-rootfs/v1\n"), uint32(len(b)))
-	head = append(head, b...)
-	return m, append(append(head, ed25519.Sign(key, head)...), buf.Bytes()...)
+	return buf.Bytes(), entries, size
 }
 
 type controller struct {
@@ -109,7 +121,7 @@ func (c *controller) FreshReceiver(ctx context.Context, d string, uid, gid uint3
 }
 func (c *controller) WithReviewedMapping(ctx context.Context, d string, uid, gid uint32, expected [32]byte, populate func(string) error) error {
 	c.stage++
-	if c.busy || expected != c.location || uid != 700000 || gid != 900000 {
+	if c.busy || d != c.expectedDigest || expected != c.location || uid != 700000 || gid != 900000 {
 		return denied
 	}
 	if c.touched != nil {
@@ -123,6 +135,9 @@ func (c *controller) WithReviewedMapping(ctx context.Context, d string, uid, gid
 }
 func (c *controller) CheckPrepared(ctx context.Context, d string, uid, gid uint32) (lxclocal.Prepared, error) {
 	c.readbacks++
+	if d != c.expectedDigest {
+		return lxclocal.Prepared{}, denied
+	}
 	p := lxclocal.Prepared{RootfsSHA256: d, Mapping: lxclocal.Mapping{UIDBase: uid, GIDBase: gid}, Identity: sha256.Sum256([]byte("prepared")), Receiver: c.location}
 	if c.wrongReceipt {
 		p.Receiver[0] ^= 1
@@ -206,7 +221,7 @@ func (x *fixture) do(verb string) error {
 		return model{s, x.t, x.payload}
 	}, func() time.Time { return x.now })
 }
-func base(t *testing.T, action string) *fixture {
+func base(t *testing.T, action string, lan ...[2]string) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	must(t, os.Chmod(dir, 0700))
@@ -223,7 +238,7 @@ func base(t *testing.T, action string) *fixture {
 	pemPub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 	x.write("source.pub", pemPub)
 	r := request{Version: 1, Ticket: ticket, Action: action, Host: sum(host[:]), Signer: sum(pemPub), Limit: 8 << 20, SourceID: sourceID}
-	m, wire := packet(t, key, x.payload)
+	m, wire := packet(t, key, x.payload, lan...)
 	x.wire = wire
 	x.controller.expectedDigest = m.SHA256
 	if action == "export" {

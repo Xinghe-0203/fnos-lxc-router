@@ -20,7 +20,7 @@ import (
 
 const (
 	ledger = "/var/lib/fnos-router-lxc-cold"
-	help   = "router-lxc-cold review-export | export | verify | restore\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，恢复仅生成隔离磁盘。"
+	help   = "router-lxc-cold review-export | export | verify | restore | preview-lan | review-lan | restore-lan\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，恢复仅生成隔离磁盘。"
 )
 
 var (
@@ -35,12 +35,19 @@ func main() {
 	}
 	if err := execute(os.Args[1:]); err != nil {
 		// Never reflect arguments, helper errors, paths, IDs, keys or history.
-		if errors.Is(err, pending) {
-			fmt.Fprintln(os.Stderr, pending)
-		} else {
-			fmt.Fprintln(os.Stderr, denied)
+		message := denied
+		for _, fixed := range []error{pending, missingLANPin, unsupportedLAN, unavailableLAN} {
+			if errors.Is(err, fixed) {
+				message = fixed
+				break
+			}
 		}
+		fmt.Fprintln(os.Stderr, message)
 		os.Exit(1)
+	}
+	if os.Args[1] == "preview-lan" {
+		fmt.Fprintln(os.Stderr, "静态参数和旧网络文件摘要相符。未读取或验证备份、核实映射或写入审查记录。逐行差异请用 review-lan 独立核对。")
+		return
 	}
 	fmt.Fprintln(os.Stderr, "操作已完成。请在本机私有目录核对本次记录；未创建或启动实例。")
 }
@@ -50,7 +57,7 @@ func known(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "review-export", "export", "verify", "restore":
+	case "review-export", "export", "verify", "restore", "preview-lan", "review-lan", "restore-lan":
 		return true
 	}
 	return false

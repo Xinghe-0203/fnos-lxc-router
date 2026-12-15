@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"hash"
 	"io"
 	"os"
@@ -26,6 +28,8 @@ type job struct {
 	evidence lxclocal.Evidence
 	receiver [32]byte
 	plan     review
+	change   lxcportable.LANChange
+	derived  lxcportable.LANReview
 }
 
 func (j *job) ready(ctx context.Context) bool {
@@ -54,15 +58,33 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 			return denied
 		}
 	}
-	commit := verb == "export" || verb == "restore"
+	commit := verb == "export" || verb == "restore" || verb == "restore-lan"
 	if !commit && (!v.absent(t+".review") || !v.absent(t+".allow")) {
 		return denied
+	}
+	if verb == "restore-lan" && (v.absent(t+".review") || v.absent(t+".allow")) {
+		return denied
+	}
+	var change lxcportable.LANChange
+	if r.Action == "restore-lan" {
+		change, err = r.LAN.preview()
+		if err != nil {
+			return err
+		}
+		if !v.stable() || ctx.Err() != nil {
+			return denied
+		}
+		if verb == "preview-lan" {
+			// Pure local parameter check: no codec, source key, archive,
+			// temporary spool, receiver call or authorization record.
+			return nil
+		}
 	}
 	pub, err := public(v, r)
 	if err != nil {
 		return denied
 	}
-	j := job{v: v, client: c, codec: codec(r.Limit), now: now, pin: pub, plan: review{Request: r}}
+	j := job{v: v, client: c, codec: codec(r.Limit), now: now, pin: pub, plan: review{Request: r}, change: change}
 	if r.Action == "export" {
 		j.signer, err = secret(v, pub)
 		if err != nil {
@@ -80,23 +102,40 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 		}
 	} else {
 		j.src, err = v.open(r.Artifact+".incoming", 0400, r.Limit+maxFrame)
-		if err != nil || j.src.before.Size() == 0 || !v.room(j.src.before.Size(), 0) {
+		if err != nil || j.src.before.Size() == 0 {
+			return denied
+		}
+		if !v.room(j.src.before.Size(), 0) {
+			if r.Action == "restore-lan" {
+				return unavailableLAN
+			}
 			return denied
 		}
 		wire := newWire(j.src.f, j.src.before.Size(), r.Artifact)
 		m, err := j.codec.Verify(ctx, wire, j.pin)
+		if r.Action == "restore-lan" && errors.Is(err, lxcportable.ErrStage) {
+			return unavailableLAN
+		}
 		if err != nil || !wire.done || !r.matches(m) || !j.ready(ctx) {
 			return denied
 		}
 		j.plan.Manifest = m
 		j.plan.Artifact = r.Artifact
 		j.plan.Size = j.src.before.Size()
-		if r.Action == "restore" {
-			if !v.room(j.plan.Size+m.DataBytes, m.Entries) {
+		if r.Action == "restore-lan" {
+			if err := j.reviewLAN(ctx); err != nil {
+				return err
+			}
+		}
+		if r.Action == "restore" || r.Action == "restore-lan" {
+			if r.Action == "restore" && !v.room(j.plan.Size+m.DataBytes, m.Entries) {
 				return denied
 			}
-			j.receiver, err = c.FreshReceiver(ctx, r.Rootfs, r.UID, r.GID)
+			j.receiver, err = c.FreshReceiver(ctx, j.destination(), r.UID, r.GID)
 			if err != nil || j.receiver == [32]byte{} {
+				if r.Action == "restore-lan" {
+					return unavailableLAN
+				}
 				return denied
 			}
 			j.plan.Receiver = hex.EncodeToString(j.receiver[:])
@@ -157,7 +196,9 @@ func (j *job) confirm(ctx context.Context) error {
 		// receives the final filename until the independent readback agrees.
 		j.plan.Manifest, j.plan.Artifact, j.plan.Size = prior.Manifest, prior.Artifact, prior.Size
 	}
-	if prior != j.plan || !j.ready(ctx) || !j.v.absent(".pending") {
+	// Compare the entire canonical record, including any v2 nested values,
+	// to fresh data. Never take a target, preview or digest from the approval.
+	if !bytes.Equal(b, encode(j.plan)) || !j.ready(ctx) || !j.v.absent(".pending") {
 		return denied
 	}
 	remaining := time.Unix(prior.Expires, 0).Sub(j.now())
@@ -181,13 +222,16 @@ func (j *job) confirm(ctx context.Context) error {
 			return pending
 		}
 		out.Result = "exported"
-	case "restore":
+	case "restore", "restore-lan":
 		id, err := j.prepare(ctx)
 		if err != nil {
 			return pending
 		}
 		out.Prepared = id
 		out.Result = "prepared-only"
+		if r.Action == "restore-lan" {
+			out.Result = "prepared-lan-only"
+		}
 	default:
 		return pending
 	}
@@ -322,13 +366,20 @@ func (r checkedRead) Read(p []byte) (int, error) {
 func (j *job) prepare(ctx context.Context) (string, error) {
 	r := j.plan.Request
 	wire := newWire(j.src.f, j.plan.Size, r.Artifact)
-	target := &pinnedReceiver{native: j.client, req: r, location: j.receiver, ready: func() bool { return wire.done && j.ready(ctx) }}
-	err := j.codec.Restore(ctx, wire, j.pin, j.plan.Manifest, target, lxcportable.Mapping{UIDBase: r.UID, GIDBase: r.GID})
+	digest := j.destination()
+	mp := lxcportable.Mapping{UIDBase: r.UID, GIDBase: r.GID}
+	target := &pinnedReceiver{native: j.client, digest: digest, mapping: mp, location: j.receiver, ready: func() bool { return wire.done && j.ready(ctx) }}
+	var err error
+	if r.Action == "restore-lan" {
+		err = j.codec.RestoreLAN(ctx, wire, j.pin, j.derived, j.change, target, mp)
+	} else {
+		err = j.codec.Restore(ctx, wire, j.pin, j.plan.Manifest, target, mp)
+	}
 	if err != nil || !target.used || !wire.done || !j.ready(ctx) {
 		return "", denied
 	}
-	staged, err := j.client.CheckPrepared(ctx, r.Rootfs, r.UID, r.GID)
-	if err != nil || staged.RootfsSHA256 != r.Rootfs || staged.Mapping != (lxclocal.Mapping{UIDBase: r.UID, GIDBase: r.GID}) ||
+	staged, err := j.client.CheckPrepared(ctx, digest, r.UID, r.GID)
+	if err != nil || staged.RootfsSHA256 != digest || staged.Mapping != (lxclocal.Mapping{UIDBase: r.UID, GIDBase: r.GID}) ||
 		staged.Receiver != j.receiver || staged.Identity == [32]byte{} || !j.ready(ctx) {
 		return "", denied
 	}
