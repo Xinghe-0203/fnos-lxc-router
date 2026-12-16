@@ -182,17 +182,15 @@ func (g vethGeneration) valid(t cycleTarget, epoch [32]byte) bool {
 	o := g.Owner
 	if o.Target != t || o.PID <= 1 || o.PID == t.Link.Switch.PID || o.Born == 0 ||
 		o.Epoch != epoch || epoch == [32]byte{} || o.InitGeneration == [32]byte{} ||
-		!g.Init.valid() || !g.Root.valid() || g.Init == g.Root {
+		!g.validCustody(true) {
 		return false
 	}
-	a, b := g.Ends[0], g.Ends[1]
 	for i, e := range t.Link.vethEnds() {
-		n := g.Ends[i]
-		if !n.NS.valid() || !n.Device.valid() || !n.Route.valid() || n.NS.Ino != e.ns {
+		if g.Ends[i].NS.Ino != e.ns {
 			return false
 		}
 	}
-	return a.NS.Dev == b.NS.Dev && a.Device != b.Device && a.Route != b.Route
+	return g.Ends[0].NS.Dev == g.Ends[1].NS.Dev
 }
 
 func (f nativeVethFiles) generation(ctx context.Context) (vethGeneration, error) {

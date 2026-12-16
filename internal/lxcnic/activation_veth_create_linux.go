@@ -32,19 +32,19 @@ type vethCreatePlan struct {
 
 func (p vethCreatePlan) valid() bool {
 	o, t := p.Owner, p.Owner.Target
+	g := vethGeneration{p.Owner, p.Init, p.Root, p.Ends}
 	if !t.valid() || o.PID <= 1 || o.PID == t.Link.Switch.PID || o.Born == 0 || o.Epoch == [32]byte{} ||
-		o.InitGeneration == [32]byte{} || !p.Init.valid() || !p.Root.valid() || p.Init == p.Root ||
+		o.InitGeneration == [32]byte{} || !g.validCustody(false) ||
 		p.Watch == [32]byte{} || p.Watch == o.Epoch || p.Watch == o.InitGeneration ||
 		p.Until.IsZero() || p.Until != p.Until.UTC() {
 		return false
 	}
 	for i, e := range t.Link.vethEnds() {
-		g := p.Ends[i]
-		if !g.Route.valid() || !g.NS.valid() || g.Device != (vethNode{}) || g.NS.Ino != e.ns || p.PeerIDs[i] > math.MaxInt32 {
+		if p.Ends[i].NS.Ino != e.ns || p.PeerIDs[i] > math.MaxInt32 {
 			return false
 		}
 	}
-	return p.Ends[0].NS.Dev == p.Ends[1].NS.Dev && p.Ends[0].Route != p.Ends[1].Route
+	return p.Ends[0].NS.Dev == p.Ends[1].NS.Dev
 }
 
 type vethCreateReview struct {

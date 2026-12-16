@@ -22,7 +22,7 @@ import (
 	"fnos-router/internal/offlinerequest"
 )
 
-var usage = errors.New("用法：router-lxc-review <管理器PID> <专用UID> <专用GID> <管理器SHA256> <status|create|start|stop> <实例ID> [创建专用：rootfs摘要 UID基址 GID基址]；仅 create 可用 new 生成实例ID，另须在本机输入待用磁盘标识")
+var usage = errors.New("用法：router-lxc-review [--acceptance-input] <管理器PID> <专用UID> <专用GID> <管理器SHA256> <status|create|start|stop> <实例ID> [创建专用：rootfs摘要 UID基址 GID基址]；仅 create 可用 new 生成实例ID，另须在本机输入待用磁盘标识。--acceptance-input 仅供首次断网验收的 create/start/stop，标准输出须重定向至 root 独占的 0600 空文件")
 
 func decimal(s string) uint32 {
 	n, err := strconv.ParseUint(s, 10, 32)
@@ -177,13 +177,32 @@ func rootTerminal() bool {
 	return syscall.Stat("/proc/self/exe", &st) == nil && st.Uid == 0 && st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Mode&06022 == 0
 }
 
-func run(ctx context.Context, args []string) error {
+func reviewArgs(args []string) (managerRef, lxclocal.Request, bool, error) {
+	capture := len(args) != 0 && args[0] == "--acceptance-input"
+	if capture {
+		args = args[1:]
+	}
 	m, op, err := parse(args)
+	if err != nil || capture && op.Action == "status" {
+		return managerRef{}, lxclocal.Request{}, false, usage
+	}
+	return m, op, capture, nil
+}
+
+func run(ctx context.Context, args []string) error {
+	m, op, capture, err := reviewArgs(args)
 	if err != nil {
 		return err
 	}
 	if !rootTerminal() || !trustedDir(reviewDir, 0, true) {
 		return offlinerequest.ErrUnavailable
+	}
+	var handoff *runtimeInput
+	if capture {
+		handoff = bindRuntimeInput(os.Stdout, 0)
+		if handoff == nil {
+			return errPrivateFile
+		}
 	}
 	m.birth = m.born()
 	m.binary, err = os.Stat(m.proc("exe"))
@@ -202,7 +221,8 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	t := terminal{backend: lxclocal.New(), operation: op, prepared: disk, stillSame: m.matches,
+	t := terminal{backend: lxclocal.New(), operation: op, prepared: disk, handoff: handoff,
+		stillSame: m.matches,
 		rendezvous: func(ctx context.Context, deadline time.Time, ticket string, process handler) error {
 			l, err := m.listen()
 			if err != nil {
@@ -235,7 +255,14 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if json.NewEncoder(os.Stdout).Encode(struct {
+	if handoff != nil {
+		return handoff.write(op, result)
+	}
+	return writeReceipt(os.Stdout, result)
+}
+
+func writeReceipt(w io.Writer, result proof) error {
+	if json.NewEncoder(w).Encode(struct {
 		proof
 		OperatorRole string `json:"operatorRole"`
 	}{result, "root"}) != nil {
@@ -248,7 +275,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		if err != usage && err != offlinerequest.ErrDeclined && err != offlinerequest.ErrUnavailable && err != offlinerequest.ErrInvalid {
+		if err != usage && err != errPrivateFile && err != offlinerequest.ErrDeclined && err != offlinerequest.ErrUnavailable && err != offlinerequest.ErrInvalid {
 			err = lxcreview.ErrUnknown
 		}
 		fmt.Fprintln(os.Stderr, err)

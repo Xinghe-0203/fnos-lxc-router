@@ -47,12 +47,17 @@ type handler func(context.Context, []byte) ([]byte, error)
 type terminal struct {
 	backend    backend
 	operation  lxclocal.Request
-	prepared   [32]byte // independent local disk receipt, create only
+	prepared   [32]byte      // independent local disk receipt, create only
+	handoff    *runtimeInput // optional private output for the independent observer
 	rendezvous func(context.Context, time.Time, string, handler) error
 	consume    func(string) error
 	confirm    func(context.Context, offlinerequest.Review) error
 	// Re-check the originally selected manager after the user interaction.
 	stillSame func() bool
+}
+
+func (t *terminal) current() bool {
+	return t.stillSame() && (t.handoff == nil || t.handoff.empty())
 }
 
 // Proof is local to the administrator. The API receives only a receipt,
@@ -84,6 +89,9 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 			if err != nil || s.PreparedIdentity != t.prepared {
 				return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
 			}
+			if t.handoff != nil && (!t.handoff.empty() || !firstCycle(op.Action, s.Revision)) {
+				return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
+			}
 			// Preserve the original opaque backend snapshot. Never reconstruct
 			// the backend's unexported binding from public/local observation fields.
 			if first.Revision == 0 {
@@ -95,7 +103,7 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 				NoPending: true, Unheld: true}, nil
 		},
 		Ask: func(ctx context.Context, r offlinerequest.Review) (offlinerequest.Decision, error) {
-			if !t.stillSame() || t.confirm(ctx, r) != nil {
+			if !t.current() || t.confirm(ctx, r) != nil {
 				return offlinerequest.Decision{}, offlinerequest.ErrDeclined
 			}
 			return offlinerequest.Decision{Item: r, Confirmed: true}, nil
@@ -117,7 +125,7 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 		}
 		// The only dispatch occurs inside this one accepted exchange, with
 		// a newly verified peer and independent comparison under backend lock.
-		if !t.stillSame() {
+		if !t.current() {
 			return nil, offlinerequest.ErrUnavailable
 		}
 		now := time.Now()
@@ -135,7 +143,7 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 		status, err := t.backend.CompareAndRunBefore(ctx, op, first, deadline)
 		observed := time.Now()
 		if err != nil || ctx.Err() != nil || status.ID != op.ID || status.Identity != first.Identity ||
-			status.Revision != targetRevision || !t.stillSame() || ctx.Err() != nil || time.Since(observed) >= 30*time.Second {
+			status.Revision != targetRevision || !t.current() || ctx.Err() != nil || time.Since(observed) >= 30*time.Second {
 			return nil, lxcreview.ErrUnknown
 		}
 		when := observed.UnixMilli()

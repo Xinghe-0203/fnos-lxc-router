@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -64,19 +65,36 @@ func (g vethGeneration) custodyIDs() [8]vethNode {
 	return [8]vethNode{g.Init, g.Root, a.NS, a.Route, b.NS, b.Route, a.Device, b.Device}
 }
 
-func (f *nativeVethFiles) pinsIntact(born bool) bool {
-	nodes := f.bound.custodyIDs()
-	for i, slot := range f.custodySlots() {
-		if i >= 6 && !born {
-			if *slot != nil || nodes[i] != (vethNode{}) {
+// Apply the same identity rules to plans, borrowed descriptors and the
+// generation checked by both operator roles. A different role or timestamp
+// cannot turn a second reference to one object into an independent pin.
+func (g vethGeneration) validCustody(born bool) bool {
+	nodes := g.custodyIDs()
+	for i, n := range nodes {
+		if !born && i >= 6 {
+			if n != (vethNode{}) {
 				return false
 			}
 			continue
 		}
-		for _, prev := range nodes[:i] {
-			if nodes[i] == prev {
+		if !n.valid() || slices.Contains(nodes[:i], n) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *nativeVethFiles) pinsIntact(born bool) bool {
+	if !f.bound.validCustody(born) {
+		return false
+	}
+	nodes := f.bound.custodyIDs()
+	for i, slot := range f.custodySlots() {
+		if i >= 6 && !born {
+			if *slot != nil {
 				return false
 			}
+			continue
 		}
 		if !ownsVethPin(*slot, nodes[i]) {
 			return false

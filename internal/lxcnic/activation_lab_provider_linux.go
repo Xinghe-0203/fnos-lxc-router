@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -33,6 +34,24 @@ const (
 // assignment, a file, an argv value or the responding provider.
 type labPins [labKeyCount][ed25519.PublicKeySize]byte
 
+// Do not mistake ctime changes for distinct physical objects. The eight
+// custody pins are checked by Generation.valid; neither journal nor either
+// switch file can reuse a custody pin or stand in for another role.
+func (a labAssignment) separateFiles() bool {
+	custody := a.Generation.custodyIDs()
+	sw := a.Generation.Owner.Target.Link.Switch
+	files := [...]switchFile{a.Prepared.Catalog, a.Prepared.Vault, sw.Socket, sw.Executable}
+	var seen [len(files)]vethNode
+	for i, f := range files {
+		n := vethNode{f.Device, f.Inode}
+		if !n.valid() || slices.Contains(custody[:], n) || slices.Contains(seen[:i], n) {
+			return false
+		}
+		seen[i] = n
+	}
+	return true
+}
+
 func (a labAssignment) id(pins labPins) [32]byte {
 	var none [32]byte
 	o := a.Generation.Owner
@@ -41,7 +60,7 @@ func (a labAssignment) id(pins labPins) [32]byte {
 		a.Launch == none || a.Containment == none || a.Launch == a.Containment ||
 		a.Launch == o.Epoch || a.Containment == o.Epoch || a.Until != a.Until.UTC() ||
 		left <= 0 || left > 2*time.Minute || a.Prepared.Receipt != o.Target.Intent.Approved ||
-		a.Prepared.Catalog.Inode == 0 || a.Prepared.Vault.Inode == 0 || a.Prepared.Catalog == a.Prepared.Vault {
+		!a.separateFiles() {
 		return none
 	}
 	for j, k := range pins {
