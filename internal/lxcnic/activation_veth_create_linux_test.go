@@ -133,13 +133,15 @@ func TestOwnedVethAckIsExactAndSingle(t *testing.T) {
 }
 
 type ownedVethLab struct {
-	s        storage
-	plan     vethCreatePlan
-	creator  vethCreator
-	review   vethCreateReview
-	evidence vethBirth
-	request  []byte
-	log      []string
+	s         storage
+	plan      vethCreatePlan
+	creator   vethCreator
+	pinBirth  func(context.Context, vethCreateReceipt) (vethBirth, error)
+	readBirth func(context.Context, vethCreateReceipt) (vethBirth, error)
+	review    vethCreateReview
+	evidence  vethBirth
+	request   []byte
+	log       []string
 }
 
 func newOwnedVethLab(t *testing.T) *ownedVethLab {
@@ -191,7 +193,7 @@ func newOwnedVethLab(t *testing.T) *ownedVethLab {
 		l.request = bytes.Clone(raw)
 		return len(raw), ownedVethAck(raw, v.HostPort), nil
 	}
-	l.creator.pinBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
+	l.pinBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
 		l.log = append(l.log, "pin")
 		l.locked(t, ctx, l.review)
 		if r.Hold != l.marker(t).Digest || len(l.request) == 0 ||
@@ -205,13 +207,27 @@ func newOwnedVethLab(t *testing.T) *ownedVethLab {
 		l.evidence = vethBirth{r, g, p.PeerIDs, [32]byte{45}}
 		return l.evidence, nil
 	}
-	l.creator.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
+	l.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
 		l.log = append(l.log, "read")
 		l.locked(t, ctx, l.review)
 		if r != l.evidence.Receipt {
 			t.Fatal("birth read of unowned target")
 		}
 		return l.evidence, nil
+	}
+	l.creator.withBirth = func(ctx context.Context, f *vethCreateFence, r vethCreateReceipt, use func(readHeldVethBirth) bool) bool {
+		l.locked(t, ctx, l.review)
+		if f.digest != r.Hold || !f.stable() {
+			t.Fatal("readback did not use the locked marker")
+		}
+		first := true
+		return use(func() (vethBirth, error) {
+			if first {
+				first = false
+				return l.pinBirth(ctx, r)
+			}
+			return l.readBirth(ctx, r)
+		})
 	}
 	l.creator.recordProposal = func(ctx context.Context, out vethCleanupProposal) error {
 		l.log = append(l.log, "proposal")
@@ -430,8 +446,8 @@ func TestOwnedVethNeverProposesCleanupForWrongBirth(t *testing.T) {
 		func(b *vethBirth) { b.PeerIDs[0]++ }, func(b *vethBirth) { b.Evidence[0]++ },
 	} {
 		l := newOwnedVethLab(t)
-		read := l.creator.readBirth
-		l.creator.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
+		read := l.readBirth
+		l.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
 			b, e := read(ctx, r)
 			edit(&b)
 			return b, e
@@ -513,9 +529,9 @@ func TestOwnedVethMissingBirthOrPostProposalDriftWithholdsProof(t *testing.T) {
 	for _, fault := range []string{"wrong-pin", "missing-pin", "record-failed", "later-drift"} {
 		t.Run(fault, func(t *testing.T) {
 			l := newOwnedVethLab(t)
-			pin, read := l.creator.pinBirth, l.creator.readBirth
+			pin, read := l.pinBirth, l.readBirth
 			count := 0
-			l.creator.pinBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
+			l.pinBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
 				b, e := pin(ctx, r)
 				if fault == "wrong-pin" {
 					b.Generation.Ends[0].NS.Ino++
@@ -525,7 +541,7 @@ func TestOwnedVethMissingBirthOrPostProposalDriftWithholdsProof(t *testing.T) {
 				}
 				return b, e
 			}
-			l.creator.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
+			l.readBirth = func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
 				b, e := read(ctx, r)
 				count++
 				if fault == "later-drift" && count == 2 {

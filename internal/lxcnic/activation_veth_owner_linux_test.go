@@ -215,8 +215,8 @@ func TestVethOwnerCopiesSurviveClosedOriginalsAndReplacement(t *testing.T) {
 	}
 	archive := l.work.recordProposal
 	l.work.recordProposal = func(ctx context.Context, p vethCleanupProposal) error {
-		if got := custodyCounts(t, ids); got != [8]int{1, 1, 1, 1, 1, 1, 1, 1} {
-			t.Fatal("bad custody before retention", got)
+		if got := custodyCounts(t, ids); got != [8]int{2, 2, 2, 2, 2, 2, 2, 2} {
+			t.Fatal("missing temporary loan or original custody", got)
 		}
 		return archive(ctx, p)
 	}

@@ -176,15 +176,17 @@ type vethCleanupProposal struct {
 	Birth vethBirth
 }
 
-// Only detached rehearsal fixtures implement these contracts. There is no
-// constructor for a live mutator, watchdog or privileged promotion path.
+// The reader is only usable inside the synchronous borrow. The creator
+// receives readbacks, not the owner's file handles or switching authority.
+type readHeldVethBirth func() (vethBirth, error)
+
+// There is no live mutator, watchdog or privileged promotion path.
 // Implementations must honor cancellation and never resubmit a request.
 type vethCreator struct {
 	review         func(context.Context, vethCreateReview) (vethCreateConsent, error)
 	vacant         func(context.Context, vethCreateReview) (vethVacant, error)
 	exchange       func(context.Context, vethVacant, []byte) (int, vethAnswer, error)
-	pinBirth       func(context.Context, vethCreateReceipt) (vethBirth, error)
-	readBirth      func(context.Context, vethCreateReceipt) (vethBirth, error)
+	withBirth      func(context.Context, *vethCreateFence, vethCreateReceipt, func(readHeldVethBirth) bool) bool
 	recordProposal func(context.Context, vethCleanupProposal) error
 	contain        func(context.Context, vethCreateReview) error
 }
@@ -195,7 +197,7 @@ type vethCreator struct {
 func (c vethCreator) run(ctx context.Context, s storage, p vethCreatePlan) (proof [32]byte, result error) {
 	var none [32]byte
 	if ctx == nil || ctx.Err() != nil || !p.valid() || time.Until(p.Until) > 90*time.Second || time.Until(p.Until) <= 0 ||
-		c.review == nil || c.vacant == nil || c.exchange == nil || c.pinBirth == nil || c.readBirth == nil ||
+		c.review == nil || c.vacant == nil || c.exchange == nil || c.withBirth == nil ||
 		c.recordProposal == nil || c.contain == nil {
 		return none, ErrInvalid
 	}
@@ -282,20 +284,23 @@ func (c vethCreator) run(ctx context.Context, s storage, p vethCreatePlan) (proo
 		return none, ErrPending
 	}
 	receipt := vethCreateReceipt{fence.digest, sha256.Sum256(answer.raw)}
-	b, err := c.pinBirth(ctx, receipt)
-	if err != nil || !b.valid(p, receipt) || !stable() {
-		return none, ErrPending
-	}
-	got, err := c.readBirth(ctx, receipt)
-	if err != nil || got != b || !stable() {
-		return none, ErrPending
-	}
-	proposal := vethCleanupProposal{p, b}
-	if c.recordProposal(ctx, proposal) != nil || !stable() {
-		return none, ErrPending
-	}
-	got, err = c.readBirth(ctx, receipt)
-	if err != nil || got != b || !stable() {
+	var proposal vethCleanupProposal
+	if !c.withBirth(ctx, fence, receipt, func(read readHeldVethBirth) bool {
+		b, err := read()
+		if err != nil || !b.valid(p, receipt) || !stable() {
+			return false
+		}
+		got, err := read()
+		if err != nil || got != b || !stable() {
+			return false
+		}
+		proposal = vethCleanupProposal{p, b}
+		if c.recordProposal(ctx, proposal) != nil || !stable() {
+			return false
+		}
+		got, err = read()
+		return err == nil && got == b && stable()
+	}) || proposal.Plan != p || !proposal.Birth.valid(p, receipt) {
 		return none, ErrPending
 	}
 	return digest(struct {

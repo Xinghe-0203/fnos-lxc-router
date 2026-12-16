@@ -61,6 +61,7 @@ type vethCustody struct {
 	plan    vethCreatePlan
 	files   nativeVethFiles
 	receipt vethCreateReceipt
+	lent    atomic.Bool
 	sealed  atomic.Bool
 }
 
@@ -125,16 +126,6 @@ func (v *vethVault) run(ctx context.Context, catalog storage, p vethCreatePlan, 
 	if err != nil || !k.current(ctx, false) {
 		return none, ErrLease
 	}
-	read := func(ctx context.Context, r vethCreateReceipt) (vethBirth, error) {
-		if r != k.receipt || r.Hold == none || r.Ack == none || !k.current(ctx, true) {
-			return vethBirth{}, ErrPending
-		}
-		evidence, err := probes.detached(k.files, ctx, p)
-		if err != nil || evidence == none || !k.current(ctx, true) {
-			return vethBirth{}, ErrPending
-		}
-		return vethBirth{r, k.files.bound, p.PeerIDs, evidence}, nil
-	}
 	c := vethCreator{
 		review: w.review, recordProposal: w.recordProposal,
 		contain: func(ctx context.Context, r vethCreateReview) error {
@@ -169,13 +160,86 @@ func (v *vethVault) run(ctx context.Context, catalog storage, p vethCreatePlan, 
 		exchange: func(ctx context.Context, vacancy vethVacant, b []byte) (int, vethAnswer, error) {
 			return k.dispatch(ctx, vacancy, b, w, probes)
 		},
-		pinBirth: read, readBirth: read,
+		withBirth: func(ctx context.Context, f *vethCreateFence, r vethCreateReceipt, use func(readHeldVethBirth) bool) bool {
+			return k.withBirth(ctx, f, r, probes.detached, use)
+		},
 	}
 	return c.run(ctx, catalog, p)
 }
 
+// Lend only duplicates from custody, never reopen the original objects by
+// name. The one borrower runs under the original locked marker. It can
+// consume detached observations but cannot retain usable descriptors after
+// return, alter the owner's files, renew custody, or switch the network.
+func (k *vethCustody) withBirth(ctx context.Context, f *vethCreateFence, r vethCreateReceipt,
+	probe func(nativeVethFiles, context.Context, vethCreatePlan) ([32]byte, error),
+	use func(readHeldVethBirth) bool) bool {
+	var none [32]byte
+	if ctx == nil || ctx.Err() != nil || time.Until(k.plan.Until) <= 0 || k.lent.Load() || k.sealed.Load() ||
+		f == nil || f.file == nil || f.stable == nil || r != k.receipt || r.Hold == none || r.Ack == none ||
+		f.digest != r.Hold || probe == nil || use == nil || !k.current(ctx, true) || !f.stable() {
+		return false
+	}
+	// Never issue another lease even if duplication or verification fails.
+	if !k.lent.CompareAndSwap(false, true) {
+		return false
+	}
+	pins, err := copyVethFiles(k.files, true)
+	if err != nil {
+		return false
+	}
+	scope, cancel := context.WithDeadline(ctx, k.plan.Until)
+	var mu sync.Mutex
+	defer func() {
+		cancel()
+		mu.Lock()
+		defer mu.Unlock()
+		pins.discardCopies()
+	}()
+	current := pins.current
+	pins.current = func(c context.Context) (vethOwner, error) {
+		if c == nil || scope.Err() != nil || c.Err() != nil {
+			return vethOwner{}, ErrPending
+		}
+		owner, err := current(c)
+		if err != nil || scope.Err() != nil || c.Err() != nil {
+			return vethOwner{}, ErrPending
+		}
+		return owner, nil
+	}
+	held := func(c context.Context) bool {
+		return c.Err() == nil && k.current(c, true) && pins.pinsIntact(true) && f.stable() && c.Err() == nil
+	}
+	const readLimit = 3 // birth, confirm before archiving, confirm after
+	var attempted, verified int
+	ok := use(func() (vethBirth, error) {
+		// The copied route descriptors share their original receive queues.
+		// They cannot service two readers, including a nested call.
+		if !mu.TryLock() {
+			return vethBirth{}, ErrPending
+		}
+		defer mu.Unlock()
+		if attempted == readLimit || !held(scope) {
+			return vethBirth{}, ErrPending
+		}
+		attempted++
+		evidence, err := probe(pins, scope, k.plan)
+		if err != nil || evidence == none || !held(scope) {
+			return vethBirth{}, ErrPending
+		}
+		verified++
+		return vethBirth{r, pins.bound, k.plan.PeerIDs, evidence}, nil
+	})
+	// A reader stashed by the consumer cannot do more I/O after returning.
+	// Containment and the last original-fence check use the parent context.
+	cancel()
+	mu.Lock()
+	defer mu.Unlock()
+	return ok && verified == readLimit && time.Until(k.plan.Until) > 0 && held(ctx)
+}
+
 func (k *vethCustody) current(ctx context.Context, born bool) bool {
-	if ctx.Err() != nil || !k.files.pinsIntact(born) {
+	if ctx.Err() != nil || k.files.current == nil || !k.files.pinsIntact(born) {
 		return false
 	}
 	o, err := k.files.current(ctx)

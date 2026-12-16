@@ -120,10 +120,19 @@ func prepareVethPins(src nativeVethFiles, p vethCreatePlan) (nativeVethFiles, er
 		src.ends[0].device != nil || src.ends[1].device != nil {
 		return nativeVethFiles{}, ErrLease
 	}
+	return copyVethFiles(src, false)
+}
+
+// Creation custody and the short-lived readback loan use the same pinned
+// identities and CLOEXEC duplication. A failed copy changes neither source.
+func copyVethFiles(src nativeVethFiles, born bool) (nativeVethFiles, error) {
+	if src.current == nil || !src.bound.validCustody(born) {
+		return nativeVethFiles{}, ErrLease
+	}
 	dst := nativeVethFiles{current: src.current, bound: src.bound}
 	from, to := src.custodySlots(), dst.custodySlots()
 	for i, want := range src.bound.custodyIDs() {
-		if i == 6 {
+		if i == 6 && !born {
 			break
 		}
 		*to[i] = copyVethPin(*from[i], want)
@@ -132,7 +141,7 @@ func prepareVethPins(src nativeVethFiles, p vethCreatePlan) (nativeVethFiles, er
 			return nativeVethFiles{}, ErrLease
 		}
 	}
-	if !dst.pinsIntact(false) {
+	if !dst.pinsIntact(born) {
 		dst.discardCopies()
 		return nativeVethFiles{}, ErrLease
 	}
