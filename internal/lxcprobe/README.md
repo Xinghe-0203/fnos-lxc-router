@@ -92,6 +92,6 @@ CGO_ENABLED=0 go test -count=1 ./internal/lxcprobe
 
 这些测试使用模拟文件系统、OVS、Incus、本机接口和 ARP 数据，覆盖同名桥更换、缓存过期风险、跨接口冲突、DHCP、超限、取消和返回数据脱敏。`TestReadOnlyBridgeQuery` 在启动进程前替换执行器，核对完整参数、空结果、可见桥、参数不支持和权限不足；它不验证真实 OVSDB 的行为，也不代表 fnOS OVS 已通过实测。仅在管理员授权的隔离测试虚拟机中，才可额外使用 `LXC_PROBE_READONLY=1 go test -count=1 -run TestOptInReadOnlyHostReport -v ./internal/lxcprobe` 获取当前环境的只读报告。测试运行通过不等于 `ready=true`。
 
-[第一轮 OVSDB 实测](../../docs/offline-ovsdb.zh-CN.md)中，四组查询均未改写数据库；没有同名网络接口时，LXC 不会把桥记录当成可选网桥。[第二轮](../../docs/offline-ovsdb.zh-CN.md#第二轮真实内核接口与冲突预览)在 Debian 隔离环境加入同名的真实 OVS 内部端口，分别识别出本机 IPv4 和 MAC 冲突。链路关闭时，即使没有发现匹配也不会放行。两轮均未验证飞牛接桥或流量转发。
+历史的两轮无网卡 OVSDB 实测中，四组查询均未改写数据库；没有同名网络接口时，LXC 不会把桥记录当成可选网桥；加入同名的真实 OVS 内部端口后能分别识别本机 IPv4 和 MAC 冲突。链路关闭时，即使没有发现匹配也不会放行。两轮均未验证飞牛接桥或流量转发；相关实测文档已随手动管理员包的真实 OVS 读取能力下线。
 
 开发云环境（Linux 6.18.64 / amd64）未就绪：命名空间可见，VETH 和 NF_TABLES 内置，NFT_TPROXY 与 NFT_SOCKET 在运行内核中明确禁用。标准目录看不到 LXC、Incus、ovs-vsctl，未发现 TUN 节点，无法核实 cgroup v2。没有连接实际 Incus 守护进程、运行实际 OVS 命令、启动来宾或测试流量。这不是飞牛真机结果，不能外推到用户设备。

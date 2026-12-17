@@ -35,7 +35,7 @@ class ManualChecks(unittest.TestCase):
         # privileged user, filesystem setup, launch or external program.
         text = self.manual["cmd/" + role].decode()
         block = text.split("# BEGIN reviewed wizard checks\n")[1].split("# END reviewed wizard checks")[0]
-        test = "set -eu; deny() { exit 17; }; key=${wizard_control_key:-}\n" + block + 'printf "%s" "$action"'
+        test = "set -eu; deny() { exit 17; }\n" + block + 'printf "%s" "$action"'
         result = subprocess.run(["/bin/bash", "-p", "-c", test, "fixture"] + ([] if arg is None else [arg]),
                                 env=env, capture_output=True, text=True, timeout=5)
         if expected is None:
@@ -48,8 +48,10 @@ class ManualChecks(unittest.TestCase):
         self.wizard("install_init", "", env)
         self.wizard("install_callback", "setup", env)
         for bad in ({"TRIM_APP_STATUS": "INSTALL"}, {**env, "TRIM_APP_STATUS": "UPGRADE"},
-                    {**env, "TRIM_OLD_APPVER": "0.1.8"}, {**env, "wizard_control_key": "bad"}):
+                    {**env, "TRIM_OLD_APPVER": "0.1.8"}):
             self.wizard("install_callback", None, bad)
+        # Old wizard key environment must be ignored, not required or validated.
+        self.wizard("install_callback", "setup", {**env, "wizard_control_key": "ignored"})
 
     def test_destructive_gates(self):
         upgrade = {"TRIM_APP_STATUS": "UPGRADE", "wizard_confirm_backup": "BACKUP",
@@ -80,6 +82,9 @@ class ManualChecks(unittest.TestCase):
             self.assertNotIn("initValue", item)
             self.assertEqual(item["field"], next(iter(self.consent)))
         self.assertNotIn("service_port", verify.manifest(self.manual["manifest"]))
+        install = json.loads(self.manual["wizard/install"])
+        self.assertFalse(any("field" in item and item["field"] == "wizard_control_key"
+                             for step in install for item in step["items"]))
         for name in ("cmd/main", "cmd/install_callback", "cmd/upgrade_init", "cmd/uninstall_init"):
             hook = self.manual[name].decode()
             self.assertNotIn("@HOOK@", hook)

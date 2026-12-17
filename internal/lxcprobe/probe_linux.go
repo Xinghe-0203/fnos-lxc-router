@@ -55,7 +55,15 @@ func Bridges(ctx context.Context) ([]string, error) { return host().bridges(ctx)
 // preflight use this same restricted source, with normal OVS enumeration.
 type FPKReader struct{ src source }
 
-func ForFPK() FPKReader { return host().forFPK() }
+func ForFPK() FPKReader {
+	s := host()
+	// The manual FPK obtains OVS bridges through its root helper. Do not run
+	// ovs-vsctl as the unprivileged package account: it cannot read the local
+	// OVS database and would only emit permission-denied noise in syslog.
+	s.noDirectOVS = true
+	s.incus = nil
+	return FPKReader{src: s}
+}
 
 func (s source) forFPK() FPKReader {
 	s.incus = nil
@@ -67,12 +75,14 @@ func (r FPKReader) Preflight(ctx context.Context) Report { return r.src.probe(ct
 const incusNotProbed = "FPK 不直接探测 Incus 管理接口，无法据此判断服务是否可用。"
 
 type source struct {
-	root       fs.FS
-	listOVS    func(context.Context, string) (string, error)
-	isTun      func(fs.FileInfo) bool
-	incus      func(context.Context) error
-	interfaces func() ([]net.Interface, error)
-	addresses  func() ([]net.Addr, error)
+	root          fs.FS
+	listOVS       func(context.Context, string) (string, error)
+	isTun         func(fs.FileInfo) bool
+	incus         func(context.Context) error
+	interfaces    func() ([]net.Interface, error)
+	addresses     func() ([]net.Addr, error)
+	useBootConfig bool
+	noDirectOVS   bool
 }
 
 func host() source {
@@ -84,6 +94,7 @@ func host() source {
 			// Linux /dev/net/tun is the misc device major 10, minor 200.
 			return ok && st.Mode()&fs.ModeCharDevice != 0 && info.Rdev == 10<<8|200
 		},
+		useBootConfig: true,
 	}
 }
 
@@ -344,6 +355,8 @@ func (s source) probe(ctx context.Context) Report {
 	}
 	if _, e := s.tool("ovs-vsctl"); e != nil {
 		r.add("ovs", statusFor(e), "未找到可用的 ovs-vsctl")
+	} else if s.noDirectOVS {
+		r.add("ovs", unknown, "等待本机 root 助手核实 OVS 网桥")
 	} else if bridges, e := s.bridges(ctx); e != nil {
 		r.add("ovs", unknown, e.Error())
 	} else if len(bridges) == 0 {
@@ -365,12 +378,17 @@ func (s source) probe(ctx context.Context) Report {
 	} else {
 		r.add("tun", available, "TUN 设备节点可见；未打开或测试容器授权")
 	}
-	active, _ := s.text("proc/config.gz")
 	loaded, _ := s.text("proc/modules")
 	boot, builtin := "", ""
-	if r.Kernel != "" && active == "" {
+	if r.Kernel != "" {
 		boot, _ = s.text("boot/config-" + r.Kernel)
 		builtin, _ = s.text("lib/modules/" + r.Kernel + "/modules.builtin")
+	}
+	active, _ := s.text("proc/config.gz")
+	// fnOS ships the matching /boot/config-<running release> without
+	// exposing /proc/config.gz. Only use it for the exact running kernel.
+	if active == "" && r.Kernel != "" && s.useBootConfig {
+		active = boot
 	}
 	for _, id := range []string{"veth", "nf_tables", "nft_tproxy", "nft_socket"} {
 		state, detail := s.feature(id, active, loaded, boot, builtin)
@@ -458,4 +476,49 @@ func (s source) liveModule(id, loaded string) (string, string) {
 		return unknown, id + " 有 sysfs 目录，缺少内置或加载完成的证据"
 	}
 	return unknown, ""
+}
+
+// OverlayBridges replaces the OVS observation when the unprivileged panel
+// account cannot open the local OVS database but the root service can. It
+// only re-derives bridge links from sysfs and never invents a bridge.
+func OverlayBridges(r Report, bridges []string) Report {
+	if len(bridges) == 0 || len(bridges) > maxBridgeCandidates {
+		return r
+	}
+	s := host()
+	out := r
+	out.Bridges = []string{}
+	out.BridgeLinks = []BridgeLink{}
+	for _, bridge := range bridges {
+		if !bridgeName.MatchString(bridge) || bridge == "lo" {
+			continue
+		}
+		out.Bridges = append(out.Bridges, bridge)
+		out.BridgeLinks = append(out.BridgeLinks, s.bridgeLink(bridge))
+	}
+	if len(out.Bridges) == 0 {
+		return r
+	}
+	slices.Sort(out.Bridges)
+	found := false
+	for i := range out.Checks {
+		if out.Checks[i].ID != "ovs" {
+			continue
+		}
+		found = true
+		out.Checks[i].OK = true
+		out.Checks[i].Status = available
+		out.Checks[i].Detail = fmt.Sprintf("可见 %d 个现有 OVS 网桥；未挂接端口", len(out.Bridges))
+	}
+	if !found {
+		out.Checks = append(out.Checks, Check{ID: "ovs", OK: true, Status: available,
+			Detail: fmt.Sprintf("可见 %d 个现有 OVS 网桥；未挂接端口", len(out.Bridges))})
+	}
+	out.Ready = out.Backend != ""
+	for _, c := range out.Checks {
+		if !c.Optional && !c.OK {
+			out.Ready = false
+		}
+	}
+	return out
 }

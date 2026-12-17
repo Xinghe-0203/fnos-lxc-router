@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -186,15 +188,36 @@ func (r request) reply(c channel, valid func() bool) {
 	if n, err := c.Write([]byte(lxcroot.Hello)); err != nil || n != len(lxcroot.Hello) {
 		return
 	}
-	var raw [len(lxcroot.Request) + 1]byte
+	raw := make([]byte, lxcroot.MaxRequest+1)
 	oob := make([]byte, syscall.CmsgSpace(syscall.SizeofUcred))
-	n, m, flags, _, err := c.ReadMsgUnix(raw[:], oob)
+	n, m, flags, _, err := c.ReadMsgUnix(raw, oob)
 	if m < 0 || m > len(oob) || !sender(oob[:m], flags, r.peer) || err != nil ||
-		n != len(lxcroot.Request) || string(raw[:n]) != lxcroot.Request || !valid() {
+		n <= 0 || n > lxcroot.MaxRequest || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || !valid() {
 		return
 	}
-	report := r.inspect()
-	if valid() {
-		_, _ = c.Write(report.Packet())
+	request := string(raw[:n])
+	if request == lxcroot.Request {
+		report := r.inspect()
+		if valid() {
+			_, _ = c.Write(report.Packet())
+		}
+		return
 	}
+	if !strings.HasPrefix(request, lxcroot.CommandPrefix) {
+		return
+	}
+	payload := strings.TrimPrefix(request, lxcroot.CommandPrefix)
+	var cmd lxcroot.Command
+	if json.Unmarshal([]byte(payload), &cmd) != nil {
+		return
+	}
+	if setter, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = setter.SetDeadline(time.Now().Add(900 * time.Second))
+	}
+	res := commandResult(cmd)
+	body, err := json.Marshal(res)
+	if err != nil || len(body)+len(lxcroot.CommandPrefix) > lxcroot.MaxResponse || !valid() {
+		return
+	}
+	_, _ = c.Write(append([]byte(lxcroot.CommandPrefix), body...))
 }

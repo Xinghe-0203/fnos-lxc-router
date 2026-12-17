@@ -5,7 +5,6 @@ set +x
 set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-key=${wizard_control_key:-}
 unset wizard_control_key TRIM_API_TOKEN BASH_ENV ENV CDPATH
 deny() { echo '未通过手动安装身份、权限或确认检查，未执行所请求的操作。' >&2; exit 1; }
 [[ $UID == 0 && $EUID == 0 && ${TRIM_APPNAME:-} == fnos-router &&
@@ -15,8 +14,7 @@ action='@HOOK@'
 case "$action" in
     install_init|install_callback)
         [[ ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} &&
-           ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ &&
-           ( -z $key || $key =~ ^[a-zA-Z0-9_-]{32,128}$ ) ]] || deny
+           ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ ]] || deny
         [[ $action != install_init ]] || exit 0
         action=setup ;;
     upgrade_init|upgrade_callback)
@@ -41,7 +39,6 @@ case "$action" in
         esac ;;
     *) deny ;;
 esac
-[[ $action == setup ]] || key=''
 # END reviewed wizard checks
 # The system must already trust the package and protect cmd before running
 # any hook. Refuse writable ancestors, symlinks and non-root installed files.
@@ -59,7 +56,7 @@ if [[ $action == upgrade_init ]]; then
     exec "$dir/main" seal-upgrade
 fi
 [[ $(exec -c /usr/bin/sha256sum -- "$ctl") == '@CTL@  /var/apps/fnos-router/cmd/router-root-ctl' ]] || deny
-# Never put the management key in argv. Do not forward the framework's
-# environment, API token, socket addresses or paths to the privileged daemon.
+# Do not forward the framework's environment, API token, socket addresses or
+# paths to the privileged daemon.
 exec -c "$ctl" "$action" "${TRIM_UID:-}" "${TRIM_GID:-}" "${TRIM_USERNAME:-}" "${TRIM_GROUPNAME:-}" \
-    "${TRIM_APPDEST:-}" "${TRIM_PKGVAR:-}" "${TRIM_OLD_APPVER:-}" <<< "$key"
+    "${TRIM_APPDEST:-}" "${TRIM_PKGVAR:-}" "${TRIM_OLD_APPVER:-}"

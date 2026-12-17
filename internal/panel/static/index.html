@@ -106,21 +106,20 @@
         <noscript>管理面板需要 JavaScript。请打开浏览器的 JavaScript 支持后重试。</noscript>
         <div class="notice" id="notice" role="status" hidden></div>
         <section class="pane login" id="login">
-          <h1 id="login-title" aria-live="polite" aria-atomic="true">打开管理面板</h1>
-          <p id="key-note">请用应用密钥，不是飞牛密码。锁定或刷新页面后需再次输入。</p>
-          <form id="loginform">
+          <h1 id="login-title" aria-live="polite" aria-atomic="true">正在核实飞牛管理员身份</h1>
+          <p id="key-note">飞牛应用仅管理员可见，通过统一网关直接进入，无需设置管理密钥。</p>
+          <form id="loginform" hidden>
             <label>
-              管理密钥
+              本地开发密钥
               <input id="key" type="password" minlength="32" autocomplete="off" autocapitalize="none"
                 spellcheck="false" aria-describedby="key-note" required />
             </label>
-            <button class="primary" type="submit">解锁面板</button>
+            <button class="primary" type="submit">进入本地管理器</button>
           </form>
-          <details id="key-help">
-            <summary>管理密钥在哪里？</summary>
-            <p><strong>飞牛应用：</strong>使用安装向导中填写的密钥。若当时留空，首次启动会自动生成。请管理员在应用数据目录中核对 <code>management.key</code>。</p>
-            <p><strong>本地管理器：</strong>请按启动日志中的路径查找密钥文件，默认在数据目录下。</p>
-            <p>请勿分享密钥或包含密钥的截图。</p>
+          <details id="key-help" hidden>
+            <summary>本地开发密钥在哪里？</summary>
+            <p>仅独立运行的本地开发管理器使用密钥文件，路径见启动日志。</p>
+            <p>飞牛应用仅管理员可见，无需填写管理密钥。</p>
           </details>
         </section>
         <div id="workspace" hidden>
@@ -235,7 +234,7 @@
               <div id="instances" class="list"></div>
               <details id="links" hidden>
                 <summary>宿主网桥信号</summary>
-                <p class="caption">只显示采集时本地接口的状态，不代表来宾已接入或能正常转发。</p>
+                <p class="caption">以下为宿主系统接口（sysfs）与 OVS 数据库（ovsdb）的实时读取结果，包含每个网桥的端口、OpenFlow 端口号与链路状态。</p>
                 <div class="link-list"></div>
               </details>
             </article>
@@ -244,7 +243,7 @@
                 <h2><svg aria-hidden="true"><use href="#lock" /></svg>原生 LXC · 单次核对</h2>
                 <button type="button" class="quiet" id="review-check" disabled>检查本机窗口</button>
               </div>
-              <p class="caption">网页不能选择目标或直接控制容器。每次由本机 root 管理员指定待用盘或断网实例和动作，票号从本机预检开始不足 60 秒有效。关闭页面不会撤销受理中的操作，不会接入 OVS。</p>
+              <p class="caption">网页通过本机 root 助手管理本应用创建的 LXC 容器（创建、启动、停止、删除）。单次本机核对与迁移流程仍需独立管理员在终端确认；票号从本机预检开始不足 60 秒有效。</p>
               <p id="review-status" role="status" aria-live="polite"></p>
               <div id="review-recovery" class="row" hidden>
                 <button type="button" class="quiet" id="review-read" disabled>只读查询回执</button>
@@ -354,10 +353,11 @@
           </section>
           <section data-section="migration" hidden>
             <div id="lxc-migration" hidden>
+                  <div id="lxc-archives" class="pane"></div>
               <article class="pane">
                 <div class="row">
                   <h2><svg aria-hidden="true"><use href="#checklist" /></svg>LXC 换机核对单</h2>
-                  <span class="badge wait">只读 · 不在网页迁移</span>
+                  <span class="badge good">导出 · 快照 · 导入</span>
                 </div>
                 <p id="move-scope"></p>
                 <div id="move-recheck" hidden>
@@ -411,7 +411,7 @@
             <div class="layout" id="kvm-migration" hidden>
               <article class="pane">
                 <h2>导入整机</h2>
-                <p id="migration-note">LXC 迁移执行尚未开放。后续会导入到新实例，不启动、不覆盖。</p>
+                <p id="migration-note">此入口仅用于 KVM 演示归档。LXC 容器请在迁移页使用「容器备份」导出/快照与「导入备份为新容器」，导入后默认保持停止。</p>
                 <form id="import">
                   <label>
                     迁移包

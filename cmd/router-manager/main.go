@@ -84,11 +84,17 @@ func run() (result error) {
 			}
 		}()
 	}
-	if tokenFile == "" {
-		tokenFile = filepath.Join(root, "management.key")
-	}
-	if cfg.Key, err = managementKey(tokenFile); err != nil {
-		return err
+	if cfg.fpk {
+		// Packaged fnOS app: admin identity is verified by the fnOS gateway
+		// (X-Trim-Isadmin + /app/fnos-router prefix). No separate key or key UI.
+		cfg.Key = ""
+	} else {
+		if tokenFile == "" {
+			tokenFile = filepath.Join(root, "management.key")
+		}
+		if cfg.Key, err = managementKey(tokenFile); err != nil {
+			return err
+		}
 	}
 	cfg.Gateway = socket != ""
 	h, err := NewServer(cfg)
@@ -126,7 +132,11 @@ func run() (result error) {
 		return err
 	}
 	defer l.Close()
-	log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
+	if cfg.fpk {
+		log.Printf("router manager listening at %s (live=%v, demo=%v); admin gateway mode", l.Addr(), cfg.Live, cfg.Demo)
+	} else {
+		log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if fpk {

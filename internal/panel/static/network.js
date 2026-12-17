@@ -7,24 +7,51 @@ function networkView(node) {
     const up = link.status === 'up', down = link.status === 'down'
     const name = up ? '宿主接口已启用' : down ? '链路不可用' : '链路待核实'
     const state = node('span', name, 'badge ' + (up ? 'info' : down ? 'bad' : 'wait'))
-    const carrier = link.carrier === 'on' ? '有载波' : link.carrier === 'off' ? '无载波' : '载波待核实'
+    const carrier = link.carrier === 'on' ? '有载波' : link.carrier === 'off' ? '无载波' : '载波未知'
     const mtu = Number.isInteger(link.mtu) && link.mtu > 0 ? link.mtu : '未上报'
-    const detail = [link.operState || 'unknown', carrier, 'MTU ' + mtu].join(' · ')
-    return { state, detail }
+    const parts = [link.operState || 'unknown', carrier, 'MTU ' + mtu]
+    if (link.mac) parts.push('MAC ' + link.mac)
+    if (Array.isArray(link.addresses) && link.addresses.length) parts.push('地址 ' + link.addresses.join('、'))
+    return { state, detail: parts.join(' · ') }
   }
 
-  function links(container, observations, demo) {
+  function links(container, observations, demo, bridges) {
     const list = container.querySelector('.link-list')
     container.hidden = !observations.length
     if (!list.childElementCount) container.open = observations.length <= 4
     container.querySelector('summary').textContent =
-      (demo ? '模拟网桥信号' : '宿主网桥信号') + ' · ' + observations.length
+      (demo ? '模拟网桥信号' : '宿主网桥与 OVS 端口') + ' · ' + observations.length
+    const byName = new Map((bridges || []).map((b) => [b.name, b]))
     list.replaceChildren(...observations.map((link) => {
+      const info = byName.get(link.bridge)
+      // Prefer the freshly read sysfs/ovsdb values when the detail call
+      // succeeded; the preflight sample is only a fallback.
+      const merged = info
+        ? {
+            ...link,
+            operState: info.operState || link.operState,
+            carrier: info.carrier === '1' ? 'on' : info.carrier === '0' ? 'off' : link.carrier,
+            mtu: Number.isInteger(info.mtu) && info.mtu > 0 ? info.mtu : link.mtu,
+            mac: info.mac || link.mac,
+            addresses: Array.isArray(info.addresses) ? info.addresses : link.addresses
+          }
+        : link
       const box = node('div', null, 'link-card')
       const headline = node('div', null, 'row')
-      const { state, detail } = signal(link)
+      const { state, detail } = signal(merged)
       headline.append(node('strong', link.bridge), state)
       box.append(headline, node('div', detail, 'caption'))
+      const ports = Array.isArray(info?.ports) ? info.ports : []
+      if (ports.length) {
+        const ul = node('ul', null, 'port-list')
+        for (const port of ports) {
+          const bits = [port.name, 'ofport ' + port.ofport, '链路 ' + (port.link || '未知')]
+          if (port.type) bits.push(port.type)
+          if (port.mac) bits.push(port.mac)
+          ul.append(node('li', bits.join(' · '), 'caption'))
+        }
+        box.append(ul)
+      }
       return box
     }))
   }

@@ -3,7 +3,6 @@
 set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-control_key=${wizard_control_key:-}
 unset wizard_control_key TRIM_API_TOKEN
 
 fail() {
@@ -41,15 +40,11 @@ data=$(readlink -e -- "${TRIM_PKGVAR:-}") || fail '数据目录不可用。'
     fail '目录与旁路由管理器不匹配，已拒绝操作。'
 bin="$dest/server/router-manager"
 sock="$dest/app.sock"
-key="$data/management.key"
 state="$data/.manager"
 require_install() {
     [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
         fail '缺少启停记录或无法确认独立安装。请保留原安装，核验旧版停机状态和独立备份。'
 }
-if [[ ${1:-} == setup && -n $control_key && ! $control_key =~ ^[a-zA-Z0-9_-]{32,128}$ ]]; then
-    fail '管理密钥格式不正确。'
-fi
 first=false
 if [[ ! -e $state && ! -L $state ]]; then
     # Only a positively identified standalone install can create a new record.
@@ -75,7 +70,7 @@ $first || private "$record" || fail '启停记录缺失或损坏。旧版须单�
     fail '锁文件异常。'
 exec 9>>"$state/lock"
 flock -w 25 9 || fail '锁定管理器失败，请检查 util-linux 或稍后重试。'
-for file in "$pidfile" "$log" "$key" "$record" "$ack"; do
+for file in "$pidfile" "$log" "$record" "$ack"; do
     [[ ! -L $file ]] && { [[ ! -e $file ]] || private "$file"; } ||
         fail '运行文件的类型、权限、归属或链接数异常。'
 done
@@ -123,27 +118,13 @@ load_record() {
 load_record
 
 setup() {
-    [[ -n $control_key ]] || return 0
-    if [[ -e $key ]]; then
-        # Accept an exact repeat with at most one LF. Command substitution
-        # would silently discard trailing newlines and embedded NUL bytes.
-        local saved='' bytes
-        private "$key" && bytes=$(stat -c %s -- "$key") && [[ $bytes -le 129 ]] ||
-            fail '现有密钥文件异常，请保留原件并核验备份。'
-        if IFS= read -r saved < "$key"; then bytes=$((bytes - 1)); fi
-        [[ ${#saved} == "$bytes" && $saved == "$control_key" ]] ||
-            fail '密钥已存在，不会覆盖。请留空以继续使用原密钥。'
-        return 0
+    # Admin-only app: no management key file is created or required. Remove a
+    # legacy key left by an older version without following links.
+    local legacy="$data/management.key"
+    if [[ -f $legacy && ! -L $legacy && ! -d $legacy ]]; then
+        unlink -- "$legacy" || :
     fi
-    # Stage inside the private directory. Publish only synced, complete
-    # bytes, never replace a late creator and only unlink our own name.
-    (
-        tmp=$(mktemp "$state/.key.XXXXXXXX") || exit 1
-        trap 'unlink -- "$tmp" || exit 1' EXIT
-        printf '%s\n' "$control_key" > "$tmp" && sync -d "$tmp" &&
-            private "$tmp" && ln -T -- "$tmp" "$key"
-    ) && private "$key" && sync "$state" "$data" ||
-        fail '无法安全保存管理密钥。请核对存储和原件后再重试。'
+    return 0
 }
 
 # Store the Linux process start time as well as the pid; a recycled pid is not ours.
@@ -212,7 +193,6 @@ stop() {
     if same_process; then fail '管理器仍在运行，已中止操作。'; fi
     [[ $(read_record "$ack") == "ok $instance $nonce" ]] ||
         fail '未取得本次正常停机回执。已保留记录，禁止替换或卸载。'
-    private "$key" || fail '已运行的管理器缺少原管理密钥，保留现场。'
     [[ ! -e $pidfile || $(read_record "$pidfile") == "$owner $born" ]] ||
         fail '进程记录发生变化。'
     clean_stale
@@ -237,6 +217,7 @@ start() {
     else
         stop
     fi
+    setup
     run=$(</proc/sys/kernel/random/uuid)
     [[ $run =~ ^$uuid$ ]] || fail '无法生成启动标识。'
     # The child keeps the lifecycle lock until exec. BASHPID and birth survive
@@ -276,7 +257,7 @@ start() {
 case "${1:-}" in
     setup)
         # A previous blank or interrupted callback may have created fresh.
-        # It is not permission to seed a key during an ambiguous operation.
+        # It is not permission to change lifecycle state during an ambiguous operation.
         if [[ $phase == fresh ]]; then require_install "$1"; fi
         [[ $phase == fresh || $phase == stop ]] || fail '上次服务未确认正常停机，拒绝重新安装。'
         stop

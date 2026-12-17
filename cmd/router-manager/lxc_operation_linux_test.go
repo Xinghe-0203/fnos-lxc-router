@@ -186,11 +186,17 @@ func TestOfflineManagerAdmissionBoundaries(t *testing.T) {
 			t.Fatal("accepted an unprovisioned window")
 		}
 	}
+	// LXC now has its own root-helper control paths, but the old offline
+	// proposal body is not a valid instance configuration and must not reach
+	// the single-use review broker.
 	for _, path := range []string{"instances", "instances/other/start", "instances/other/stop", "instances/other/connect", "instances/other/disconnect"} {
 		rec := reviewRequest(s, "POST", body, func(r *http.Request) { r.URL.Path = "/app/fnos-router/api/v1/" + path })
-		if rec.Code != 409 {
-			t.Fatal("offline app accepted direct control")
+		if rec.Code != 400 && rec.Code != 409 {
+			t.Fatalf("unexpected control response %s: %d", path, rec.Code)
 		}
+	}
+	if f.checks != 0 {
+		t.Fatal("offline review broker was consulted by instance routes")
 	}
 	s.restrictReview(lxcreview.DisplayOnly)
 	if offlineHTTP(s, "POST", "start", id, body, nil).Code != 409 || offlineHTTP(s, "GET", "result", id, "", nil).Code != 409 {

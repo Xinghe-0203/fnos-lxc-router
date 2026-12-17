@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -20,23 +21,22 @@ func TestManualInput(t *testing.T) {
 	managerDigest, serviceDigest, version = f.Manager, f.Service, f.Version
 	defer func() { managerDigest, serviceDigest, version = "", "", "" }()
 	args := []string{"setup", f.UID, f.GID, "fnos-router", "fnos-router", f.Dest, f.Data, ""}
-	valid := strings.Repeat("Q", 32) + "\n"
-	if c, e := parse(args, strings.NewReader(valid)); e != nil || c.identity != f {
+	if c, e := parse(args); e != nil || c.identity != f {
 		t.Fatal("valid enrollment rejected")
 	}
 	for _, tc := range []struct {
 		slot  int
 		value string
-	}{{1, "0"}, {2, "4294967295"}, {1, "0123"}, {2, "1;id"}, {3, "root"}, {4, "users"}, {5, "/tmp/fnos-router/target"}, {6, "/vol1/@appdata/../fnos-router"}, {7, "0;id"}, {0, "start"}} {
+	}{{1, "0"}, {2, "4294967295"}, {1, "0123"}, {2, "1;id"}, {3, "root"}, {4, "users"}, {5, "/tmp/fnos-router/target"}, {6, "/vol1/@appdata/../fnos-router"}, {7, "0;id"}, {0, "exec"}} {
 		edited := slices.Clone(args)
 		edited[tc.slot] = tc.value
-		if _, err := parse(edited, strings.NewReader(valid)); err == nil {
+		if _, err := parse(edited); err == nil {
 			t.Errorf("accepted noncanonical field %v", tc)
 		}
 	}
-	for _, raw := range []string{"", "a\n", valid + "\x00", valid + "\n", strings.Repeat("k", 129) + "\n", strings.Repeat("a", 32)} {
-		if _, err := parse(args, strings.NewReader(raw)); err == nil {
-			t.Error("accepted a malformed key")
+	for _, bad := range [][]string{args[:7], append(args, "extra")} {
+		if _, err := parse(bad); err == nil {
+			t.Error("accepted wrong argument count")
 		}
 	}
 	if os.Getuid() != 0 && run() == nil {
@@ -44,10 +44,31 @@ func TestManualInput(t *testing.T) {
 	}
 }
 
+func TestRepairDataBoundary(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("unprivileged owner fixture only")
+	}
+	c := call{identity: fixture()}
+	c.UID, c.GID = strconv.Itoa(os.Geteuid()), strconv.Itoa(os.Getegid())
+	c.Data = t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.Data, "owned"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.repairData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("owned", filepath.Join(c.Data, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if c.repairData() == nil {
+		t.Fatal("accepted a data symlink")
+	}
+}
+
 func TestManualSeparation(t *testing.T) {
 	t.Setenv("TRIM_API_TOKEN", "secret-api-value")
 	t.Setenv("BASH_ENV", "do-not-load")
-	c := call{identity: fixture(), key: strings.Repeat("Y", 32)}
+	c := call{identity: fixture()}
 	for _, action := range []string{"setup", "stop", "start", "manager-pid"} {
 		cmd, err := c.managerCommand(context.Background(), action)
 		if err != nil {
@@ -58,7 +79,7 @@ func TestManualSeparation(t *testing.T) {
 			t.Fatal("privilege drop changed")
 		}
 		args, env := strings.Join(cmd.Args, " "), strings.Join(cmd.Env, " ")
-		if strings.Contains(args, c.key) || strings.Contains(env, "secret-api-value") || strings.Contains(env, "BASH_ENV") || strings.Contains(env, c.key) != (action == "setup") {
+		if strings.Contains(env, "secret-api-value") || strings.Contains(env, "BASH_ENV") || strings.Contains(env, "wizard_control_key") {
 			t.Fatal("secret or environment crossed privilege boundary")
 		}
 		for _, word := range []string{"FNOS_MANAGER_PROFILE=manual-admin", "--runtime lxc --socket", "--gateway-prefix /app/fnos-router", c.Manager} {
@@ -97,13 +118,12 @@ func TestPackageLifecycleFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := strings.Repeat("q", 32)
 	simulate := func(action string, want bool) {
 		cmd := exec.Command("/bin/bash", "-p", "-c", script, "fixture", action)
-		cmd.Env = []string{safePath, "LC_ALL=C", "TRIM_APPNAME=fnos-router", "TRIM_APPDEST=" + dest, "TRIM_PKGVAR=" + store, "TRIM_APP_STATUS=INSTALL", "wizard_control_key=" + key}
+		cmd.Env = []string{safePath, "LC_ALL=C", "TRIM_APPNAME=fnos-router", "TRIM_APPDEST=" + dest, "TRIM_PKGVAR=" + store, "TRIM_APP_STATUS=INSTALL", "wizard_control_key=ignored"}
 		log, err := cmd.CombinedOutput()
-		if (err == nil) != want || strings.Contains(string(log), key) {
-			t.Fatalf("fixture %s: %v", action, err)
+		if (err == nil) != want {
+			t.Fatalf("fixture %s: %v (%s)", action, err, log)
 		}
 	}
 	simulate("setup", true)
@@ -117,11 +137,10 @@ func TestPackageLifecycleFixture(t *testing.T) {
 	if !missing(dest+"/app.sock") || !missing(store+"/.manager/pid") {
 		t.Fatal("unexpected launch")
 	}
-	raw, e := os.ReadFile(store + "/management.key")
-	if e != nil || string(raw) != key+"\n" {
-		t.Error("key not stored correctly")
+	if _, e := os.Lstat(store + "/management.key"); !os.IsNotExist(e) {
+		t.Error("management key file should not be created")
 	}
-	raw, e = os.ReadFile(store + "/.manager/lifecycle")
+	raw, e := os.ReadFile(store + "/.manager/lifecycle")
 	if e != nil || string(raw) != "fresh\n" {
 		t.Error("failed start modified lifecycle")
 	}
@@ -142,6 +161,12 @@ func (m *model) manager(a string) (string, error) {
 		return "1", nil
 	}
 	return "5678", nil
+}
+func (m *model) containers() error {
+	if !m.event("containers") {
+		return refused
+	}
+	return nil
 }
 func (m *model) quiet() bool { return m.event("quiet") }
 func (m *model) save(s record) error {
@@ -200,7 +225,7 @@ func TestManualFailureSeals(t *testing.T) {
 	idle := record{identity: f, Phase: "idle"}
 	active := record{identity: f, Phase: "active", Peer: "5678", PID: 4567, Receipt: "reply.23456"}
 	for _, a := range []string{"stop", "restart", "seal-upgrade", "retire"} {
-		for _, fail := range []string{"stop", "drain", "quiet", "write:drained", "write:idle", "release"} {
+		for _, fail := range []string{"containers", "stop", "drain", "quiet", "write:drained", "write:idle", "release"} {
 			m := &model{saved: active, fail: fail}
 			if transition(call{identity: f, action: a}, active, m) == nil || m.saved.Phase == "retired" || m.saved.Phase == "upgrade" || slices.Contains(m.events, "spawn") {
 				t.Fatalf("action %s accepted failure %s", a, fail)

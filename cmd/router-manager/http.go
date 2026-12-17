@@ -24,6 +24,7 @@ import (
 	"fnos-router/internal/guest"
 	"fnos-router/internal/lxcprobe"
 	"fnos-router/internal/lxcreview"
+	"fnos-router/internal/lxcroot"
 	"fnos-router/internal/panel"
 	"fnos-router/internal/runtimevm"
 )
@@ -101,7 +102,7 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.fpk && (!cfg.Gateway || cfg.Prefix != "/app/fnos-router" || cfg.Runtime != "lxc" || cfg.Demo || cfg.Live) {
 		return nil, errors.New("invalid FPK runtime or gateway")
 	}
-	if len(cfg.Key) < 32 {
+	if len(cfg.Key) < 32 && !(cfg.fpk && cfg.Gateway) {
 		return nil, errors.New("management key is missing")
 	}
 	for _, d := range []string{"instances", "exports", "downloads", "jobs"} {
@@ -119,6 +120,9 @@ func NewServer(cfg Config) (*Server, error) {
 		s.review.client = lxcreview.Client{}
 		reader := lxcprobe.ForFPK()
 		s.lxcProbe, s.lxcPreview = reader.Preflight, reader.PreviewNetwork
+		s.lxcBridges = func(ctx context.Context) ([]string, error) {
+			return (lxcroot.Client{}).Bridges(ctx)
+		}
 	}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
@@ -127,6 +131,11 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.Handle("GET /", http.FileServer(http.FS(web)))
 	s.mux.HandleFunc("GET /api/v1/status", s.status)
 	s.mux.HandleFunc("GET /api/v1/bridges", s.bridges)
+	s.mux.HandleFunc("GET /api/v1/ovs/bridges", s.ovsBridges)
+	s.mux.HandleFunc("GET /api/v1/lxc/archives", s.lxcArchives)
+	s.mux.HandleFunc("GET /api/v1/lxc/archives/{kind}/{name}", s.lxcArchiveFile)
+	s.mux.HandleFunc("POST /api/v1/lxc/snapshots/delete", s.lxcSnapshotDelete)
+	s.mux.HandleFunc("POST /api/v1/lxc/import", s.lxcImport)
 	s.mux.HandleFunc("POST /api/v1/lxc/plan", s.lxcPlan)
 	s.mux.HandleFunc("GET /api/v1/dependencies", s.dependencies)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
@@ -196,7 +205,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.Key != "" {
 		headers := r.Header.Values("Authorization")
 		if len(headers) != 1 || !strings.HasPrefix(headers[0], "Bearer ") {
 			failure(w, 401, "请输入管理密钥")
@@ -244,7 +253,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
 		report = map[string]any{"arch": "amd64", "ready": true, "checks": []map[string]any{{"id": "demo", "ok": true, "detail": "模拟，不会访问宿主网络"}}}
 	} else if s.cfg.Runtime == "lxc" {
-		report = s.lxcProbe(r.Context())
+		rpt := s.lxcProbe(r.Context())
+		if s.cfg.fpk && !s.cfg.Demo {
+			if b, err := (lxcroot.Client{}).Bridges(r.Context()); err == nil {
+				rpt = lxcprobe.OverlayBridges(rpt, b)
+			}
+		}
+		report = rpt
 	} else {
 		report = s.vm.Preflight(r.Context())
 	}
@@ -258,6 +273,28 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, result)
 }
+
+// ovsBridges returns the real host state of each OVS bridge (sysfs + OVSDB).
+func (s *Server) ovsBridges(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "lxc" || s.cfg.Demo || !s.cfg.fpk {
+		failure(w, http.StatusConflict, "当前模式不提供 OVS 网桥详情")
+		return
+	}
+	if r.URL.RawQuery != "" || r.ContentLength != 0 {
+		failure(w, http.StatusBadRequest, "网桥详情不接受参数")
+		return
+	}
+	items, err := (lxcroot.Client{}).OVSInfo(r.Context())
+	if err != nil {
+		failure(w, 503, "无法读取 OVS 网桥详情："+err.Error())
+		return
+	}
+	if items == nil {
+		items = []lxcroot.BridgeInfo{}
+	}
+	jsonOut(w, 200, items)
+}
+
 func (s *Server) bridges(w http.ResponseWriter, r *http.Request) {
 	b, err := s.bridgesFor(r.Context())
 	if err != nil {
@@ -533,8 +570,32 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
 			failure(w, http.StatusBadRequest, "实例状态不接受指定目标或参数")
 			return
 		}
-		view := map[string]any{"runtime": "lxc", "instances": []Instance{},
+		view := map[string]any{"runtime": "lxc", "instances": []lxcroot.InstanceView{},
 			"instanceControl": "unavailable", "guest": s.lxcObservation()}
+		if s.cfg.fpk && !s.cfg.Demo {
+			items, err := (lxcroot.Client{}).LXCList(r.Context())
+			if err != nil {
+				view["warning"] = "无法读取本机 LXC 容器列表：" + err.Error()
+			} else {
+				if items == nil {
+					items = []lxcroot.InstanceView{}
+				}
+				view["instances"], view["instanceControl"] = items, "local"
+				// The panel no longer guesses guest state: report the first
+				// managed container actually observed on this host.
+				now := time.Now().UnixMilli()
+				guest := guestObservation{Source: "local-lxc", State: "unknown", Reason: "no-container"}
+				if len(items) > 0 {
+					first := items[0]
+					guest.State, guest.Reason = first.State, "observed"
+					if first.State != "running" && first.State != "stopped" {
+						guest.State = "unknown"
+					}
+					guest.ObservedAtMS, guest.CheckedAtMS = now, now
+				}
+				view["guest"] = guest
+			}
+		}
 		if s.reviewAllowed() {
 			view["reviewProtocol"] = lxcreview.Protocol
 		}
@@ -600,6 +661,10 @@ func mac() string {
 	return fmt.Sprintf("02:7f:%s:%s:%s:%s", r[0:2], r[2:4], r[4:6], r[6:8])
 }
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime == "lxc" {
+		s.createLXCInstance(w, r)
+		return
+	}
 	if s.cfg.Runtime != "kvm" {
 		failure(w, http.StatusConflict, lxcNoControl)
 		return
@@ -751,6 +816,10 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 }
 
 func (s *Server) action(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime == "lxc" {
+		s.lxcInstanceAction(w, r)
+		return
+	}
 	if s.cfg.Runtime != "kvm" {
 		failure(w, http.StatusConflict, lxcNoControl)
 		return

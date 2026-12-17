@@ -35,9 +35,8 @@ expect() {
     "$@" >/dev/null 2>&1 || rc=$?
     [[ $rc == "$expected" ]] || { echo "expected $expected, got $rc: $1" >&2; exit 1; }
 }
-key=0123456789abcdef0123456789abcdef
-keyfile="$TRIM_PKGVAR/management.key"
 state="$TRIM_PKGVAR/.manager"
+keyfile="$TRIM_PKGVAR/management.key"
 # The operation must be an explicit clean install. Missing/ambiguous
 # metadata or a reported predecessor cannot initialize an empty volume.
 expect 1 cmd/install_callback
@@ -49,67 +48,38 @@ TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
 TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
 [[ ! -e $state && ! -e $keyfile ]]
 TRIM_APP_STATUS=INSTALL cmd/install_init
-TRIM_APP_STATUS=INSTALL wizard_control_key='not-valid' expect 1 cmd/install_callback
-[[ ! -e $state && ! -e $keyfile ]]
 TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER='' cmd/install_callback
-[[ ! -e $keyfile ]]
-# A fresh receipt can outlive the first callback. A later invocation still
-# needs clean-install metadata before it can provision a wizard credential.
-wizard_control_key="$key" expect 1 cmd/install_callback
-TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 wizard_control_key="$key" expect 1 cmd/install_callback
-TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 wizard_control_key="$key" expect 1 cmd/install_callback
 [[ ! -e $keyfile && $(<"$state/lifecycle") == fresh ]]
-# Scope the zero-byte file size limit to one child, not the host or volume.
-# A failed write must not reserve an empty final key or strand staging files.
-(
-    unset TRIM_TEMP_LOGFILE
-    trap '' XFSZ
-    ulimit -f 0
-    TRIM_APP_STATUS=INSTALL wizard_control_key="$key" expect 1 cmd/install_callback
-)
+# A fresh receipt can outlive the first callback. A later invocation still
+# needs clean-install metadata.
+expect 1 cmd/install_callback
+TRIM_APP_STATUS=UPGRADE TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
+TRIM_APP_STATUS=INSTALL TRIM_OLD_APPVER=0.1.8 expect 1 cmd/install_callback
+# Legacy wizard key environment is ignored; no management key is created.
+TRIM_APP_STATUS=INSTALL wizard_control_key='ignored-value' cmd/install_callback
+TRIM_APP_STATUS=INSTALL cmd/install_callback
 [[ ! -e $keyfile && $(<"$state/lifecycle") == fresh ]]
 ! compgen -G "$state/.key.*" >/dev/null || exit 1
-TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
-TRIM_APP_STATUS=INSTALL wizard_control_key="$key" cmd/install_callback
-[[ $(stat -c %a "$keyfile") == 600 && $(<"$keyfile") == "$key" ]]
-TRIM_APP_STATUS=INSTALL wizard_control_key="a$key" expect 1 cmd/install_callback
-[[ $(<"$keyfile") == "$key" ]]
-TRIM_APP_STATUS=INSTALL TRIM_TEMP_LOGFILE="$keyfile" wizard_control_key="a$key" expect 1 cmd/install_callback
-[[ $(<"$keyfile") == "$key" ]]
+# Concurrent install callbacks stay idempotent and never create a key file.
 (
     export TRIM_PKGVAR="$temp/retry/fnos-router/var" TRIM_APP_STATUS=INSTALL
     unset TRIM_TEMP_LOGFILE
     mkdir -p "$TRIM_PKGVAR"
     cmd/install_callback
     state="$TRIM_PKGVAR/.manager"
-    keyfile="$TRIM_PKGVAR/management.key"
-    # Different simultaneous wizard submissions must choose exactly one
-    # winner and never replace it, including on a later callback.
-    wizard_control_key="$key" cmd/install_callback >/dev/null 2>&1 &
+    [[ -f $state/lifecycle && ! -e $TRIM_PKGVAR/management.key ]]
+    cmd/install_callback >/dev/null 2>&1 &
     one=$!
-    wizard_control_key="a$key" cmd/install_callback >/dev/null 2>&1 &
+    cmd/install_callback >/dev/null 2>&1 &
     two=$!
     a=0 b=0
     wait "$one" || a=$?
     wait "$two" || b=$?
-    case "$a:$b" in
-        0:1) winner=$key ;;
-        1:0) winner="a$key" ;;
-        *) echo 'expected exactly one successful key initializer' >&2; exit 1 ;;
-    esac
-    [[ $(stat -c %a:%h "$keyfile") == 600:1 && $(<"$keyfile") == "$winner" ]]
-    wizard_control_key="$winner" cmd/install_callback
+    [[ $a == 0 && $b == 0 && $(<"$state/lifecycle") == fresh ]]
     ! compgen -G "$state/.key.*" >/dev/null || exit 1
-    # Retain the supported no-LF form, but not silently trimmed data.
-    printf '%s' "$winner" > "$keyfile"
-    wizard_control_key="$winner" cmd/install_callback
-    printf '%s\0\n' "$winner" > "$keyfile"
-    wizard_control_key="$winner" expect 1 cmd/install_callback
-    printf '%s\n\n' "$winner" > "$keyfile"
-    wizard_control_key="$winner" expect 1 cmd/install_callback
-    [[ $(stat -c %s "$keyfile") == $((${#winner} + 2)) ]]
+    [[ ! -e $TRIM_PKGVAR/management.key ]]
 )
-echo 'OK: transactional wizard key, retry metadata, concurrent provisioning'
+echo 'OK: fresh install metadata, no management key, concurrent setup'
 TRIM_APPNAME=other expect 1 cmd/main start
 TRIM_APPDEST="$TRIM_PKGVAR" expect 1 cmd/main stop
 expect 3 cmd/main status
@@ -119,7 +89,7 @@ expect 1 cmd/main typo
 (
     export TRIM_PKGVAR="$temp/old/fnos-router/var"
     mkdir -p "$TRIM_PKGVAR"
-    cp "$keyfile" "$TRIM_PKGVAR/management.key"
+    echo preserve > "$TRIM_PKGVAR/preserve.me"
     TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     [[ ! -e "$TRIM_PKGVAR/.manager" ]]
     mkdir -m700 "$TRIM_PKGVAR/.manager"
@@ -127,7 +97,7 @@ expect 1 cmd/main typo
     TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     expect 1 cmd/main stop
     TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
-    [[ ! -e "$TRIM_PKGVAR/.manager/lifecycle" && $(<"$TRIM_PKGVAR/management.key") == "$key" ]]
+    [[ ! -e "$TRIM_PKGVAR/.manager/lifecycle" && $(<"$TRIM_PKGVAR/preserve.me") == preserve ]]
 )
 # Even a writable, searchable directory is not necessarily listable. Do
 # not create lifecycle state if we cannot prove there is no previous data.
@@ -151,7 +121,7 @@ expect 1 cmd/main typo
     mkdir -p "$TRIM_PKGVAR"
     TRIM_APP_STATUS=INSTALL cmd/install_callback
     state="$TRIM_PKGVAR/.manager"
-    echo invalid > "$TRIM_PKGVAR/management.key"
+    echo invalid > "$TRIM_PKGVAR/downloads"
     previous=""
     for attempt in 1 2; do
         expect 1 cmd/main start
@@ -206,17 +176,17 @@ cp /bin/sleep "$bin"
     [[ $(<"$state/lifecycle") == "$request" ]]
 )
 mv "$temp/manager" "$bin"
-ln -s "$keyfile" "$state/pid"
+echo test > "$TRIM_PKGVAR/keep.me"
+ln -s "$TRIM_PKGVAR/keep.me" "$state/pid"
 expect 1 cmd/main stop
 unlink "$state/pid"
-ln "$keyfile" "$state/manager.log"
+ln "$TRIM_PKGVAR/keep.me" "$state/manager.log"
 expect 1 cmd/main status
 unlink "$state/manager.log"
 mkfifo "$state/pid"
 expect 1 cmd/main status
 unlink "$state/pid"
-[[ $(<"$keyfile") == "$key" ]]
-echo test > "$TRIM_PKGVAR/keep.me"
+[[ $(<"$TRIM_PKGVAR/keep.me") == test ]]
 # Correct wizard values do not identify the current framework operation.
 # Unknown, stale or missing selectors must not reach the stop path.
 (
@@ -232,8 +202,7 @@ echo test > "$TRIM_PKGVAR/keep.me"
     TRIM_APP_STATUS=UNINSTALL expect 1 cmd/upgrade_init
     unset wizard_confirm_backup
     TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
-    [[ $(<"$state/lifecycle") == fresh && $(<"$keyfile") == "$key" &&
-       $(<"$TRIM_PKGVAR/keep.me") == test ]]
+    [[ $(<"$state/lifecycle") == fresh && $(<"$TRIM_PKGVAR/keep.me") == test ]]
 )
 TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=skip expect 1 cmd/upgrade_init
@@ -252,13 +221,13 @@ cmd/upgrade_callback
 (
     ln -s "$TRIM_PKGVAR" "$temp/var-alias"
     echo 'preserve' > "$temp/saved-backup"
-    for log in "$keyfile" "$state/lifecycle" "$temp/var-alias/.manager/stop.ack" "$temp/saved-backup"; do
+    for log in "$TRIM_PKGVAR/keep.me" "$state/lifecycle" "$temp/var-alias/.manager/stop.ack" "$temp/saved-backup"; do
         export TRIM_TEMP_LOGFILE="$log"
         TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
         TRIM_APP_STATUS=UPGRADE expect 1 cmd/uninstall_init
         TRIM_APP_STATUS=UNINSTALL expect 1 cmd/uninstall_init
     done
-    [[ $(<"$keyfile") == "$key" && $(<"$state/lifecycle") == fresh &&
+    [[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$state/lifecycle") == fresh &&
        ! -e $state/stop.ack && $(<"$temp/saved-backup") == preserve ]]
 )
 TRIM_APP_STATUS=UNINSTALL TRIM_TEMP_LOGFILE="$temp/remove-notice" expect 1 cmd/uninstall_init
@@ -275,11 +244,10 @@ for invalid in '' BACKUP REMOVE-0.1.7 REMOVE-0X1X8 remove-0.1.8 UPDATE-0.1.8; do
 done
 TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_0_1_8=REMOVE-0.1.8 cmd/uninstall_init
 cmd/uninstall_callback
-[[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
-if grep -Fq "$key" "$TRIM_TEMP_LOGFILE"; then echo "secret leak" >&2; exit 1; fi
+[[ $(<"$TRIM_PKGVAR/keep.me") == test ]]
 assert_inert
 [[ $(sha256sum -- "$kit") == "$kit_pin" ]]
-echo 'OK: lifecycle guardrails, key setup, stale PID, upgrade/uninstall hooks (no OS cleanup)'
+echo 'OK: lifecycle guardrails, no management key, stale PID, upgrade/uninstall hooks (no OS cleanup)'
 if [[ ${2:-} == --offline ]]; then
     echo 'SKIP: no live Unix socket lifecycle checks requested'
     exit 0
@@ -298,14 +266,14 @@ code() {
 admin=(-H 'X-Trim-Isadmin: true' -H 'X-Trim-Userid: 1000')
 [[ $(code '') == 403 && $(code '' -H 'X-Trim-Isadmin: false') == 403 ]]
 [[ $(code '' "${admin[@]}") == 200 && $(code app.js "${admin[@]}") == 200 ]]
-[[ $(code api/v1/dependencies "${admin[@]}") == 401 ]]
-[[ $(code api/v1/dependencies "${admin[@]}" -H "Authorization: Bearer $key") == 200 ]]
+[[ $(code api/v1/dependencies "${admin[@]}") == 200 ]]
+[[ $(code api/v1/dependencies) == 403 ]]
 cmd/main restart
 cmd/main status
 cmd/main stop
 cmd/main stop
 expect 3 cmd/main status
-[[ ! -e "$TRIM_APPDEST/app.sock" && $(<"$keyfile") == "$key" ]]
+[[ ! -e "$TRIM_APPDEST/app.sock" && $(<"$TRIM_PKGVAR/keep.me") == test && ! -e "$TRIM_PKGVAR/management.key" ]]
 assert_inert
 [[ $(sha256sum -- "$kit") == "$kit_pin" ]]
-echo 'OK: Unix socket, simulated admin gateway, API key, start/restart/stop'
+echo 'OK: Unix socket, simulated admin gateway (no management key), start/restart/stop'

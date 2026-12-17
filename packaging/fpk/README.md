@@ -1,6 +1,6 @@
 # 飞牛旁路由管理器 · FPK 构建与安装
 
-> 这页默认说明 **普通包**（包账户）。若仅供自己手动安装，需要受限 root 本机检查，请看[手动管理员包](manual.zh-CN.md)。两种包拥有相同应用 ID，不可同时安装，也不能把普通包原地提权。普通包的复核命令会拒绝手动包，不能混用送签材料。
+> 这页默认说明 **普通包**（包账户）。若仅供自己手动安装，需要受限 root 本机服务（真正创建/运行 LXC 旁路由、读取 OVS 端口详情、安装 OpenClash、容器备份与恢复），请看[手动管理员包](manual.zh-CN.md)。两种包拥有相同应用 ID，不可同时安装，也不能把普通包原地提权。普通包的复核命令会拒绝手动包，不能混用送签材料。
 
 仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**当前仅可构建未签名调试包，不能用于生产网络。** 本包固定 `--runtime lxc`，不传 `--enable-live`。可检查环境、管理镜像、预览网络方案并提交本机复核请求。Web 进程不能直接启动容器或虚拟机。没有独立 TCP 端口，不内置固件、根盘、OpenClash 插件或内核、LXC、OVS 等第三方依赖。
 
@@ -126,8 +126,8 @@ python3 -OB packaging/fpk/compare_return.py "$HANDOFF_TAR" "$RETURNED_FPK" \
 ## 安装、运行与数据
 
 - 飞牛创建专用包用户，不授予 root、额外用户组、共享目录或开放 API 权限。系统需有 Bash、coreutils、grep、flock、支持 Unix 套接字的 curl 及正常的 Linux /proc。缺少能力时不自动安装、不降级到公共端口。
-- [安装向导](https://developer.fnnas.com/docs/core-concepts/wizard)可填独立随机密钥（32–128 个英文字母、数字、下划线或短横线）；留空将在首次启动时生成。管理员可在 NAS 本机授权终端使用 `sudo cat /var/apps/fnos-router/var/management.key` 读取。仅用于管理面板，勿复用飞牛密码。应用按 0600 保存，不将其传入服务参数或日志。向导值由 fnOS 处理；不希望平台接触自设值时请选择留空。
-- 只通过[统一网关](https://developer.fnnas.com/docs/core-concepts/gateway-registration)的 `/app/fnos-router` 进入。管理员入口不可改为普通用户可见。管理器只监听 `TRIM_APPDEST/app.sock`（0600），前端嵌入 Go 二进制。网关需能访问该套接字并注入管理员身份；业务 API 还要独立密钥。若网关或虚拟化访问被拒，请先确认 fnOS 权限模型，不放宽成 0666 或改用 root 运行。
+- **仅管理员可见，无独立管理密钥。** 应用在 `app/ui/config` 中设置 `allUsers=false`，只通过飞牛统一网关 `/app/fnos-router` 对管理员开放；后端校验网关注入的唯一 `X-Trim-Isadmin: true`，并保留管理员会话过期/普通账户被拒绝的提示。首装向导不再收集管理密钥，应用不创建 `management.key` 文件；旧版本遗留的密钥文件不会再被读取或要求。
+- 只通过[统一网关](https://developer.fnnas.com/docs/core-concepts/gateway-registration)的 `/app/fnos-router` 进入。管理员入口不可改为普通用户可见。管理器只监听 `TRIM_APPDEST/app.sock`（0600），前端嵌入 Go 二进制。网关需能访问该套接字并注入管理员身份；本包不设置独立管理密钥。若网关或虚拟化访问被拒，请先确认 fnOS 权限模型，不放宽成 0666 或改用 root 运行。
 - 业务数据保存在 `TRIM_PKGVAR`，不在安装文件目录。启停、升级及卸载钩子不创建网桥、不改宿主路由、不删除磁盘。日志在 `.manager/manager.log`，每次启动重新写入。**卸载时 fnOS 自身可能删除应用数据目录**，包括导出到本地的包。
 
 ### 更新、卸载与失败恢复

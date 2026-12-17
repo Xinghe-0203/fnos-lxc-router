@@ -2,6 +2,10 @@
 
 **这不是一键部署，也不是官方容器镜像。** [离线开发工具](../tools/istore-rootfs/main.go)只处理下表两份 x86-64 Legacy 原厂固件。它复用管理器的校验和解压逻辑，并使用 Debian 的 `sqfs2tar` 做用户态格式转换。不需要 root、挂载、回环块设备、Docker 或正在运行的 Incus。工具、第三方程序和固件都不放进 FPK。
 
+## 手动管理员包：整盘镜像直接转容器 rootfs
+
+手动管理员包不需要本工具：创建容器时选择已缓存的 `istoreos-x86-64`（25.12.6）或 `istoreos-24-x86-64`（24.10.8）系统盘镜像，本机 root 服务会重新校验大小与 SHA-256、定位 MBR 中的 squashfs 根分区并解压为容器 rootfs（缓存于 `/var/lib/fnos-router-lxc/rootfs`）。转换结果与本工具的共同点是**只取第二分区原厂 SquashFS**：没有第一分区启动盘与第三分区数据，容器根目录直接可写，因此**不能用 sysupgrade 升级**，升级请重新下载新镜像再创建容器。本页的独立验签结论与该转换无关：转换只校验发布清单固定的字节摘要。
+
 ## 先分清文件
 
 - [iStoreOS 发布目录](https://fw.koolcenter.com/iStoreOS/x86_64/)中这两份 `.img.gz` 是整盘，并非现成的容器 rootfs。[iStore 软件中心](https://github.com/istoreos/istore)只是该系统的一个组件；安装到原版 OpenWrt 也不等同于完整 iStoreOS。

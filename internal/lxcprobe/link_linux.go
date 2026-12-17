@@ -1,6 +1,9 @@
 package lxcprobe
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 const maxBridgeCandidates = 256
 
@@ -53,6 +56,17 @@ func (s source) bridgeLink(bridge string) BridgeLink {
 	if mtu, err := strconv.ParseUint(raw, 10, 31); err == nil && mtu >= 68 {
 		link.MTU = int(mtu)
 	}
+	// OVS internal ports report operstate "unknown" even when the port is
+	// administratively up and carries traffic. Confirm with IFF_UP so a
+	// working bridge is not shown as "unverified".
+	adminUp := false
+	if flags, err := s.boundedText(dir+"flags", 32); err == nil {
+		raw := strings.TrimSpace(flags)
+		raw = strings.TrimPrefix(strings.TrimPrefix(raw, "0x"), "0X")
+		if v, err := strconv.ParseUint(raw, 16, 32); err == nil {
+			adminUp = v&0x1 != 0
+		}
+	}
 	// A disappearing or replaced interface invalidates the entire sample.
 	if s.bridgeIndex(bridge) != link.index {
 		return BridgeLink{Bridge: bridge, OperState: unknown, Carrier: unknown, Status: unknown}
@@ -61,6 +75,8 @@ func (s source) bridgeLink(bridge string) BridgeLink {
 	case link.Carrier == "off", state == "down", state == "lowerlayerdown", state == "notpresent":
 		link.Status = "down"
 	case state == "up" && link.Carrier == "on":
+		link.Status = "up"
+	case adminUp && link.Carrier == "on" && (state == "unknown" || state == ""):
 		link.Status = "up"
 	}
 	return link

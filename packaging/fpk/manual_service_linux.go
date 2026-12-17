@@ -17,6 +17,7 @@ import (
 // nothing in its writable tree authorizes a privileged operation.
 type operations interface {
 	manager(string) (string, error)
+	containers() error
 	quiet() bool
 	launch(record) (record, error)
 	running(record) bool
@@ -30,6 +31,9 @@ func transition(c call, s record, h operations) error {
 	switch c.action {
 	case "setup":
 		if c.previous != "" || (s.Phase != "" && s.Phase != "retired" && s != idle) || !h.quiet() {
+			return refused
+		}
+		if err := h.containers(); err != nil {
 			return refused
 		}
 		if _, err := h.manager("setup"); err != nil {
@@ -65,6 +69,9 @@ func transition(c call, s record, h operations) error {
 	}
 	switch c.action {
 	case "stop", "restart", "seal-upgrade", "retire":
+		if err := h.containers(); err != nil {
+			return refused
+		}
 		if _, err := h.manager("stop"); err != nil {
 			return refused
 		}

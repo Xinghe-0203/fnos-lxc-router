@@ -127,7 +127,11 @@ func (e enrollment) proc() string {
 }
 
 func (e enrollment) permits(st syscall.Stat_t) bool {
-	return st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Mode&06022 == 0 &&
+	// fnOS mounts application volumes with an ACL mask that surfaces as a
+	// group-write bit (commonly 0775) even for root-owned package files.
+	// Reject special bits and world-writable files; exact content is pinned
+	// by the SHA-256 check in enroll() and rechecked for the live process.
+	return st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Mode&07002 == 0 &&
 		st.Mode&0111 != 0 && (st.Uid == 0 || st.Uid == e.peer.Uid) &&
 		st.Size > 0 && st.Size <= 128<<20 && st.Nlink == 1 && st.Ino != 0
 }

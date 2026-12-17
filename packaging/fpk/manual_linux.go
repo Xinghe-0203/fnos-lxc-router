@@ -38,12 +38,11 @@ const (
 )
 
 var (
-	refused   = errors.New("手动安装配置、权限、服务状态或停机回执不符，已保留现场")
-	pin       = regexp.MustCompile("^[a-f0-9]{64}$")
-	ver       = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	target    = regexp.MustCompile(`^(/vol[0-9]+/@appcenter/fnos-router|/var/apps/fnos-router/target)$`)
-	data      = regexp.MustCompile(`^(/vol[0-9]+/@appdata/fnos-router|/var/apps/fnos-router/var)$`)
-	keyFormat = regexp.MustCompile(`^(?:[a-zA-Z0-9_-]{32,128})?\n$`)
+	refused = errors.New("手动安装配置、权限、服务状态或停机回执不符，已保留现场")
+	pin     = regexp.MustCompile("^[a-f0-9]{64}$")
+	ver     = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	target  = regexp.MustCompile(`^(/vol[0-9]+/@appcenter/fnos-router|/var/apps/fnos-router/target)$`)
+	data    = regexp.MustCompile(`^(/vol[0-9]+/@appdata/fnos-router|/var/apps/fnos-router/var)$`)
 )
 
 type identity struct {
@@ -62,10 +61,10 @@ func (i identity) valid() bool {
 
 type call struct {
 	identity
-	action, previous, key string
+	action, previous string
 }
 
-func parse(args []string, input io.Reader) (call, error) {
+func parse(args []string) (call, error) {
 	if len(args) != 8 || args[3] != "fnos-router" || args[4] != "fnos-router" {
 		return call{}, refused
 	}
@@ -73,12 +72,9 @@ func parse(args []string, input io.Reader) (call, error) {
 	if !c.valid() || (c.previous != "" && !ver.MatchString(c.previous)) {
 		return call{}, refused
 	}
-	raw, err := io.ReadAll(io.LimitReader(input, 130))
-	if err != nil || !keyFormat.Match(raw) {
-		return call{}, refused
-	}
-	c.key = string(raw[:len(raw)-1])
-	if c.key != "" && c.action != "setup" {
+	switch c.action {
+	case "setup", "upgrade_callback", "start", "stop", "restart", "status", "seal-upgrade", "retire":
+	default:
 		return call{}, refused
 	}
 	return c, nil
@@ -87,7 +83,25 @@ func parse(args []string, input io.Reader) (call, error) {
 func (c call) account() bool {
 	u, e := user.Lookup("fnos-router")
 	g, f := user.LookupGroup("fnos-router")
-	return e == nil && f == nil && u.Uid == c.UID && u.Gid == c.GID && g.Gid == c.GID
+	if e != nil || f != nil || u.Uid != c.UID || g.Gid != c.GID {
+		return false
+	}
+	// fnOS gives package accounts the shared AppUsers primary group and
+	// lists the per-application group as a supplementary group. Accept both
+	// that layout and an account whose primary group is the application group.
+	if u.Gid == c.GID {
+		return true
+	}
+	ids, err := u.GroupIds()
+	if err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if id == c.GID {
+			return true
+		}
+	}
+	return false
 }
 
 // Transform only the reviewed locations in the stock, embedded
@@ -104,8 +118,12 @@ func managerScript(digest string) (string, error) {
 	// The target can be package-writable. Check before exec as the package
 	// account; the observer additionally hashes the actual live process.
 	script = strings.Replace(script, "\n"+check, "\n"+check+`
+    local fmode fown
+    fmode=$(stat -c '%a' -- "$bin") && fown=$(stat -c '%u:%g:%h' -- "$bin") &&
+        [[ $fown == 0:0:1 && $fmode =~ ^[0-7]{3}$ ]] &&
+        (( (8#$fmode & 8#6002) == 0 && (8#$fmode & 8#700) == 8#700 )) ||
+        fail '管理器文件权限异常。'
     [[ -f $bin && -x $bin && ! -L $bin && ! -L $dest/server &&
-       $(stat -c %a:%h -- "$bin") == 755:1 &&
        $(sha256sum -- "$bin") == "`+digest+`  $bin" ]] ||
         fail '管理器文件与安装包不一致。'`, 1)
 	return strings.Replace(script, status, `    manager-pid) running && ready || exit 3; printf '%s\n' "$owner" ;;`, 1), nil
@@ -127,7 +145,7 @@ func (c call) managerCommand(ctx context.Context, action string) (*exec.Cmd, err
 	cmd.Dir = "/"
 	cmd.Env = []string{safePath, "LC_ALL=C", "TRIM_APPNAME=fnos-router", "TRIM_APPDEST=" + c.Dest, "TRIM_PKGVAR=" + c.Data}
 	if action == "setup" {
-		cmd.Env = append(cmd.Env, "TRIM_APP_STATUS=INSTALL", "wizard_control_key="+c.key)
+		cmd.Env = append(cmd.Env, "TRIM_APP_STATUS=INSTALL")
 	}
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, nil
@@ -290,6 +308,257 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 }
 
 func missing(path string) bool { _, e := os.Lstat(path); return os.IsNotExist(e) }
+
+// fnOS application volumes may return pre-existing application data to root
+// ownership before an install or update callback. Repair only root-owned
+// entries under the verified data path, never following links or touching
+// hard-linked, special or foreign-owned files. A clean install has no entries.
+func repairOwned(root string, uid, gid uint32) error {
+	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return refused
+		}
+		if path == root {
+			return nil
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || info.Mode()&os.ModeSymlink != 0 ||
+			(info.Mode()&os.ModeType != 0 && !info.IsDir()) ||
+			(info.Mode().IsRegular() && st.Nlink != 1) {
+			return refused
+		}
+		switch st.Uid {
+		case 0:
+			if os.Lchown(path, int(uid), int(gid)) != nil {
+				return refused
+			}
+		case uid:
+			if st.Gid != gid {
+				return refused
+			}
+		default:
+			return refused
+		}
+		// fnOS may also normalize installed data files to 0700 for root.
+		// Package data is private: directories 0700, regular files 0600.
+		want := os.FileMode(0700)
+		if info.Mode().IsRegular() {
+			want = 0600
+		}
+		if info.Mode().Perm() != want {
+			if os.Chmod(path, want) != nil {
+				return refused
+			}
+		}
+		return nil
+	})
+}
+
+// fnOS application installers are expected to provision their fixed host
+// dependencies. This package uses the system Debian repositories only for
+// LXC/OVS userland packages when they are absent; no user-supplied package
+// names or URLs are accepted. Offline installs keep the already present set.
+func toolPresent(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+}
+
+func ensureStorageLayout() bool {
+	if !ancestors("/var/lib") {
+		return false
+	}
+	const store = "/var/lib/fnos-router-lxc"
+	for _, d := range []string{store, store + "/prepared", store + "/records", store + "/instances", store + "/reviews"} {
+		if err := os.Mkdir(d, 0700); err != nil && !os.IsExist(err) {
+			return false
+		}
+		if !protected(d, os.ModeDir|0700) {
+			return false
+		}
+	}
+	lock := store + "/.lock"
+	if _, err := os.Lstat(lock); os.IsNotExist(err) {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return false
+		}
+		_ = f.Close()
+	}
+	st, err := os.Lstat(lock)
+	return err == nil && st.Mode() == 0600 && st.Size() == 0 && protected(lock, 0600)
+}
+
+type aptLog struct{ b []byte }
+
+func (l *aptLog) Write(p []byte) (int, error) {
+	if len(l.b) < 2048 {
+		l.b = append(l.b, p[:min(len(p), 2048-len(l.b))]...)
+	}
+	return len(p), nil
+}
+
+func loadKernelModules() {
+	modprobe := "/usr/sbin/modprobe"
+	if !toolPresent(modprobe) {
+		modprobe = "/sbin/modprobe"
+	}
+	if !toolPresent(modprobe) {
+		return
+	}
+	for _, module := range []string{"veth", "nf_tables", "nf_conntrack", "nft_ct", "nf_nat", "nft_nat", "nft_chain_nat", "nft_redir", "nft_fib_inet", "nft_tproxy", "nft_socket",
+		"inet_diag", "tcp_diag", "udp_diag", "raw_diag"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, modprobe, module)
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+		_ = cmd.Run()
+		cancel()
+	}
+}
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func runQuiet(name string, args ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+	_ = cmd.Run()
+}
+
+func provisionHost() error {
+	if !ensureStorageLayout() {
+		return refused
+	}
+	loadKernelModules()
+	needLXC := !(toolPresent("/usr/bin/lxc-start") && toolPresent("/usr/bin/lxc-stop") &&
+		toolPresent("/usr/bin/lxc-info") && toolPresent("/usr/bin/lxc-attach"))
+	needOVS := !toolPresent("/usr/bin/ovs-vsctl")
+	needSquash := !toolPresent("/usr/bin/unsquashfs")
+	hadLxcBridge := pathExists("/sys/class/net/lxcbr0")
+	if !needLXC && !needOVS && !needSquash {
+		return nil
+	}
+	apt := "/usr/bin/apt-get"
+	if !toolPresent(apt) {
+		return errors.New("系统缺少 apt-get，无法安装运行依赖")
+	}
+	run := func(args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, apt, args...)
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
+		var out aptLog
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Run(); err != nil {
+			tail := strings.TrimSpace(string(out.b))
+			if len(tail) > 300 {
+				tail = tail[len(tail)-300:]
+			}
+			if tail != "" {
+				return fmt.Errorf("安装系统依赖失败: %v (%s)", err, tail)
+			}
+			return fmt.Errorf("安装系统依赖失败: %v", err)
+		}
+		return nil
+	}
+	if err := run("update"); err != nil {
+		return err
+	}
+	if needLXC {
+		if err := run("-y", "--no-install-recommends", "install", "lxc", "lxc-templates", "uidmap"); err != nil {
+			return err
+		}
+		// Never let the dependency package create its own default bridge and
+		// DHCP service on the NAS; this application uses only existing OVS.
+		if data, err := os.ReadFile("/etc/default/lxc-net"); err == nil {
+			text := strings.ReplaceAll(string(data), `USE_LXC_BRIDGE="true"`, `USE_LXC_BRIDGE="false"`)
+			if text != string(data) {
+				_ = os.WriteFile("/etc/default/lxc-net", []byte(text), 0644)
+			}
+		}
+		if toolPresent("/usr/bin/systemctl") {
+			runQuiet("/usr/bin/systemctl", "disable", "--now", "lxc-net.service")
+		}
+		if !hadLxcBridge && toolPresent("/usr/sbin/ip") && pathExists("/sys/class/net/lxcbr0") {
+			runQuiet("/usr/sbin/ip", "link", "del", "lxcbr0")
+		}
+	}
+	if needOVS {
+		if err := run("-y", "--no-install-recommends", "install", "openvswitch-switch"); err != nil {
+			return err
+		}
+	}
+	if needSquash {
+		if err := run("-y", "--no-install-recommends", "install", "squashfs-tools"); err != nil {
+			return err
+		}
+	}
+	if !toolPresent("/usr/bin/lxc-start") || !toolPresent("/usr/bin/ovs-vsctl") {
+		return errors.New("系统依赖安装后仍无法核实 LXC/OVS 程序")
+	}
+	return nil
+}
+
+func (c call) repairData() error {
+	st, err := os.Lstat(c.Data)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return refused
+	}
+	uid, err := strconv.ParseUint(c.UID, 10, 32)
+	if err != nil || uid == 0 {
+		return refused
+	}
+	gid, err := strconv.ParseUint(c.GID, 10, 32)
+	if err != nil || gid == 0 {
+		return refused
+	}
+	entries, err := os.ReadDir(c.Data)
+	if err != nil {
+		return refused
+	}
+	need := false
+	for _, entry := range entries {
+		info, err := os.Lstat(filepath.Join(c.Data, entry.Name()))
+		if err != nil || info.Mode()&os.ModeSymlink != 0 ||
+			(info.Mode()&os.ModeType != 0 && !info.IsDir()) {
+			return refused
+		}
+		body, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return refused
+		}
+		switch body.Uid {
+		case 0:
+			need = true
+		case uint32(uid):
+			if body.Gid != uint32(gid) {
+				return refused
+			}
+		default:
+			return refused
+		}
+		want := os.FileMode(0700)
+		if info.Mode().IsRegular() {
+			want = 0600
+		}
+		if info.Mode().Perm() != want {
+			need = true
+		}
+		if info.Mode().IsRegular() && body.Nlink != 1 {
+			return refused
+		}
+	}
+	if !need {
+		return nil
+	}
+	return repairOwned(c.Data, uint32(uid), uint32(gid))
+}
 func load(setup bool) (record, error) {
 	path := stateDir + "/enrollment"
 	if setup && missing(path) {
@@ -345,10 +614,12 @@ func main() {
 		action = os.Args[1]
 	}
 	if run() != nil {
-		fmt.Fprintln(os.Stderr, refused)
 		if action == "status" {
+			// A stopped or unavailable service is a normal status result (3);
+			// do not fill the application log with a configuration warning.
 			os.Exit(3)
 		}
+		fmt.Fprintln(os.Stderr, refused)
 		os.Exit(1)
 	}
 }
@@ -392,9 +663,18 @@ func run() error {
 			syscall.CloseOnExec(fd)
 		}
 	}
-	c, err := parse(os.Args[1:], os.Stdin)
+	c, err := parse(os.Args[1:])
 	if err != nil || !c.account() {
 		return refused
+	}
+	if err := c.repairData(); err != nil {
+		return refused
+	}
+	if c.action == "setup" || c.action == "start" || c.action == "seal-upgrade" {
+		if err := provisionHost(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return refused
+		}
 	}
 	setup := c.action == "setup"
 	dir, err := lock(setup)

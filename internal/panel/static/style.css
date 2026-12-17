@@ -517,6 +517,21 @@ main {
   color: var(--accent);
   font-size: 1rem;
 }
+#lxc-archives {
+  margin-bottom: var(--gap);
+}
+#lxc-archives h3 {
+  margin-top: 18px;
+}
+#lxc-archives h3:first-child {
+  margin-top: 0;
+}
+#lxc-import {
+  margin-top: 18px;
+}
+#lxc-import button {
+  grid-column: 1 / -1;
+}
 #exports .caption {
   font-variant-numeric: tabular-nums;
 }
@@ -1501,4 +1516,14 @@ progress {
   .dot::before, .issue::before {
     border: 1px solid currentColor;
   }
+}
+
+/* OVS port list inside a bridge card */
+.port-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.1rem;
+}
+.port-list li {
+  line-height: 1.5;
+  word-break: break-all;
 }

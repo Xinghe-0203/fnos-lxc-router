@@ -69,8 +69,8 @@ func TestImageAndBirth(t *testing.T) {
 	}
 	for _, change := range []func(*syscall.Stat_t){
 		func(s *syscall.Stat_t) { s.Uid = 10002 },
-		func(s *syscall.Stat_t) { s.Mode |= 0020 },
-		func(s *syscall.Stat_t) { s.Mode |= 04000 },
+		func(s *syscall.Stat_t) { s.Mode |= 0002 },
+		func(s *syscall.Stat_t) { s.Mode |= 07000 },
 		func(s *syscall.Stat_t) { s.Mode = syscall.S_IFLNK | 0755 },
 		func(s *syscall.Stat_t) { s.Size = 0 },
 		func(s *syscall.Stat_t) { s.Mode = syscall.S_IFREG | 0600 },
@@ -80,6 +80,14 @@ func TestImageAndBirth(t *testing.T) {
 		if e.permits(bad) || program(bad) {
 			t.Fatalf("accepted %+v", bad)
 		}
+	}
+	// fnOS application volumes expose an ACL mask as group-write. The
+	// pinned manager file may carry it; root ELF metadata and world-writable
+	// files may not.
+	masked := st
+	masked.Mode |= 0020
+	if !e.permits(masked) || program(masked) {
+		t.Fatal("fnOS ACL manager mode rejected or accepted as a root program")
 	}
 	st.Ctim.Sec++
 	a := stamp(st)

@@ -66,21 +66,21 @@ function fixture() {
   refresh()
   choice.value = 'lan'
   function checkExpired() {
-    assert.equal($('#bridge-count').textContent, '待刷新')
-    assert.doesNotMatch(list.textContent, /宿主接口已启用|有载波|1500/)
-    assert.match(list.textContent, /链路待核实/)
-    assert.match(choice.textContent, /链路待核实/)
-    assert.equal(choice.value, 'lan')
-    assert.doesNotMatch($('#move-host').textContent, /个可见|项通过/)
-    assert.match($('#move-host').textContent, /待刷新/)
-    refresh()
+    // Expiry no longer wipes the last verified evidence: it shows a banner,
+    // gates mutations and keeps the previously observed link labels.
+    assert.equal($('#bridge-count').textContent, '1 个可见')
+    assert.match(list.textContent, /宿主接口已启用/)
+    assert.match(list.textContent, /有载波/)
     assert.equal(choice.value, 'lan')
     assert.doesNotMatch(choice.textContent, /待核实/)
+    assert.match($('#move-host').textContent, /个可见|项通过/)
+    refresh()
+    assert.equal(choice.value, 'lan')
   }
   return { ctx, $, checkExpired }
 }
 
-test('failed refresh discards live OVS evidence but preserves the selected bridge', () => {
+test('failed refresh keeps the last verified OVS evidence and the selected bridge', () => {
   const { ctx, checkExpired } = fixture()
   ctx.snapshot.stale = true
   ctx.markOutdated()
@@ -88,18 +88,18 @@ test('failed refresh discards live OVS evidence but preserves the selected bridg
   checkExpired()
 })
 
-test('a pending refresh does not extend the lifetime of the previous link reading', () => {
+test('a pending refresh retries on a bounded timer', () => {
   const { ctx, $, checkExpired } = fixture()
   ctx.age = 119000
   $('#refresh').disabled = true
   ctx.scheduleDashboard()
-  assert.equal(ctx.dashboardTimer?.ms, 1000)
+  assert.equal(ctx.dashboardTimer?.ms, 5000)
   ctx.age = 120000
   ctx.dashboardTimer.cb()
   checkExpired()
 })
 
-test('idle expiry at two minutes removes old positive link labels without polling', () => {
+test('idle expiry at two minutes marks data outdated without wiping labels', () => {
   const { ctx, checkExpired } = fixture()
   ctx.age = 120000
   ctx.scheduleDashboard()

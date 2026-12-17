@@ -23,7 +23,7 @@ func TestRootStatusOnlyAuthorizedUnparameterizedFPK(t *testing.T) {
 	calls := 0
 	s.rootProbe = func(ctx context.Context) (rootEvidence, error) {
 		calls++
-		if deadline, set := ctx.Deadline(); !set || time.Until(deadline) > 400*time.Millisecond {
+		if deadline, set := ctx.Deadline(); !set || time.Until(deadline) > 1500*time.Millisecond {
 			t.Fatal("root check missing deadline")
 		}
 		return rootEvidence{LXCInstalled: true, StorageReady: true}, nil

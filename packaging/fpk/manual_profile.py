@@ -17,8 +17,9 @@ from verify import require
 
 PRIVILEGE = {"defaults": {"run-as": "root"}, "username": "fnos-router", "groupname": "fnos-router"}
 TITLE = "飞牛旁路由管理器（手动安装）"
-DESC = ("仅供管理员手动安装。启停控制和本机只读检查需 root；管理页面以包账户通过飞牛统一网关访问。"
-        "不监听独立 TCP 端口，不自动下载软件、启动容器或接入网桥。")
+DESC = ("仅供管理员手动安装。通过飞牛统一网关仅向管理员显示，无需管理密钥；"
+        "启停控制、依赖补齐和本机 LXC 管理需 root，管理页面仍以包账户运行。"
+        "不监听独立 TCP 端口，不自动改动宿主默认网络。")
 WARNING = ("仅安装受信任的手动包。请先核验签名和来源。root 只用于本机检查和受限启停；"
            "网页仍以独立包账户运行。此确认不授权自动改动网络，也不代表真机验收。"
            "如果确认词已预填，请取消操作。")
@@ -50,8 +51,8 @@ def derive(stock, controller, service):
         pages = json.loads(stock[name])
         if name == "wizard/install":
             pages[0]["items"][0]["helpText"] = (
-                "安装不改变飞牛网络。管理密钥应独立于飞牛密码，建议使用密码管理器生成。"
-                "留空则首次启动自动生成，需管理员在应用数据目录的 management.key 读取。")
+                "本应用通过飞牛统一网关仅向管理员显示，无需设置或保存管理密钥。"
+                "安装不会自动改动飞牛现有网络；首次启动会补齐缺失的 LXC/OVS 用户空间软件。")
         pages.append(enrollment(version))
         out[name] = json_bytes(pages)
     hook = (ROOT / "manual_hook.sh").read_text()

@@ -34,7 +34,7 @@ func (s *Server) observeRoot(r *http.Request) *rootStatus {
 		return st
 	}
 	defer s.rootCheck.Unlock()
-	ctx, cancel := context.WithTimeout(r.Context(), 400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 	defer cancel()
 	got, err := s.rootProbe(ctx)
 	if err == nil && ctx.Err() == nil {
