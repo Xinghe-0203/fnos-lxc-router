@@ -13,12 +13,15 @@ import sys
 import tarfile
 import zlib
 
-from verify import BINARY, CONFIG, INNER, OUTER, SCRIPTS, manifest, parent_dirs, require, verify_contents
+from verify import (BINARY, CONFIG, INNER, KIT, MANUAL_COMMANDS, OUTER, SCRIPTS, manifest, member_limit,
+                    parent_dirs, require, verify_contents)
 
 HANDOFF = OUTER | {"app/" + name for name in INNER}
 CERT = "META-INF/developer.crt"
 INFO = {"META-INF/checksums.json", "META-INF/signature.json", CERT}
 LIMIT = 32 * 1024 * 1024
+# Only the uncompressed application and signer staging may exceed 32 MiB.
+APP_LIMIT = 80 * 1024 * 1024
 BLOCK = tarfile.BLOCKSIZE
 
 
@@ -28,28 +31,30 @@ def digest(blob):
 
 def read_pinned(path, expected, label):
     # Do not hash one opening of a path and then parse a different opening.
+    limit = APP_LIMIT if label == "handoff" else LIMIT
     before = os.lstat(path)
     require(stat.S_ISREG(before.st_mode), f"{label}: regular file required")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
         require(stat.S_ISREG(info.st_mode) and os.path.samestat(before, info)
-                and 0 < info.st_size <= LIMIT, f"{label}: changed or oversized input")
-        data = source.read(LIMIT + 1)
+                and 0 < info.st_size <= limit, f"{label}: changed or oversized input")
+        data = source.read(limit + 1)
     require(len(data) == info.st_size and digest(data) == expected, f"{label}: SHA-256 mismatch")
     return data
 
 
-def gunzip(data):
+def gunzip(data, *, app=False):
     # Exactly one bounded gzip stream. No transparent concatenation or other codecs.
+    limit = APP_LIMIT if app else LIMIT
     stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    body = stream.decompress(data, LIMIT + 1)
-    require(len(body) <= LIMIT and stream.eof and not stream.unused_data,
+    body = stream.decompress(data, limit + 1)
+    require(len(body) <= limit and stream.eof and not stream.unused_data,
             "gzip size, truncation or trailing bytes")
     return body
 
 
-def files(body, expected, handoff=False):
+def files(body, expected, handoff=False, *, manual=False):
     """Only the short-name USTAR subset emitted by our handoff and fnpack 1.3.4.
 
     Walk physical headers, not just logical members: no extension, sparse or
@@ -84,12 +89,13 @@ def files(body, expected, handoff=False):
                 modes.add(0o700)
             require(entry.size == 0 and entry.mode in modes, "unexpected directory mode or size")
         else:
-            executable = name in SCRIPTS or name in (BINARY, "app/" + BINARY)
+            executable = (name in SCRIPTS or name in (BINARY, "app/" + BINARY) or
+                          (manual and name in MANUAL_COMMANDS))
             modes = {0o755} if executable else {0o644}
             if name in INFO:
                 modes.update({0o400, 0o444, 0o600})
-            cap = LIMIT if name in (BINARY, "app/" + BINARY, "app.tgz") else 256 * 1024
-            require(entry.mode in modes and 0 < entry.size <= cap, "unexpected file mode or size")
+            require(entry.mode in modes and 0 < entry.size <= member_limit(name, manual=manual),
+                    "unexpected file mode or size")
         start = offset + BLOCK
         end = start + entry.size
         offset = ((end + BLOCK - 1) // BLOCK) * BLOCK
@@ -148,7 +154,7 @@ def compare(reviewed, returned, manager_sha, certificate_sha):
     require(final == original, "returned manifest differs from handoff")
     expected.pop("manifest")
     require(outer == expected, "returned outer payload differs from handoff")
-    nested = files(gunzip(packed), INNER | CONFIG)
+    nested = files(gunzip(packed, app=True), INNER | CONFIG)
     for name in CONFIG:
         require(nested.pop(name) == expected[name], "conflicting packaged configuration")
     require(nested == app, "returned application differs from handoff")

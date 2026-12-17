@@ -179,6 +179,11 @@ func TestDeterministicInventoryAndApproval(t *testing.T) {
 	if (Recipe{}).Fingerprint() != "" {
 		t.Fatal("zero receipt usable")
 	}
+	legacy := r
+	legacy.Schema = "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v1"
+	if legacy.Fingerprint() != "" {
+		t.Fatal("old recipe reinterpreted as a v2 approval")
+	}
 	for _, alter := range []func(*Recipe){
 		func(r *Recipe) { r.TarSHA256 = "other" }, func(r *Recipe) { r.SourceSHA256 = "other" },
 		func(r *Recipe) { r.Original.Links++ }, func(r *Recipe) { r.Derived.Files++ },
@@ -187,6 +192,7 @@ func TestDeterministicInventoryAndApproval(t *testing.T) {
 		func(r *Recipe) { r.AddressMode = "dhcp" }, func(r *Recipe) { r.Address = "different" },
 		func(r *Recipe) { r.Gateway = "different" }, func(r *Recipe) { r.DNS[0] = "1.1.1.1" },
 		func(r *Recipe) { r.Changes[1].Before.SHA256 = "other" }, func(r *Recipe) { r.Changes[2].After.Kind = "file" },
+		func(r *Recipe) { r.Changes[3].Path = ntpStartupPath }, func(r *Recipe) { r.Changes[3].After.Kind = "link" },
 	} {
 		copy := r
 		alter(&copy)

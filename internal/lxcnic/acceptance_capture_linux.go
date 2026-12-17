@@ -28,8 +28,9 @@ type supervisorReadback struct {
 
 const captureSchema = "fnos-lxc-supervisor-readback/v1"
 
-// One preflight, three independent SELECTs and a passive copy of the
-// supervisor's own withdrawal reply. No raw query, path or writer is accepted.
+// One preflight, three independent final SELECTs and a passive copy of the
+// supervisor's own withdrawal reply. A bounded reload wait can precede a
+// final SELECT but cannot fill its slot. No caller supplies wire bytes.
 // The controller reads twice before attachment; it cannot reuse this sequence.
 type supervisorCapture struct {
 	before           switchObservation
@@ -37,6 +38,7 @@ type supervisorCapture struct {
 	epoch            [32]byte
 	source           cycleReader
 	insertID, undoID string
+	waitIDs          []string // discarded reload samples can never serve as fresh IDs
 	mu               sync.Mutex
 	until            time.Time
 	stage            captureStage
@@ -148,6 +150,11 @@ func (c *supervisorCapture) seen(id string) bool {
 	if !validID(id) || id == c.insertID || id == c.undoID || id == c.record.Preflight.ID {
 		return true
 	}
+	for _, prior := range c.waitIDs {
+		if prior == id {
+			return true
+		}
+	}
 	for _, read := range c.record.Reads {
 		if id == read.ID {
 			return true
@@ -174,14 +181,30 @@ func (c *supervisorCapture) read(ctx context.Context, q cycleSelection) ([]byte,
 		c.seen(q.id) || (q.cut == cutRemoved && q.rows != c.after.Rows) {
 		return nil, ErrPending
 	}
-	wire, err := q.encode()
-	if err != nil {
+	if _, err := q.encode(); err != nil {
 		return nil, ErrPending
+	}
+	if q.ready != nil {
+		// Keep the capture slot locked and spent across intermediate SELECTs.
+		// Only the transport can rotate a challenge after an exact lagging cut.
+		q.ready.reserve = func(prior, next string) bool {
+			if c.seen(prior) || c.seen(next) || prior == next {
+				return false
+			}
+			c.waitIDs = append(c.waitIDs, prior)
+			return true
+		}
+		defer func() { q.ready.reserve = nil }()
 	}
 	ctx, cancel := context.WithDeadline(ctx, c.until)
 	defer cancel()
 	raw, err := c.source(ctx, q)
 	if err != nil {
+		return nil, ErrPending
+	}
+	q.id = q.finalID()
+	wire, err := q.encode()
+	if err != nil || c.seen(q.id) {
 		return nil, ErrPending
 	}
 	want, err := q.intent.cycleProjection(q.cut, q.rows)
@@ -244,22 +267,27 @@ func (c *supervisorCapture) finish(e operatorEvidence) (supervisorReadback, erro
 	}
 	defer c.mu.Unlock()
 	r := c.record
-	var zero [32]byte
-	if (e.Ordinary == zero) == (e.AfterLoss == zero) {
-		return supervisorReadback{}, ErrPending
-	}
-	if e.Ordinary != zero {
-		if e.Ordinary != isolatedRemovalDigest(r.Bound, c.after, c.restored) {
-			return supervisorReadback{}, ErrPending
-		}
-	} else if e.AfterLoss != digest(struct {
-		Scope         string
-		Bound         guardedRows
-		Before, After removalPin
-	}{"fnos-lxc-isolated-child-loss/v1", r.Bound, c.after, c.restored}) {
+	if !e.matchesRemoval(r.Bound, c.after, c.restored) {
 		return supervisorReadback{}, ErrPending
 	}
 	r.Evidence = e
 	c.record = supervisorReadback{}
 	return r, nil
+}
+
+// Also used when a local administrator compares a retained readback with
+// both original journals. No clocks or live capabilities are reconstructed.
+func (e operatorEvidence) matchesRemoval(bound guardedRows, after, restored removalPin) bool {
+	var zero [32]byte
+	if (e.Ordinary == zero) == (e.AfterLoss == zero) {
+		return false
+	}
+	if e.Ordinary != zero {
+		return e.Ordinary == isolatedRemovalDigest(bound, after, restored)
+	}
+	return e.AfterLoss == digest(struct {
+		Scope         string
+		Bound         guardedRows
+		Before, After removalPin
+	}{"fnos-lxc-isolated-child-loss/v1", bound, after, restored})
 }

@@ -18,13 +18,14 @@ import (
 )
 
 const (
-	entries      = 1089
-	maxContents  = 12009459
-	maxFile      = 1 << 20
-	networkPath  = "etc/config/network"
-	dhcpPath     = "etc/config/dhcp"
-	startupPath  = "etc/rc.d/S35odhcpd"
-	defaultsPath = "etc/uci-defaults/15_odhcpd"
+	entries        = 1089
+	maxContents    = 12009459
+	maxFile        = 1 << 20
+	networkPath    = "etc/config/network"
+	dhcpPath       = "etc/config/dhcp"
+	startupPath    = "etc/rc.d/S35odhcpd"
+	ntpStartupPath = "etc/rc.d/S98sysntpd"
+	defaultsPath   = "etc/uci-defaults/15_odhcpd"
 )
 
 type owner struct{ uid, gid uint32 }
@@ -257,7 +258,9 @@ func validGraph(t tree) bool {
 }
 
 // Never edit upstream bytes in place. Preserve vendor defaults, including
-// 15_odhcpd, and disable the one specific startup link on a NEW copy only.
+// 15_odhcpd. On a NEW copy only, omit two reviewed boot links. The native
+// LXC profile drops SYS_TIME; this sysntpd requests it and enables respawn.
+// Keep the executable, capability file and dnsmasq jail policy unchanged.
 func derive(original tree, req Request) (Recipe, tree, error) {
 	network, dhcp, err := guest.InitialLAN(req.Network)
 	if err != nil {
@@ -267,6 +270,8 @@ func derive(original tree, req Request) (Recipe, tree, error) {
 		original[dhcpPath].description() != (Member{"file", 0600, 1183, "a3ab720d8cd674dced9d6c22963a900e700480d9e666285c52c0cf0a418ba5bb"}) ||
 		original[startupPath].description() != (Member{"link", 0777, 16, "13583b51d270635701094c9f34d6ce3b0f5cf81e8a31ec8f3135c902760d645a"}) ||
 		string(original[startupPath].data) != "../init.d/odhcpd" ||
+		original[ntpStartupPath].description() != (Member{"link", 0777, 17, "697d5d0feb99a73868104d240265f749d61f222d01816166c3665c9d68b562a8"}) ||
+		string(original[ntpStartupPath].data) != "../init.d/sysntpd" ||
 		original[defaultsPath].description() != (Member{"file", 0755, 2713, "74127917302aef81ef1edee7088345314a9e40dbcd3e4ae0a422a70f36ef4e8a"}) ||
 		original["etc/openwrt_release"].description() != (Member{"file", 0644, 204, "e2ffc5b326a610e41ffcae2f11bcf04c14e00117fda1450077a87694922991b0"}) {
 		return Recipe{}, nil, ErrSeed
@@ -275,6 +280,7 @@ func derive(original tree, req Request) (Recipe, tree, error) {
 	t[networkPath] = node{"file", 0600, []byte(network)}
 	t[dhcpPath] = node{"file", 0600, []byte(dhcp)}
 	delete(t, startupPath)
+	delete(t, ntpStartupPath)
 	if !validGraph(t) {
 		return Recipe{}, nil, ErrSeed
 	}
@@ -287,14 +293,14 @@ func derive(original tree, req Request) (Recipe, tree, error) {
 		Original: inventory(original, owner{}), Derived: inventory(t, owner{req.UIDBase, req.GIDBase}),
 	}
 	copy(result.DNS[:], n.DNS)
-	for i, name := range []string{networkPath, dhcpPath, startupPath} {
+	for i, name := range []string{networkPath, dhcpPath, startupPath, ntpStartupPath} {
 		result.Changes[i] = Change{name, original[name].description(), t[name].description()}
 	}
 	if result.Original.SHA256 != "0f9cba4c82663b36e044de8a41dd7061ec567ab061cb8b8a5d0a04f2c2998bcd" ||
 		result.Original.Files != 753 || result.Original.Directories != 118 ||
 		result.Original.Links != 218 || result.Original.FileBytes != maxContents ||
 		result.Derived.Files != 754 || result.Derived.Directories != 118 ||
-		result.Derived.Links != 217 || result.Derived.FileBytes != maxContents-1183+len(network)+len(dhcp) {
+		result.Derived.Links != 216 || result.Derived.FileBytes != maxContents-1183+len(network)+len(dhcp) {
 		return Recipe{}, nil, ErrSeed
 	}
 	return result, t, nil

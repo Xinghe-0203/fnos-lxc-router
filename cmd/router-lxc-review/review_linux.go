@@ -46,8 +46,9 @@ type handler func(context.Context, []byte) ([]byte, error)
 
 type terminal struct {
 	backend    backend
+	checkDisk  func(context.Context, string, uint32, uint32) (lxclocal.Prepared, error)
 	operation  lxclocal.Request
-	prepared   [32]byte      // independent local disk receipt, create only
+	prepared   [32]byte      // independent local disk receipt, create or disk check only
 	handoff    *runtimeInput // optional private output for the independent observer
 	rendezvous func(context.Context, time.Time, string, handler) error
 	consume    func(string) error
@@ -66,8 +67,8 @@ type proof struct {
 	Source       string `json:"source"`
 	Action       string `json:"action"`
 	State        string `json:"state"`
-	Identity     string `json:"identity"`
-	Revision     uint64 `json:"revision"`
+	Identity     string `json:"identity,omitempty"`
+	Revision     uint64 `json:"revision,omitempty"`
 	ObservedAtMS int64  `json:"observedAtMs"`
 }
 
@@ -75,15 +76,37 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 	ctx, cancel := context.WithTimeout(ctx, lxcreview.MaxWait-5*time.Second)
 	defer cancel()
 	op := t.operation
-	if (op.Action == "create") != (t.prepared != [32]byte{}) {
+	diskOnly := op.Action == "prepared"
+	if (op.Action == "create" || diskOnly) != (t.prepared != [32]byte{}) {
+		return proof{}, offlinerequest.ErrUnavailable
+	}
+	if diskOnly {
+		if t.checkDisk == nil || t.backend != nil || op.ID != "" || t.handoff != nil || !t.current() {
+			return proof{}, offlinerequest.ErrUnavailable
+		}
+	} else if t.checkDisk != nil || t.backend == nil {
 		return proof{}, offlinerequest.ErrUnavailable
 	}
 	action := offlinerequest.Action(op.Action)
 	var first lxclocal.Snapshot
+	var disk lxclocal.Prepared
+	var checked time.Time
 	local := offlinerequest.Local{
 		Read: func(ctx context.Context, a offlinerequest.Action) (offlinerequest.Snapshot, error) {
 			if a != action {
 				return offlinerequest.Snapshot{}, offlinerequest.ErrInvalid
+			}
+			if diskOnly {
+				// CheckPrepared reopens the unused managed tree under its
+				// native lock. Never open the archive or use a web target.
+				p, err := t.checkDisk(ctx, op.RootfsSHA256, op.Mapping.UIDBase, op.Mapping.GIDBase)
+				if err != nil || p.Identity != t.prepared || p.Receiver == [32]byte{} ||
+					p.RootfsSHA256 != op.RootfsSHA256 || p.Mapping != op.Mapping ||
+					!checked.IsZero() && p != disk {
+					return offlinerequest.Snapshot{}, offlinerequest.ErrUnavailable
+				}
+				disk, checked = p, time.Now()
+				return offlinerequest.Snapshot{Identity: p.Identity, State: "disk-verified"}, nil
 			}
 			s, err := t.backend.Snapshot(ctx, op)
 			if err != nil || s.PreparedIdentity != t.prepared {
@@ -132,6 +155,21 @@ func (t *terminal) run(ctx context.Context) (proof, error) {
 		if ctx.Err() != nil || now.Before(issued) || !now.Before(deadline) ||
 			now.Round(0).Before(issued.Round(0)) || !now.Round(0).Before(deadline.Round(0)) {
 			return nil, offlinerequest.ErrUnavailable
+		}
+		if diskOnly {
+			// Validate has just re-read the same seal after the challenge.
+			// Use that time, not the time of delivery. No instance command.
+			receipt := lxcreview.Receipt{Action: action, State: "disk-verified", ObservedAtMS: checked.UnixMilli()}
+			if checked.IsZero() || now.Before(checked) || now.Sub(checked) >= 30*time.Second ||
+				!receipt.Valid(action, issued, now) {
+				return nil, lxcreview.ErrUnknown
+			}
+			reply, err := lxcreview.Encode(raw, receipt)
+			if err != nil {
+				return nil, lxcreview.ErrUnknown
+			}
+			result = proof{Source: "native-lxc", Action: op.Action, State: receipt.State, ObservedAtMS: receipt.ObservedAtMS}
+			return reply, nil
 		}
 		targetRevision := first.Revision
 		if action != offlinerequest.Status {

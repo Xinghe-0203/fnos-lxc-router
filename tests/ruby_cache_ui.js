@@ -21,7 +21,7 @@ function setup() {
   }))
   const report = () => ({
     scope: 'openwrt-24.10.8-ruby-cache-only',
-    indexSHA256: 'd514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a',
+    indexSHA256: 'ed5bd9e01b991092231b411ea8fabb93bdb8ba557890a087bf8296398d97da65',
     files: rows.map(({ id, size, sha256 }) => ({ id, size, sha256, state: 'matched' }))
   })
   const buttons = [], messages = [], calls = []
@@ -73,7 +73,8 @@ test('file errors and missing files displayed separately; different digest, dupl
   assert.equal(messages.at(-1)[1], true)
   for (const change of [
     (r) => r.files.pop(), (r) => { r.files[0] = r.files[1] }, (r) => { r.files[3].state = 'installed' },
-    (r) => { r.files[1].sha256 = '0'.repeat(64) }, (r) => { r.indexSHA256 = '0'.repeat(64) }
+    (r) => { r.files[1].sha256 = '0'.repeat(64) }, (r) => { r.indexSHA256 = '0'.repeat(64) },
+    (r) => { r.indexSHA256 = 'd514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a' }
   ]) {
     const r = report()
     change(r)

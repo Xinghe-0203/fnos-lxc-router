@@ -9,6 +9,7 @@ import (
 // Only the supervisor has a withdrawal adapter. The controller's isolated
 // owner must independently bind the watch and signal containment on failure.
 type controllerInputs struct {
+	catalog storage
 	acquire func(context.Context, cycleTarget) (cycleLease, error)
 	witness func(context.Context, [32]byte) (cycleWitness, error)
 	read    cycleReader
@@ -44,6 +45,13 @@ func (scope operatorScope) controller(ctx context.Context, args []string, prepar
 	in, err := prepare(ctx, start.Target, start.Round)
 	if err != nil || in.bind == nil || in.isolate == nil || in.witness == nil {
 		return
+	}
+	if in.catalog != (storage{}) {
+		if in.catalog.dir != catalog.dir || in.catalog.owner != catalog.owner ||
+			(in.catalog.transfer != nil && start.Round == [32]byte{}) {
+			return
+		}
+		catalog = in.catalog
 	}
 	c := isolatedCycle{read: in.read, attach: in.attach, acquire: in.acquire}
 	c.witness = func(ctx context.Context, nonce [32]byte) (cycleWitness, error) {

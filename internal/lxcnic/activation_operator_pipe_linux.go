@@ -25,7 +25,11 @@ func (p operatorPipe) close() {
 	p.out.Close()
 }
 
-func startController(ctx context.Context, s storage) (*exec.Cmd, operatorPipe, error) {
+func startController(ctx context.Context, s storage, pidfd *int) (*exec.Cmd, operatorPipe, error) {
+	return startLocalOperator(ctx, s, pidfd, false)
+}
+
+func startLocalOperator(ctx context.Context, s storage, pidfd *int, patch bool) (*exec.Cmd, operatorPipe, error) {
 	a, b, err := os.Pipe()
 	if err != nil {
 		return nil, operatorPipe{}, ErrPrivate
@@ -38,10 +42,19 @@ func startController(ctx context.Context, s storage) (*exec.Cmd, operatorPipe, e
 	}
 	defer d.Close()
 	parent := operatorPipe{c, b}
-	cmd := exec.CommandContext(ctx, "/proc/self/exe", controllerArg)
+	arg := controllerArg
+	if patch {
+		arg = PatchController
+	}
+	cmd := exec.CommandContext(ctx, "/proc/self/exe", arg)
 	cmd.Env = []string{}
 	cmd.Dir = s.dir
 	cmd.ExtraFiles = []*os.File{a, d}
+	if pidfd != nil {
+		// CLONE_PIDFD: the kernel attaches this handle to the actual
+		// direct child at creation, before any incoming worker packet.
+		cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: pidfd}
+	}
 	if cmd.Start() != nil {
 		parent.close()
 		return nil, operatorPipe{}, ErrPrivate

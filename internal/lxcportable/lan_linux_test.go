@@ -224,7 +224,7 @@ func TestLANRejectStaleEvidenceBeforeReceiver(t *testing.T) {
 }
 
 func TestLANRejectAuthenticCustomOrAliasedInputs(t *testing.T) {
-	for _, name := range []string{"extra-uci", "server-dhcp", "oversized", "missing-network", "missing-dhcp", "alias-file", "alias-directory", "case-alias", "link-network", "link-dhcp", "link-parent", "unsafe-config", "unsafe-file", "executable"} {
+	for _, name := range []string{"extra-uci", "server-dhcp", "oversized", "missing-network", "missing-dhcp", "alias-file", "alias-directory", "hard-alias-first", "hard-alias-last", "case-alias", "link-network", "link-dhcp", "link-parent", "unsafe-config", "unsafe-file", "executable"} {
 		t.Run(name, func(t *testing.T) {
 			x, c := lanFixture(t)
 			root := x.src.root
@@ -247,6 +247,10 @@ func TestLANRejectAuthenticCustomOrAliasedInputs(t *testing.T) {
 				must(t, os.Rename(n, n+".saved"))
 			case "missing-dhcp":
 				must(t, os.Rename(d, d+".saved"))
+			case "hard-alias-first":
+				must(t, os.Link(n, filepath.Join(root, "backup")))
+			case "hard-alias-last":
+				must(t, os.Link(d, filepath.Join(root, "usr/dhcp")))
 			case "alias-file":
 				must(t, os.Symlink("/etc/./config//network", filepath.Join(root, "backup")))
 			case "alias-directory":

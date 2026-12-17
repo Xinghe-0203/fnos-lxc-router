@@ -198,3 +198,37 @@ func TestADBInvalidOffsets(t *testing.T) {
 		t.Fatal("accepted out-of-block length")
 	}
 }
+
+func TestRuby24TerminalDescription(t *testing.T) {
+	const identity = "Package: ruby-yaml\nArchitecture: x86_64\nVersion: 3.3.14-r2\nDepends: libc, ruby, ruby-pstore, ruby-psych\n"
+	const desc = "Description:  Ruby module\n"
+	const text = " plain continuation\n \n Provides:\n \n - /usr/lib/ruby/3.3/yaml.rb \n \n"
+	read := func(control string, enabled bool) (Manifest, error) {
+		b := archive(t, item{"./control.tar.gz", archive(t, item{"./control", []byte(control)})})
+		return ipkControl(b, enabled)
+	}
+	m, err := read(identity+desc+text, true)
+	if err != nil || m.Name != "ruby-yaml" || m.Arch != "x86_64" || m.Version != "3.3.14-r2" || !slices.Equal(m.Depends, strings.Fields("libc ruby ruby-pstore ruby-psych")) {
+		t.Fatal("legitimate terminal Description changed package identity", err)
+	}
+	if _, err := read(identity+desc+text, false); err != errPlugin {
+		t.Fatal("folding reached plugin or core")
+	}
+	for name, bad := range map[string]string{
+		"orphan":             text + identity,
+		"dependency-fold":    identity + " more\n" + desc,
+		"identity-fold":      strings.Replace(identity, "Version:", " bad\nVersion:", 1) + desc,
+		"duplicate":          identity + "Package: other\n" + desc,
+		"indented-field":     identity + desc + " Version: other\n",
+		"following-field":    identity + desc + text + "Filename: other\n",
+		"second-description": identity + desc + text + desc,
+		"tab":                identity + desc + "\tline\n",
+		"carriage-return":    identity + desc + " line\r\n",
+		"nul":                identity + desc + " line\x00\n",
+		"unterminated":       identity + desc + " line",
+	} {
+		if _, err := read(bad, true); err != errPlugin {
+			t.Error("accepted", name)
+		}
+	}
+}

@@ -19,8 +19,13 @@ func (r Record) devices() devices {
 }
 
 func (r Record) config() map[string]string {
+	cfg := unprivilegedConfig()
+	cfg[ownerKey] = r.Marker()
+	return cfg
+}
+
+func unprivilegedConfig() map[string]string {
 	return map[string]string{
-		ownerKey:                     r.Marker(),
 		"boot.autostart":             "false",
 		"security.privileged":        "false",
 		"security.nesting":           "false",
@@ -214,7 +219,14 @@ func (i instance) verify(r Record, arch string) error {
 		!maps.Equal(cfg, i.Effective) || !safePrivilege(cfg["image.requirements.privileged"]) || cfg["image.type"] == "oci" {
 		return ErrPolicy
 	}
-	required := r.config()
+	return i.verifyConfig(r.config())
+}
+
+// Device and owner checks are intentionally separate for each project.
+// Both require isolated ID maps, explicit limits and known volatile keys.
+func (i instance) verifyConfig(required map[string]string) error {
+	cfg := i.Config
+	id := cfg["volatile.uuid"]
 	for key, value := range required {
 		if cfg[key] != value {
 			return ErrPolicy

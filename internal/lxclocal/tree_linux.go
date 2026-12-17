@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"unicode/utf8"
 	"unsafe"
+
+	"fnos-router/internal/lxcattrs"
+	"fnos-router/internal/lxclinks"
 )
 
 const (
@@ -44,6 +47,7 @@ type treeEntry struct {
 	ModifiedSec, ModifiedNS int64
 	Link                    string
 	Content                 [32]byte
+	UserAttrs               string `json:",omitempty"`
 }
 
 func validGuestName(s string) bool {
@@ -77,6 +81,9 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 	links := make(map[string]string)
 	release := false
 	buf := make([]byte, 128<<10)
+	var disk *os.File
+	var aliases lxclinks.Tracker
+	var attrs lxcattrs.Budget
 	var visit func(string, string, int) error
 	visit = func(path, rel string, depth int) error {
 		if ctx.Err() != nil {
@@ -93,7 +100,7 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 			return ErrOwnership
 		}
 		f, err := os.Lstat(path)
-		if err != nil || node(f).Dev != dev || f.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 || !noAttrs(path) {
+		if err != nil || node(f).Dev != dev || f.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 || f.Mode()&os.ModeSymlink != 0 && !noAttrs(path) {
 			return ErrOwnership
 		}
 		if runtime && !f.IsDir() && !(first == "run" && f.Mode()&os.ModeSymlink != 0) {
@@ -106,17 +113,25 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 		item := treeEntry{Path: rel, Mode: f.Mode(), Owner: owner, ModifiedSec: f.ModTime().Unix(), ModifiedNS: int64(f.ModTime().Nanosecond())}
 		switch {
 		case f.IsDir():
-			if err = enc.Encode(item); err != nil {
-				return ErrOwnership
-			}
 			d, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 			if err != nil {
 				return ErrOwnership
 			}
 			defer d.Close()
+			if rel == "." {
+				disk = d
+			}
 			opened, err := d.Stat()
 			if err != nil || !unchanged(f, opened) {
 				return ErrChanged
+			}
+			record, valid := lxcattrs.Read(d)
+			if !valid || record != "" && (runtime || !attrs.Add(record)) {
+				return ErrOwnership
+			}
+			item.UserAttrs = record
+			if err = enc.Encode(item); err != nil {
+				return ErrOwnership
 			}
 			names, err := d.Readdirnames(items + 1)
 			if (err != nil && err != io.EOF) || len(names) > items {
@@ -130,6 +145,9 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 				if err := visit(child, filepath.Join(rel, name), depth+1); err != nil {
 					return err
 				}
+			}
+			if rel == "." && !aliases.Complete(ctx, disk) {
+				return ErrChanged
 			}
 			after, err := os.Lstat(path)
 			if err != nil || !unchanged(f, after) || (persist && d.Sync() != nil) {
@@ -145,30 +163,48 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 			links[rel] = item.Link
 		case f.Mode().IsRegular():
 			n := f.Size()
-			if n < 0 || n > maxFile || n > remaining || f.Sys().(*syscall.Stat_t).Nlink != 1 || f.Mode()&os.ModeSticky != 0 {
+			if n < 0 || n > maxFile || n > remaining || f.Mode()&os.ModeSticky != 0 {
 				return ErrOwnership
 			}
 			remaining -= n
 			item.Size = n
-			input, err := openRaw(path)
-			if err != nil {
+			// Bind the topology into the existing seal: the first entry
+			// carries content, subsequent regular files carry its exact name.
+			// A tree without aliases retains its original seal byte for byte.
+			first, ok := aliases.Observe(ctx, disk, rel, f)
+			namesLeft -= len(first)
+			if !ok || namesLeft < 0 {
 				return ErrOwnership
 			}
-			opened, err := input.Stat()
-			if err != nil || !unchanged(f, opened) {
+			if first != "" {
+				item.Link = first
+			} else {
+				input, err := openRaw(path)
+				if err != nil {
+					return ErrOwnership
+				}
+				opened, err := input.Stat()
+				if err != nil || !unchanged(f, opened) {
+					input.Close()
+					return ErrOwnership
+				}
+				record, valid := lxcattrs.Read(input)
+				if !valid || record != "" && !attrs.Add(record) {
+					input.Close()
+					return ErrOwnership
+				}
+				item.UserAttrs = record
+				content := sha256.New()
+				got, err := io.CopyBuffer(content, io.LimitReader(contextInput{ctx, input}, n+1), buf)
+				if err == nil && persist {
+					err = input.Sync()
+				}
 				input.Close()
-				return ErrOwnership
+				if err != nil || got != n {
+					return ErrOwnership
+				}
+				copy(item.Content[:], content.Sum(nil))
 			}
-			content := sha256.New()
-			got, err := io.CopyBuffer(content, io.LimitReader(contextInput{ctx, input}, n+1), buf)
-			if err == nil && persist {
-				err = input.Sync()
-			}
-			input.Close()
-			if err != nil || got != n {
-				return ErrOwnership
-			}
-			copy(item.Content[:], content.Sum(nil))
 			if n > 0 && f.Mode()&0111 != 0 {
 				executable[rel] = true
 			}

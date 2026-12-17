@@ -28,13 +28,16 @@ var (
 type Action string
 
 const (
-	Status Action = "status" // journal for Incus; independent local readback for native LXC
-	Create Action = "create" // from an existing reservation, powered off
-	Start  Action = "start"  // bound, offline only
-	Stop   Action = "stop"   // normal shutdown only
+	Prepared Action = "prepared" // native disk readback only, never a lifecycle dispatch
+	Status   Action = "status"   // journal for Incus; independent local readback for native LXC
+	Create   Action = "create"   // from an existing reservation, powered off
+	Start    Action = "start"    // bound, offline only
+	Stop     Action = "stop"     // normal shutdown only
 )
 
-func (a Action) valid() bool { return a == Status || a == Create || a == Start || a == Stop }
+func (a Action) valid() bool {
+	return a == Prepared || a == Status || a == Create || a == Start || a == Stop
+}
 
 // Proposal is the entire v1 wire format. No IDs, paths, flags, observations,
 // credentials or approvals travel with the request. A ticket is not a secret
@@ -70,6 +73,12 @@ func (Snapshot) String() string     { return "offlinerequest.Snapshot{redacted}"
 func (s Snapshot) GoString() string { return s.String() }
 
 func (s Snapshot) allows(a Action) bool {
+	// A sealed disk has no instance, journal revision or maintenance flags.
+	// Its exact local seal is the entire subject. Never substitute this
+	// observation for an instance snapshot or manufacture a revision.
+	if a == Prepared {
+		return s.Identity != [32]byte{} && s == (Snapshot{Identity: s.Identity, State: "disk-verified"})
+	}
 	if !s.Unheld || !s.NoPending || s.Identity == [32]byte{} || s.Revision == 0 {
 		return false
 	}

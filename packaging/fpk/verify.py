@@ -9,6 +9,9 @@ import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from operator_kit import KIT, KIT_LIMIT, inspect as inspect_kit
+
 SCRIPTS = {"cmd/" + n for n in (
     "main", "install_init", "install_callback", "config_init", "config_callback",
     "upgrade_init", "upgrade_callback", "uninstall_init", "uninstall_callback",
@@ -17,7 +20,8 @@ CONFIG = {"config/privilege", "config/resource"}
 WIZARDS = {"wizard/install", "wizard/upgrade", "wizard/uninstall"}
 OUTER = SCRIPTS | CONFIG | WIZARDS | {"manifest", "ICON.PNG", "ICON_256.PNG"}
 BINARY = "server/router-manager"
-INNER = {BINARY, "ui/config", "ui/images/icon_64.png", "ui/images/icon_256.png"}
+MANUAL_COMMANDS = frozenset({"cmd/router-root-service", "cmd/router-root-ctl"})
+INNER = {BINARY, KIT, "ui/config", "ui/images/icon_64.png", "ui/images/icon_256.png"}
 
 
 def require(condition, reason):
@@ -41,13 +45,21 @@ def parent_dirs(names):
     return {str(p) for n in names for p in Path(n).parents if str(p) != "."}
 
 
-def verify_mode(name, mode, *, directory=False):
+def member_limit(name, *, manual=False):
+    if manual and name in MANUAL_COMMANDS:
+        return 32 << 20
+    if name in (KIT, "app/" + KIT):
+        return KIT_LIMIT
+    return 32 << 20 if name in (BINARY, "app/" + BINARY, "app.tgz") else 256 << 10
+
+
+def verify_mode(name, mode, *, directory=False, manual=False):
     # Enforce the same canonical modes as the helper-pair and return gates,
     # including too-restrictive modes that can break package-user access.
     require(not mode & 0o7000, f"special permission bits: {name}")
     if directory:
         require(mode == 0o755, f"unexpected directory mode: {name}")
-    elif name in SCRIPTS or name in (BINARY, "app/" + BINARY):
+    elif name in SCRIPTS or name in (BINARY, "app/" + BINARY) or (manual and name in MANUAL_COMMANDS):
         require(mode == 0o755, f"unsafe executable: {name}")
     else:
         require(mode == 0o644, f"unexpected file mode: {name}")
@@ -66,7 +78,7 @@ def verify_confirmations(wizard, fields):
                 "backup confirmation must be explicit")
 
 
-def unpack(archive, expected):
+def unpack(archive, expected, *, manual=False):
     """Validate names and modes before reading, never extract to the filesystem."""
     allowed_dirs = parent_dirs(expected)
     seen = set()
@@ -75,21 +87,23 @@ def unpack(archive, expected):
         name = member.name
         require(name not in seen, f"duplicate member: {name}")
         seen.add(name)
-        verify_mode(name, member.mode, directory=member.isdir())
+        verify_mode(name, member.mode, directory=member.isdir(), manual=manual)
         if member.isdir():
             require(name in allowed_dirs, f"unexpected directory: {name}")
             continue
         require(member.isreg() and name in expected, f"unexpected payload: {name}")
+        require(0 < member.size <= member_limit(name, manual=manual), "invalid payload size")
         result[name] = archive.extractfile(member).read()
     require(set(result) == expected, f"missing files: {expected - result.keys()}")
     return result
 
 
-def payload(path):
+def payload(path, *, manual=False):
+    outer_names = OUTER | MANUAL_COMMANDS if manual else OUTER
     require(not path.is_symlink(), "package input must not be a symbolic link")
     if path.is_dir():
         require(stat.S_IMODE(path.lstat().st_mode) == 0o700, "private stage directory required")
-        allowed = OUTER | {"app/" + n for n in INNER}
+        allowed = outer_names | {"app/" + n for n in INNER}
         directories = parent_dirs(allowed)
         files = set()
         for entry in path.rglob("*"):
@@ -101,14 +115,17 @@ def payload(path):
                 continue
             require(name in allowed and stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
                     f"unexpected stage file: {name}")
-            verify_mode(name, stat.S_IMODE(info.st_mode))
+            verify_mode(name, stat.S_IMODE(info.st_mode), manual=manual)
+            require(0 < info.st_size <= member_limit(name, manual=manual), "invalid stage size")
             files.add(name)
         require(files == allowed, f"missing stage files: {allowed - files}")
-        outer = {n: (path / n).read_bytes() for n in OUTER}
+        outer = {n: (path / n).read_bytes() for n in outer_names}
         inner = {n: (path / "app" / n).read_bytes() for n in INNER}
         return outer, inner
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= (48 if manual else 32) << 20, "invalid FPK input")
     with tarfile.open(path) as pkg:
-        outer = unpack(pkg, OUTER | {"app.tgz"})
+        outer = unpack(pkg, outer_names | {"app.tgz"}, manual=manual)
     # fnpack 1.3.4 includes config twice, and records app.tgz MD5 for format
     # compatibility. This is NOT a substitute for the SHA-256 or a signature.
     blob = outer.pop("app.tgz")
@@ -131,7 +148,7 @@ def verify_ui_config(raw):
             "admin gateway metadata mismatch")
 
 
-def verify_contents(outer, inner):
+def verify_contents(outer, inner, *, rebuilt_tools=None):
     meta = manifest(outer["manifest"])
     meta.pop("checksum", None)
     require(meta == manifest((ROOT / "src/manifest").read_bytes()), "manifest differs from source")
@@ -171,6 +188,7 @@ def verify_contents(outer, inner):
         require(outer[f"{icon}.PNG"] == inner[f"ui/images/icon_{size}.png"]
                 == (ROOT / f"assets/{icon}.png").read_bytes(), f"unexpected icon: {icon}")
     manager = inner[BINARY]
+    inspect_kit(inner[KIT], manager, rebuilt_tools)
     static = ROOT.parents[1] / "internal/panel/static"
     assets = {static / name for name in ("index.html", "style.css", "app.js")}
     assets.update(p for p in static.rglob("*") if p.suffix in (".css", ".html", ".js"))
@@ -180,12 +198,23 @@ def verify_contents(outer, inner):
                 f"missing or stale embedded UI: {source.relative_to(static)}; rebuild the Go manager")
 
 
-def verify(path, binary):
+def verify(path, binary, kit_pin=None):
     outer, inner = payload(path)
     require(inner[BINARY] == binary.read_bytes(), "binary mismatch")
+    kit_sha = hashlib.sha256(inner[KIT]).hexdigest()
+    require(kit_pin is None or kit_sha == kit_pin, "operator kit differs from build")
     verify_contents(outer, inner)
-    print("OK: manifest, lifecycle, admin gateway, exact binary with UI, no extra payload")
+    # The launcher and gateway files were compared as data, not run on fnOS.
+    # An exit status of zero is never a release decision.
+    print(json.dumps({"result": "package_structure_only",
+                      "manager_sha256": hashlib.sha256(inner[BINARY]).hexdigest(),
+                      "operator_kit_sha256": kit_sha, "operator_tools_activated": False,
+                      "signature_verified": False, "platform_accepted": False,
+                      "lifecycle_verified": False, "gateway_verified": False,
+                      "bridge_verified": False, "withdrawal_verified": False,
+                      "forwarding_verified": False, "release_authorized": False}, sort_keys=True))
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), Path(sys.argv[2]))
+    require(len(sys.argv) in (3, 4), "usage: verify.py STAGE_OR_FPK MANAGER [KIT_SHA256]")
+    verify(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

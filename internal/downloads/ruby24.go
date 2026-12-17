@@ -11,7 +11,7 @@ import (
 // Ruby24IndexSHA is the SHA-256 of the detached-signature-checked OpenWrt
 // 24.10.8 x86_64 Packages snapshot, not of any one binary. No refresh, mirror
 // or alternative dependency selection at runtime.
-const Ruby24IndexSHA = "d514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a"
+const Ruby24IndexSHA = "ed5bd9e01b991092231b411ea8fabb93bdb8ba557890a087bf8296398d97da65"
 
 // Ruby24Packages is the reviewed 24.10.8 opkg closure, in dependency order.
 // These are cache pins, not an authorization to install in iStoreOS.
@@ -23,17 +23,17 @@ func Ruby24Packages() [11]Artifact {
 			Version: version, Format: "ipk", Size: size, SHA256: sha, URL: base + name + "_" + version + "_x86_64.ipk"}
 	}
 	return [11]Artifact{
-		ipk("libruby3.3", "3.3.14-r2", 1391343, "a9a8450a9cd948728cad71662d8ac4aa00f15cf7260de9bbf1765cef5df695f2"),
-		ipk("libyaml", "0.2.5-r1", 42303, "ef81f5c420ee4dce419552229d633e9662c0706a9c01f56f5347bcef59ee93b4"),
-		ipk("ruby", "3.3.14-r2", 2549, "9b873245d9d5b3f5138c773d7979e4a772774301304ac064636fe4ae7c1fc2e5"),
-		ipk("ruby-bigdecimal", "3.3.14-r2", 43772, "33516da86b15cb4cff92334edd288fe51bd7e3aad68bcc079c9ff5166dfba09c"),
-		ipk("ruby-date", "3.3.14-r2", 64409, "8cae77180919cb23393a9fc48d667157b878e3b7e09ce118e1a4908be8fd5c9b"),
-		ipk("ruby-digest", "3.3.14-r2", 25805, "a3cee4196c9a39b8ae5c1d0b807a8d6fa90b202f1b2977150e5ddbbdc6636f03"),
-		ipk("ruby-enc", "3.3.14-r2", 10560, "6f16b8c356290b8848321a415fa8be0a3a5db830575d915624e19d1b3f2c653c"),
-		ipk("ruby-stringio", "3.3.14-r2", 13368, "ff579958ebdc64a171a77b2f7ec14d22df6083c588f7efa6307b1c7d6bcad4c0"),
-		ipk("ruby-pstore", "3.3.14-r2", 7936, "12b58e13937c665a49a11d3da88aeaeb21627522886fafec36215c491c79a95d"),
-		ipk("ruby-psych", "3.3.14-r2", 35212, "e3c7931713ae8e6525d521c30f2cbb593abf8a3a7522962e5af7511d137ff771"),
-		ipk("ruby-yaml", "3.3.14-r2", 5392, "ad2399d681134b55217c713a61da184bc0c94249bbe681192bc61fca38bd188a"),
+		ipk("libruby3.3", "3.3.14-r2", 1391228, "ca0d8fcd84bb0489217985ba6c5d18a46a0f98d898eb3f50a4828ab43888bcbe"),
+		ipk("libyaml", "0.2.5-r1", 42300, "8164014d3efa211ef4324383f5d57f6a00d01a2e7fed4b643afa17113bb72f5a"),
+		ipk("ruby", "3.3.14-r2", 2549, "01bed1190221e786392c6f618cd2f1bd9c1f69899c84610fb470e8f674d60f44"),
+		ipk("ruby-bigdecimal", "3.3.14-r2", 43782, "2a35bad76df9aafa5efea186b526ff180605eb0a00c5344c6d559ccdf7e65c28"),
+		ipk("ruby-date", "3.3.14-r2", 64408, "e403613f103141db5c4e775c75a35e7ba8cb0463cdd3ee90c284fcc09a15d475"),
+		ipk("ruby-digest", "3.3.14-r2", 25830, "e8b09be1048a6bd15de8686c0384846d639c039d5e852b4b277a89557d4e5746"),
+		ipk("ruby-enc", "3.3.14-r2", 10566, "1b6aa6c063decb1b80be10001ab0c441bafcbc58f5d43f9da43e434286388701"),
+		ipk("ruby-stringio", "3.3.14-r2", 13369, "83886b8dd2f7e6d93b24fea759ccf9b4e689bb52f9ec8d79c53b7889ddb6ff00"),
+		ipk("ruby-pstore", "3.3.14-r2", 7947, "dd5be034cfd5953254ca2f6c0f7d60722d0332f77f7890f283510efe5aa7ccc7"),
+		ipk("ruby-psych", "3.3.14-r2", 35211, "f8d85e39cc6149bc49c38047aade2bf4f76778b48044406b5f241f2881ab9a6c"),
+		ipk("ruby-yaml", "3.3.14-r2", 5390, "8ff87bd31dc4f0389fe63197a0b9235e488bc395b54fa27365643e6f0e1c0b17"),
 	}
 }
 

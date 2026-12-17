@@ -64,7 +64,7 @@ func TestLANPreviewNoWritesOrAuthentication(t *testing.T) {
 	must(t, err)
 	v, err := openVault(x.dir)
 	must(t, err)
-	must(t, run(t.Context(), "preview-lan", v, nil, nil, nil))
+	must(t, run(t.Context(), "preview-lan", v, nil, nil, nil, io.Discard))
 	if len(v.files) != 2 || v.files[0].name != ".lock" || v.files[1].name != "request.json" {
 		t.Fatal("preview accessed additional inputs")
 	}
@@ -366,7 +366,7 @@ func TestLANAnonymousStageFailureNoApproval(t *testing.T) {
 	defer v.close()
 	err = run(t.Context(), "review-lan", v, x.controller, func(n int64) transfer {
 		return fullSpool{lxcportable.Store{Dir: x.path("spool"), MaxTarBytes: n}}
-	}, time.Now)
+	}, time.Now, io.Discard)
 	if !errors.Is(err, unavailableLAN) || x.controller.receiver != 0 || x.controller.stage != 0 {
 		t.Fatal("failed stage not contained", err)
 	}

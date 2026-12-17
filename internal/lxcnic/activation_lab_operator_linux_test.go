@@ -45,7 +45,7 @@ func syntheticLab(t *testing.T, fault string) (*cycleLab, labFixture) {
 	check(t, err)
 	g := vethFixture(t).checks.bound
 	g.Owner.Target = f.target
-	a := labAssignment{p, [32]byte{31}, [32]byte{51}, g, time.Now().Add(100 * time.Second).UTC()}
+	a := labAssignment{Prepared: p, Launch: [32]byte{31}, Containment: [32]byte{51}, Generation: g, Until: time.Now().Add(100 * time.Second).UTC()}
 	fixture := labFixture{a, fault}
 	raw, err := json.Marshal(fixture)
 	check(t, err)
@@ -65,7 +65,7 @@ func testAuthenticatedController(t *testing.T, ctx context.Context, s storage, t
 		g.Assignment.Launch[0]++
 	}
 	f := cycleLabAt(t, s, target)
-	return g.Assignment.controller(ctx, fixturePins(), g.port(f, controllerInsert), target, id)
+	return g.Assignment.controller(ctx, fixturePins(), g.port(f, controllerInsert), target, id, s)
 }
 
 func (g labFixture) port(f *cycleLab, role writeRole) labPort {
@@ -92,6 +92,9 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 	check(t, err)
 	preflight := role == supervisorWithdraw
 	p := labPort{}
+	if a.Transfer != (vethOVSRef{}) {
+		p.custody = fixtureCustodyClient(filepath.Join(base, "fixture-authority"))
+	}
 	p.open = func(ctx context.Context) (net.Conn, func() (switchEndpoint, error), error) {
 		stream := &selectStream{t: t, respond: func(raw []byte) []byte {
 			if preflight {
@@ -110,7 +113,7 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 			}
 			switch {
 			case bytes.Equal(raw, insert.request):
-				if role != controllerInsert || !exists("nic/"+activationPendingName) ||
+				if role != controllerInsert || !exists(filepath.Join(filepath.Base(f.s.dir), activationPendingName)) ||
 					!exists(".fnos-lxc-supervision/.armed") || !exists("controller-bound") ||
 					!exists("supervisor-bound") || !exists("held") {
 					t.Fatal("unwatched or unowned insertion")
@@ -119,7 +122,7 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 				return frame(txReply(insert))
 			case bytes.Equal(raw, undo.request):
 				if role != supervisorWithdraw || !exists("insert") || !exists(".fnos-lxc-supervision/.withdrawal-attempted") ||
-					!exists("nic/"+activationInsertName) || !exists(".fnos-lxc-supervision/"+activationInsertName) {
+					!exists(filepath.Join(filepath.Base(f.s.dir), activationInsertName)) || !exists(".fnos-lxc-supervision/"+activationInsertName) {
 					t.Fatal("unfenced or unowned withdrawal")
 				}
 				commit("withdraw", raw)
@@ -174,8 +177,12 @@ func (g labFixture) port(f *cycleLab, role writeRole) labPort {
 		switch q.Action {
 		case labReview, labApprove:
 			d, err := f.s.lock()
-			check(t, err)
-			d.close()
+			if a.Transfer == (vethOVSRef{}) {
+				check(t, err)
+				d.close()
+			} else if d != nil || err != ErrPending {
+				t.Fatal("ordinary access accepted a native handoff", err)
+			}
 			if q.Review.Review.Target != f.target || role != supervisorWithdraw {
 				t.Fatal("wrong target")
 			}
@@ -423,7 +430,7 @@ func TestLabExpiryAndSingleBinding(t *testing.T) {
 	a.Until = time.Now().Add(10 * time.Second).UTC()
 	short := g
 	short.Assignment = a
-	in, err := a.controller(t.Context(), p, short.port(f, controllerInsert), f.target, a.id(p))
+	in, err := a.controller(t.Context(), p, short.port(f, controllerInsert), f.target, a.id(p), f.s)
 	check(t, err)
 	l, err := in.acquire(t.Context(), f.target)
 	if err != ErrLease || l.release != nil {

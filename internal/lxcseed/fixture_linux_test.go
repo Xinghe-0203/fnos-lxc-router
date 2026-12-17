@@ -93,9 +93,14 @@ func TestPinnedFixture(t *testing.T) {
 			p, err := loc.inspect(ctx, req)
 			must(t, err)
 			r := p.recipe
-			want := map[string]string{
+			legacy := map[string]string{
 				"dhcp":   "eb90f43384bb3fa242c17baf04b048493322f0976bf2ddde0aac55e444ead2d3",
 				"static": "747de08dafb3aca34d37f85400401d371b77ad56e62143b827f7d2845209c8d3",
+			}
+			// Recomputed independently from the upstream tar and four exact edits.
+			want := map[string]string{
+				"dhcp":   "ad0610ea39d00d49e18cabc1becc34a5b670ac9b8a1a213490b5b7b69be4b45a",
+				"static": "990685e80300a1709eb0eab9b844e05a513e337a86464763d5a8c22615173935",
 			}
 			if r.Fingerprint() != want[mode] {
 				t.Fatalf("recipe generation changed: %s", r.Fingerprint())
@@ -103,10 +108,11 @@ func TestPinnedFixture(t *testing.T) {
 			t.Logf("original=%s derived=%s recipe=%s", r.Original.SHA256, r.Derived.SHA256, r.Fingerprint())
 			if len(r.Fingerprint()) != 64 || r.Fingerprint() == r.SourceSHA256 ||
 				r.Original.Files != 753 || r.Original.Links != 218 || r.Original.Directories != 118 ||
-				r.Derived.Files != 754 || r.Derived.Links != 217 || r.Derived.Directories != 118 ||
+				r.Derived.Files != 754 || r.Derived.Links != 216 || r.Derived.Directories != 118 ||
 				r.Changes[0].Before.Kind != "absent" || r.Changes[0].After.Mode != 0600 ||
 				r.Changes[1].Before.Size != 1183 || r.Changes[1].After.Mode != 0600 ||
-				r.Changes[2].Before.Kind != "link" || r.Changes[2].After.Kind != "absent" {
+				r.Changes[2].Before.Kind != "link" || r.Changes[2].After.Kind != "absent" ||
+				r.Changes[3] != (Change{"etc/rc.d/S98sysntpd", Member{"link", 0777, 17, checksum([]byte("../init.d/sysntpd"))}, Member{Kind: "absent"}}) {
 				t.Fatal("incomplete receipt")
 			}
 			before, err := decode(ctx, compressed)
@@ -115,15 +121,18 @@ func TestPinnedFixture(t *testing.T) {
 			for name, n := range before {
 				if n.description() != p.tree[name].description() {
 					modifiedCount++
-					if name != dhcpPath && name != startupPath {
+					if name != dhcpPath && name != startupPath && name != ntpStartupPath {
 						t.Fatal("unexpected change", name)
 					}
 				}
 			}
-			if modifiedCount != 2 || len(p.tree) != len(before) {
+			if modifiedCount != 3 || len(p.tree) != len(before)-1 {
 				t.Fatal("unexpected edit set")
 			}
-			for _, name := range []string{"etc/rc.d/S19dnsmasq", "etc/rc.d/K85odhcpd", defaultsPath, "bin/sh", "sbin/init"} {
+			for _, name := range []string{
+				"etc/rc.d/S19dnsmasq", "etc/rc.d/K85odhcpd", defaultsPath, "bin/sh", "sbin/init",
+				"etc/init.d/sysntpd", "etc/capabilities/ntpd.json", "etc/init.d/dnsmasq", "sbin/ujail",
+			} {
 				if _, ok := p.tree[name]; !ok {
 					t.Fatal("lost member", name)
 				}
@@ -139,6 +148,9 @@ func TestPinnedFixture(t *testing.T) {
 			})
 			if got, e := loc.prepare(ctx, runtime, req, SourceSHA256); e != ErrApproval || got != (Recipe{}) || attempts != 0 {
 				t.Fatal("raw archive approved derivative")
+			}
+			if got, e := loc.prepare(ctx, runtime, req, legacy[mode]); e != ErrApproval || got != (Recipe{}) || attempts != 0 {
+				t.Fatal("v1 approval reached v2 staging")
 			}
 			if got, e := loc.prepare(ctx, runtime, req, r.Fingerprint()); e != denied || got != (Recipe{}) || attempts != 1 {
 				t.Fatal("lock failure hidden", e)
@@ -163,8 +175,10 @@ func TestPinnedFixture(t *testing.T) {
 			if !strings.Contains(dhcp, "option piodir '/tmp/odhcpd-piodir'") || !strings.Contains(dhcp, "option hostsdir '/tmp/hosts'") {
 				t.Fatal("vendor defaults missing")
 			}
-			if _, e := os.Lstat(filepath.Join(root, startupPath)); !errors.Is(e, os.ErrNotExist) {
-				t.Fatal("startup link present")
+			for _, name := range []string{startupPath, ntpStartupPath} {
+				if _, e := os.Lstat(filepath.Join(root, name)); !errors.Is(e, os.ErrNotExist) {
+					t.Fatal("startup link present", name)
+				}
 			}
 			for _, name := range []string{"etc/mtab", "etc/resolv.conf", "bin/sh", "etc/rc.d/K85odhcpd"} {
 				link, e := os.Readlink(filepath.Join(root, name))
@@ -190,7 +204,7 @@ func TestPinnedFixture(t *testing.T) {
 				return nil
 			})
 			must(t, err)
-			if count != entries {
+			if count != entries-1 {
 				t.Fatal("missing members", count)
 			}
 			after, err := os.ReadFile(seedPath(loc))
@@ -214,6 +228,10 @@ func TestPinnedFixtureRejectsUnreviewedChanges(t *testing.T) {
 		"defaults-edited":         func(tr tree) { tr[defaultsPath] = node{"file", 0755, []byte("different script")} },
 		"link-repointed":          func(tr tree) { tr[startupPath] = node{"link", 0777, []byte("../init.d/network")} },
 		"link-missing":            func(tr tree) { delete(tr, startupPath) },
+		"ntp-link-repointed":      func(tr tree) { tr[ntpStartupPath] = node{"link", 0777, []byte("../init.d/network")} },
+		"ntp-link-missing":        func(tr tree) { delete(tr, ntpStartupPath) },
+		"ntp-duplicate-start":     func(tr tree) { tr["etc/rc.d/S99sysntpd"] = tr[ntpStartupPath] },
+		"ntp-policy-changed":      func(tr tree) { tr["etc/capabilities/ntpd.json"] = node{"file", 0644, []byte("{}")} },
 		"vendor-shutdown-missing": func(tr tree) { delete(tr, "etc/rc.d/K85odhcpd") },
 		"other-bytes": func(tr tree) {
 			a := tr["bin/busybox"]

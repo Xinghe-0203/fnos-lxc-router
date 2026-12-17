@@ -13,6 +13,13 @@ import (
 // The pinned OpenWrt IPK is nested gzip/tar, not a Debian ar archive.
 // Only read the named control member. Never copy or run lifecycle scripts.
 func ipk(b []byte) (Manifest, error) {
+	return ipkControl(b, false)
+}
+
+// Only the reviewed Ruby archive bytes can opt into the final Description
+// continuations observed in the OpenWrt 24.10.8 feed. Never fold an identity,
+// dependency or other field, or treat indented text as another control key.
+func ipkControl(b []byte, multilineDescription bool) (Manifest, error) {
 	control, err := member(b, "./control.tar.gz")
 	if err != nil {
 		return Manifest{}, err
@@ -21,13 +28,25 @@ func ipk(b []byte) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
+	if bytes.ContainsAny(fields, "\x00\r\t") || !bytes.HasSuffix(fields, []byte("\n")) {
+		return Manifest{}, errPlugin
+	}
 	values := make(map[string]string)
+	inDescription := false
 	for line := range strings.Lines(string(fields)) {
-		k, v, ok := strings.Cut(strings.TrimSuffix(line, "\n"), ": ")
-		if !ok || values[k] != "" || v == "" {
+		line = strings.TrimSuffix(line, "\n")
+		if strings.HasPrefix(line, " ") {
+			if !multilineDescription || !inDescription || strings.Contains(line, ": ") {
+				return Manifest{}, errPlugin
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, ": ")
+		if !ok || !fieldValue.MatchString(k) || values[k] != "" || v == "" || multilineDescription && inDescription {
 			return Manifest{}, errPlugin
 		}
 		values[k] = v
+		inDescription = k == "Description"
 	}
 	return Manifest{
 		Name: values["Package"], Version: values["Version"], Arch: values["Architecture"],
@@ -41,7 +60,13 @@ func member(b []byte, name string) ([]byte, error) {
 		return nil, errPlugin
 	}
 	defer gz.Close()
-	tr := tar.NewReader(io.LimitReader(gz, 16<<20))
+	limit := int64(16 << 20)
+	// A reviewed core IPK can place its control archive *after* a large
+	// data.tar.gz. Never enlarge the bounds for the pinned plugin or Ruby.
+	if name == "./control.tar.gz" && len(b) > 16<<20 && len(b) <= 32<<20 {
+		limit = 33 << 20
+	}
+	tr := tar.NewReader(io.LimitReader(gz, limit))
 	for range 32 {
 		h, err := tr.Next()
 		if err != nil {

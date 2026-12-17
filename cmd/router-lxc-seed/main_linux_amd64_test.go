@@ -37,7 +37,7 @@ func newSim(t *testing.T, fault string) (*simulated, command) {
 		t: t, fault: fault, now: time.Now(), live: true, stamp: [32]byte{1}, dest: [32]byte{2},
 		req: lxcseed.Request{UIDBase: 131072, GIDBase: 262144, Network: n},
 		recipe: lxcseed.Recipe{
-			Schema: "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v1", Artifact: "openwrt-rootfs-x86-64",
+			Schema: "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v2", Artifact: "openwrt-rootfs-x86-64",
 			UIDBase: 131072, GIDBase: 262144, MAC: n.MAC, AddressMode: n.AddressMode,
 			SourceSHA256: lxcseed.SourceSHA256, Derived: lxcseed.Inventory{SHA256: strings.Repeat("a", 64)},
 		},
@@ -85,6 +85,8 @@ func newSim(t *testing.T, fault string) (*simulated, command) {
 				p.DNS[0] = "1.1.1.1"
 			case "schema":
 				p.Schema = "unknown"
+			case "legacy":
+				p.Schema = "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v1"
 			case "receiver-drift":
 				s.dest[0]++
 			case "stale-at-review":
@@ -269,6 +271,10 @@ func TestCommandIsPrepareOnly(t *testing.T) {
 			if !strings.Contains(s.log.String(), s.recipe.Fingerprint()) || !strings.Contains(s.log.String(), fmt.Sprintf("%x", s.dest)) {
 				t.Fatal("missing local review")
 			}
+			if !strings.Contains(s.log.String(), "配方 v2 不启用 sysntpd") ||
+				(verb == "prepare" && !strings.Contains(s.log.String(), "全部 4 项变化")) {
+				t.Fatal("missing v2 review notice")
+			}
 			wantWrites := 0
 			if verb == "prepare" {
 				wantWrites = 1
@@ -285,7 +291,7 @@ func TestCommandIsPrepareOnly(t *testing.T) {
 }
 
 func TestRejectionDoesNotStage(t *testing.T) {
-	for _, kind := range strings.Fields("not-foreground empty-stamp empty-receiver manifest receiver seed raw-pin uid gid mac mode address gateway dns schema receiver-drift stale-at-review output queued prompt expired lost-tty stale-input stale-request destination raw-approval unrelated-pin wrong-challenge uppercase extra-space blank yes read-error extra-answer random-short zero-token skip-lease late-dispatch before-lease wrong-digest wrong-mapping mapping-unavailable exists lease-expired lease-stale omitted-callback") {
+	for _, kind := range strings.Fields("not-foreground empty-stamp empty-receiver manifest receiver seed raw-pin uid gid mac mode address gateway dns schema legacy receiver-drift stale-at-review output queued prompt expired lost-tty stale-input stale-request destination raw-approval unrelated-pin wrong-challenge uppercase extra-space blank yes read-error extra-answer random-short zero-token skip-lease late-dispatch before-lease wrong-digest wrong-mapping mapping-unavailable exists lease-expired lease-stale omitted-callback") {
 		t.Run(kind, func(t *testing.T) {
 			s, c := newSim(t, kind)
 			err := c.run(context.Background(), []string{"prepare"})

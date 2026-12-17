@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"fnos-router/internal/lxcattrs"
 )
 
 const (
@@ -69,6 +71,8 @@ type Manifest struct {
 	TarBytes      int64  `json:"tarBytes"`
 	DataBytes     int64  `json:"dataBytes"`
 	Entries       int    `json:"entries"`
+	Hardlinks     int    `json:"hardLinks,omitempty"` // signed extension; absent on all legacy single-link archives
+	UserAttrs     int    `json:"userAttrs,omitempty"` // one charge per guest annotation, not per alias
 }
 
 // Dir is a separate, private helper scratch directory. MaxTarBytes may lower
@@ -98,7 +102,9 @@ func (m Manifest) valid(limit int64) bool {
 	return validHex(m.SourceID, 32) && validHex(m.SourceBinding, 64) && m.Revision >= 2 && m.Revision%2 == 0 && validHex(m.SHA256, 64) &&
 		(m.Arch == "amd64" || m.Arch == "arm64") && m.Arch == runtime.GOARCH &&
 		m.TarBytes > 0 && m.TarBytes <= limit && m.TarBytes%512 == 0 &&
-		m.DataBytes > 0 && m.DataBytes <= maxData && m.DataBytes < m.TarBytes && m.Entries >= 2 && m.Entries <= maxEntries
+		m.DataBytes > 0 && m.DataBytes <= maxData && m.DataBytes < m.TarBytes && m.Entries >= 2 && m.Entries <= maxEntries &&
+		m.Hardlinks >= 0 && m.Hardlinks <= m.Entries-2 &&
+		m.UserAttrs >= 0 && m.UserAttrs <= lxcattrs.MaxCount && m.UserAttrs <= (m.Entries-m.Hardlinks)*lxcattrs.MaxPerNode
 }
 
 // Unlink the private file before any payload is written. No archive-supplied
@@ -202,25 +208,35 @@ func (s Store) export(ctx context.Context, source Source, id string, key ed25519
 	return s.exportObserved(ctx, source, id, key, dst, checkMapping, policy, nil)
 }
 
-func (s Store) exportObserved(ctx context.Context, source Source, id string, key ed25519.PrivateKey, dst io.Writer, checkMapping func(Mapping) error, policy diskPolicy, lan *sourceLANCheck) (Manifest, error) {
+// MeasureStopped reads the same canonical archive as Export under the same
+// stopped-source lock. Only its size escapes; no staging, signature, archive
+// or authorization is created. The caller must still review a fresh export.
+func (s Store) MeasureStopped(ctx context.Context, source Source, id string) (int64, error) {
+	m, err := s.scanStopped(ctx, source, id, io.Discard, checkedMapping, shiftedRoot(id), nil)
+	if err != nil {
+		return 0, err
+	}
+	return m.TarBytes, nil
+}
+
+func validSource(source Source, id string) bool {
+	return (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64") && source != nil && validHex(id, 32)
+}
+
+func (s Store) scanStopped(ctx context.Context, source Source, id string, dst io.Writer, checkMapping func(Mapping) error, policy diskPolicy, recheck func(Manifest) error) (Manifest, error) {
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
-	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+	if !validSource(source, id) {
 		return Manifest{}, ErrOwner
 	}
-	if source == nil || dst == nil || !validHex(id, 32) || len(key) != ed25519.PrivateKeySize || !ed25519.NewKeyFromSeed(key.Seed()).Equal(key) {
-		return Manifest{}, ErrOwner
+	if s.limit() < 1 {
+		return Manifest{}, ErrLimit
 	}
-	tmp, err := s.spool()
-	if err != nil {
-		return Manifest{}, err
-	}
-	defer tmp.Close()
 	var m Manifest
 	var called bool
 	status := ErrOwner
-	err = source.WithStoppedIdentity(ctx, id, func(root string, identity [32]byte, revision uint64) error {
+	err := source.WithStoppedIdentity(ctx, id, func(root string, identity [32]byte, revision uint64) error {
 		prior := called
 		called = true
 		if prior || identity == [32]byte{} || revision < 2 || revision%2 != 0 {
@@ -229,11 +245,9 @@ func (s Store) exportObserved(ctx context.Context, source Source, id string, key
 		}
 		binding := sha256.Sum256(append([]byte(magic+"source\x00"+id+"\x00"), identity[:]...))
 		base := Manifest{SourceID: id, SourceBinding: hex.EncodeToString(binding[:]), Revision: revision, Arch: runtime.GOARCH}
-		m, status = writeTree(ctx, root, base, s.limit(), tmp, checkMapping, policy)
-		if status == nil && lan != nil {
-			// Validate exactly the spool bound to this stopped-source scan,
-			// before releasing the lock. Never reopen a guest or incoming path.
-			status = readTree(ctx, tmp, m, lan)
+		m, status = writeTree(ctx, root, base, s.limit(), dst, checkMapping, policy)
+		if status == nil && recheck != nil {
+			status = recheck(m)
 		}
 		return status
 	})
@@ -243,7 +257,37 @@ func (s Store) exportObserved(ctx context.Context, source Source, id string, key
 	if status != nil {
 		return Manifest{}, status
 	}
-	if !m.valid(s.limit()) || tmp.Sync() != nil {
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	if !m.valid(s.limit()) {
+		return Manifest{}, ErrTree
+	}
+	return m, nil
+}
+
+func (s Store) exportObserved(ctx context.Context, source Source, id string, key ed25519.PrivateKey, dst io.Writer, checkMapping func(Mapping) error, policy diskPolicy, observer treeWriter) (Manifest, error) {
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	if !validSource(source, id) || dst == nil || len(key) != ed25519.PrivateKeySize || !ed25519.NewKeyFromSeed(key.Seed()).Equal(key) {
+		return Manifest{}, ErrOwner
+	}
+	tmp, err := s.spool()
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer tmp.Close()
+	var recheck func(Manifest) error
+	if observer != nil {
+		// Re-read only the spool from this scan before releasing its lock.
+		recheck = func(m Manifest) error { return readTree(ctx, tmp, m, observer) }
+	}
+	m, err := s.scanStopped(ctx, source, id, tmp, checkMapping, policy, recheck)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if tmp.Sync() != nil {
 		return Manifest{}, ErrTree
 	}
 	data, err := json.Marshal(m)
@@ -284,6 +328,10 @@ func (s Store) Verify(ctx context.Context, src io.Reader, pinned ed25519.PublicK
 }
 
 func (s Store) receive(ctx context.Context, src io.Reader, pinned ed25519.PublicKey) (Manifest, *os.File, error) {
+	return s.receiveObserved(ctx, src, pinned, nil)
+}
+
+func (s Store) receiveObserved(ctx context.Context, src io.Reader, pinned ed25519.PublicKey, observer treeWriter) (Manifest, *os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, nil, err
 	}
@@ -339,7 +387,7 @@ func (s Store) receive(ctx context.Context, src io.Reader, pinned ed25519.Public
 		f.Close()
 		return Manifest{}, nil, fail(ctx, ErrBundle)
 	}
-	if err := readTree(ctx, f, m, nil); err != nil {
+	if err := readTree(ctx, f, m, observer); err != nil {
 		f.Close()
 		return Manifest{}, nil, err
 	}

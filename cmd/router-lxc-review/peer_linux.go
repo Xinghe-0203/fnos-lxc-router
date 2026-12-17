@@ -29,8 +29,25 @@ type managerRef struct {
 }
 
 func (m managerRef) proc(name string) string { return fmt.Sprintf("/proc/%d/%s", m.pid, name) }
+
+// Keep even a long supplementary-group list bounded. Only fixed kernel
+// status/stat files are read, never the environment or command line.
+func procRecord(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if len(b) > limit {
+		return nil, offlinerequest.ErrUnavailable
+	}
+	return b, err
+}
+
 func (m managerRef) born() string {
-	b, err := os.ReadFile(m.proc("stat"))
+	b, err := procRecord(m.proc("stat"))
 	if err != nil {
 		return ""
 	}
@@ -47,11 +64,18 @@ func (m managerRef) born() string {
 	}
 	return fields[19]
 }
+func (m *managerRef) pinManager() bool {
+	m.birth = m.born()
+	var err error
+	m.binary, err = os.Stat(m.proc("exe"))
+	return err == nil && m.matches()
+}
+
 func (m managerRef) matches() bool {
 	if m.pid <= 1 || m.uid == 0 || m.gid == 0 || m.birth == "" || m.birth != m.born() {
 		return false
 	}
-	status, err := os.ReadFile(m.proc("status"))
+	status, err := procRecord(m.proc("status"))
 	if err != nil || lxcreview.PackageAccount(string(status), m.uid, m.gid) != lxcreview.ReviewAccount {
 		return false
 	}
@@ -66,15 +90,21 @@ func (m managerRef) matches() bool {
 		return false
 	}
 	defer f.Close()
+	return matchesImage(f, m.binary, m.digest) && m.born() == m.birth
+}
+
+// Hash only the bounded, already-open kernel executable. Both the
+// manager and the operator diagnostic use exactly this comparison.
+func matchesImage(f *os.File, binary os.FileInfo, digest [32]byte) bool {
 	st, err := f.Stat()
 	const limit = 128 << 20
-	if err != nil || m.binary == nil || !os.SameFile(st, m.binary) || !st.Mode().IsRegular() || st.Mode()&(os.ModeSetuid|os.ModeSetgid|0022) != 0 ||
+	if err != nil || binary == nil || !os.SameFile(st, binary) || !st.Mode().IsRegular() || st.Mode()&(os.ModeSetuid|os.ModeSetgid|0022) != 0 ||
 		st.Size() <= 0 || st.Size() > limit {
 		return false
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, limit+1))
-	return err == nil && n == st.Size() && [32]byte(h.Sum(nil)) == m.digest && m.born() == m.birth
+	return err == nil && n == st.Size() && [32]byte(h.Sum(nil)) == digest
 }
 func (m managerRef) peer(c *net.UnixConn) bool {
 	u, err := lxcreview.Peer(c)

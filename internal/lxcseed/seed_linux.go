@@ -1,5 +1,5 @@
-// Package lxcseed prepares one pinned, new OpenWrt disk for a trusted
-// local native helper. It has no download, create, start or network operation.
+// Package lxcseed verifies pinned local inputs for a new native LXC disk.
+// It has no download, create, start or network operation.
 package lxcseed
 
 import (
@@ -28,7 +28,7 @@ const (
 	compressedSize = 4828527
 	tarSize        = 12820480
 	modified       = 1792273538 // all members in the reviewed tar have this mtime
-	schema         = "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v1"
+	schema         = "fnos-router/lxcseed/openwrt-25.12.6-x86-64/v2"
 )
 
 var (
@@ -71,8 +71,9 @@ type Inventory struct {
 	SHA256                               string
 }
 
-// Recipe includes every input, both semantic inventories and all three
-// deliberate deltas. It is sensitive (local network details); do not log it.
+// Recipe binds both inventories and four individual changes. iStore profiles
+// also bind a separate isolation strategy and signer identities.
+// It is sensitive (local network details); do not log it.
 // The native seal separately binds the actual inode and on-disk result.
 type Recipe struct {
 	Schema, Artifact, SourceSHA256, TarSHA256 string
@@ -82,7 +83,8 @@ type Recipe struct {
 	MAC, AddressMode, Address, Gateway        string
 	DNS                                       [3]string
 	Original, Derived                         Inventory
-	Changes                                   [3]Change
+	Changes                                   [4]Change
+	IStore                                    IStoreReview `json:",omitzero"`
 }
 
 func checksum(data []byte) string {
@@ -94,7 +96,11 @@ func checksum(data []byte) string {
 // the upstream SHA-256. JSON field order and inventory ordering are versioned.
 // It is NOT a signature or authority to act.
 func (r Recipe) Fingerprint() string {
-	if r.Schema != schema || r.Derived.SHA256 == "" {
+	if r.Schema == IStoreSchema {
+		if !r.validIStore() {
+			return ""
+		}
+	} else if r.Schema != schema || r.Derived.SHA256 == "" || r.IStore != (IStoreReview{}) {
 		return ""
 	}
 	data, err := json.Marshal(r)

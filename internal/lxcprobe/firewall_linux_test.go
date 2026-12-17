@@ -141,3 +141,38 @@ func TestFirewall4FPKPlanRepeatsPrerequisites(t *testing.T) {
 		t.Fatal(plan, err)
 	}
 }
+
+func TestFirewall4OptionalDiagnostics(t *testing.T) {
+	for _, d := range []struct{ id, symbol string }{
+		{"inet_diag", "CONFIG_INET_DIAG"}, {"tcp_diag", "CONFIG_INET_TCP_DIAG"},
+		{"udp_diag", "CONFIG_INET_UDP_DIAG"}, {"raw_diag", "CONFIG_INET_RAW_DIAG"},
+	} {
+		t.Run(d.id, func(t *testing.T) {
+			for _, tc := range []struct{ config, row, want string }{
+				{d.symbol + "=y", "", available},
+				{d.symbol + "=m", d.id + " 2000 0 - Live 0x123\n", available},
+				{d.symbol + "=m", d.id + " 2000 0 - Loading 0x123\n", unknown},
+				{d.symbol + "=m", d.id + "_extra 2000 0 - Live 0x123\n", unknown},
+				{d.symbol + "=m", "", unknown},
+				{"", d.id + " 2000 0 - Live 0x123\n", unknown},
+				{d.symbol + "_DESTROY=y", "", unknown},
+				{"# " + d.symbol + " is not set", "", missing},
+				{d.symbol + "=y\n# " + d.symbol + " is not set", "", unknown},
+			} {
+				s, f := fixture(t)
+				f["proc/config.gz"] = gz(activeFixture + tc.config + "\n")
+				f["proc/modules"].Data = append(f["proc/modules"].Data, []byte(tc.row)...)
+				r := s.forFPK().Preflight(t.Context())
+				check(t, r, d.id, tc.want)
+				if !r.Ready {
+					t.Fatalf("optional diagnostics changed readiness: %v", tc)
+				}
+				for _, c := range r.Checks {
+					if c.ID == d.id && (!c.Optional || c.OK != (c.Status == available)) {
+						t.Fatal(c)
+					}
+				}
+			}
+		})
+	}
+}

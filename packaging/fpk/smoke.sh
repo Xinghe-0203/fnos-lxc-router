@@ -21,6 +21,14 @@ else
     tar xzf app.tgz -C "$TRIM_APPDEST"
 fi
 trap 'cmd/main stop >/dev/null 2>&1 || :; rm -rf -- "$temp"' EXIT
+# The application center must not install any operator executable.
+kit="$TRIM_APPDEST/server/operator-kit.tar"
+assert_inert() {
+    [[ -s $kit && ! -x $kit && ! -L $kit ]]
+    [[ $(find "$TRIM_APPDEST/server" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) == $'operator-kit.tar\nrouter-manager' ]]
+}
+assert_inert
+kit_pin=$(sha256sum -- "$kit")
 expect() {
     local rc=0 expected=$1
     shift
@@ -148,7 +156,12 @@ expect 1 cmd/main typo
     for attempt in 1 2; do
         expect 1 cmd/main start
         launch=$(<"$state/lifecycle")
-        [[ $launch == "launch "* && $launch != "$previous" && $(<"$state/stop.ack") == "unserved ${launch#launch }" ]]
+        if [[ $launch != "launch "* || $launch == "$previous" || ! -f "$state/stop.ack" ||
+              $(<"$state/stop.ack") != "unserved ${launch#launch }" ]]; then
+            printf 'invalid or missing unserved receipt in synthetic startup attempt %s
+' "$attempt" >&2
+            exit 1
+        fi
         previous=$launch
         expect 1 cmd/main stop
         TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_0_1_8=UPDATE-0.1.8 expect 1 cmd/upgrade_init
@@ -264,6 +277,8 @@ TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_0_1_8=REMOVE-0.1.8 cmd/uninstall
 cmd/uninstall_callback
 [[ $(<"$TRIM_PKGVAR/keep.me") == test && $(<"$keyfile") == "$key" ]]
 if grep -Fq "$key" "$TRIM_TEMP_LOGFILE"; then echo "secret leak" >&2; exit 1; fi
+assert_inert
+[[ $(sha256sum -- "$kit") == "$kit_pin" ]]
 echo 'OK: lifecycle guardrails, key setup, stale PID, upgrade/uninstall hooks (no OS cleanup)'
 if [[ ${2:-} == --offline ]]; then
     echo 'SKIP: no live Unix socket lifecycle checks requested'
@@ -291,4 +306,6 @@ cmd/main stop
 cmd/main stop
 expect 3 cmd/main status
 [[ ! -e "$TRIM_APPDEST/app.sock" && $(<"$keyfile") == "$key" ]]
+assert_inert
+[[ $(sha256sum -- "$kit") == "$kit_pin" ]]
 echo 'OK: Unix socket, simulated admin gateway, API key, start/restart/stop'

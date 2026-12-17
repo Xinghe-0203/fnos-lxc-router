@@ -28,11 +28,15 @@ type manifest struct {
 }
 
 func parseManifest(data []byte) (Request, error) {
+	return parseSourceManifest(data, SourceSHA256)
+}
+
+func parseSourceManifest(data []byte, expected string) (Request, error) {
 	if len(data) == 0 || len(data) > manifestLimit {
 		return Request{}, ErrRequest
 	}
 	var m manifest
-	if json.Unmarshal(data, &m) != nil || m.Version != 1 || m.SourceSHA256 != SourceSHA256 {
+	if json.Unmarshal(data, &m) != nil || m.Version != 1 || m.SourceSHA256 != expected {
 		return Request{}, ErrRequest
 	}
 	canonical, e := json.Marshal(m)

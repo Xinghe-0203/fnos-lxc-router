@@ -208,7 +208,8 @@ func (x *fixture) allow() {
 	b := x.read(ticket + ".review")
 	x.write(ticket+".allow", []byte("APPROVE "+x.req.Action+" "+sum(b)+"\n"))
 }
-func (x *fixture) do(verb string) error {
+func (x *fixture) do(verb string) error { return x.runTo(verb, io.Discard) }
+func (x *fixture) runTo(verb string, output io.Writer) error {
 	v, err := openVault(x.dir)
 	if err != nil {
 		return err
@@ -220,7 +221,7 @@ func (x *fixture) do(verb string) error {
 			return s
 		}
 		return model{s, x}
-	}, func() time.Time { return x.now })
+	}, func() time.Time { return x.now }, output)
 }
 func base(t *testing.T, action string, lan ...[2]string) *fixture {
 	t.Helper()

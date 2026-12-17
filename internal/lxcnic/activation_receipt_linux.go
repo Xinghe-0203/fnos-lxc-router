@@ -35,9 +35,12 @@ func (d *lockedDir) verifyInsertion(h activationEnvelope) bool {
 	if !d.inserted || d.readJSON(activationInsertName, &e) != nil {
 		return false
 	}
+	return (d.insertDigest == [32]byte{} || e.Digest == d.insertDigest) && e.matchesIntent(h)
+}
+
+func (e insertEnvelope) matchesIntent(h activationEnvelope) bool {
 	r := e.Record
-	if r.Schema != insertSchema || r.Hold != h.Digest || r.Watch == [32]byte{} ||
-		e.Digest != digest(r) || (d.insertDigest != [32]byte{} && e.Digest != d.insertDigest) {
+	if r.Schema != insertSchema || r.Hold != h.Digest || r.Watch == [32]byte{} || e.Digest != digest(r) {
 		return false
 	}
 	tx, err := h.Pending.Intent.attach()

@@ -244,12 +244,17 @@
                 <h2><svg aria-hidden="true"><use href="#lock" /></svg>原生 LXC · 单次核对</h2>
                 <button type="button" class="quiet" id="review-check" disabled>检查本机窗口</button>
               </div>
-              <p class="caption">网页没有 root 权限。每次由本机 root 管理员核对一台离线容器，不应用网络计划，也不接入 OVS。票号从本机预检开始不足 60 秒有效。</p>
+              <p class="caption">网页不能选择目标或直接控制容器。每次由本机 root 管理员指定待用盘或断网实例和动作，票号从本机预检开始不足 60 秒有效。关闭页面不会撤销受理中的操作，不会接入 OVS。</p>
               <p id="review-status" role="status" aria-live="polite"></p>
+              <div id="review-recovery" class="row" hidden>
+                <button type="button" class="quiet" id="review-read" disabled>只读查询回执</button>
+                <button type="button" class="quiet" id="review-finish" disabled>已在本机核实，结束查询</button>
+              </div>
               <form id="review-form" class="fields" autocomplete="off" hidden>
                 <label>本机指定的动作
                   <select id="review-action" required>
                     <option value="">请选择</option>
+                    <option value="prepared">核实待用盘</option>
                     <option value="status">核实状态</option>
                     <option value="create">关机创建</option>
                     <option value="start">断网启动</option>
@@ -352,9 +357,14 @@
               <article class="pane">
                 <div class="row">
                   <h2><svg aria-hidden="true"><use href="#checklist" /></svg>LXC 换机核对单</h2>
-                  <span class="badge wait">只读 · 暂不支持迁移</span>
+                  <span class="badge wait">只读 · 不在网页迁移</span>
                 </div>
                 <p id="move-scope"></p>
+                <div id="move-recheck" hidden>
+                  <h3>已在目标机准备好根盘？</h3>
+                  <p>新装或冷恢复后、创建实例前，请管理员在目标机独立终端发起 prepared 核对。在「实例与网络」选择「核实待用盘」，只填一次性票号。不要粘贴磁盘标识、摘要或密钥。</p>
+                  <button type="button" class="link" data-target="network">前往单次核对<svg aria-hidden="true"><use href="#arrow" /></svg></button>
+                </div>
                 <div class="move-grid">
                   <section>
                     <div class="row">

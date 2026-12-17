@@ -45,7 +45,7 @@ func TestEngineControllerChild(t *testing.T) {
 	if filepath.Base(dir) != "nic" || !in.Target.valid() {
 		t.Fatal("invalid private catalog")
 	}
-	f := cycleLabAt(t, storage{dir, uint32(os.Geteuid())}, in.Target)
+	f := cycleLabAt(t, storage{dir: dir, owner: uint32(os.Geteuid())}, in.Target)
 	original := f.c
 	f.c.review = func(ctx context.Context, r cycleReview) (cycleConsent, error) {
 		expected, err := original.review(ctx, r)
@@ -106,7 +106,7 @@ func TestEngineControllerChild(t *testing.T) {
 // acknowledgements remain synthetic. OVS executes the actual CAS and SELECT
 // arrays and generates every UUID/version; neither process guesses a row.
 func TestOVSDBControllerLoss(t *testing.T) {
-	for _, fault := range []string{"abrupt", "before-pin", "no-local", "no-ack", "no-device", "owner-changed", "stale-cas", "lost-reply", "no-remove-ack", "peer-before-send", "peer-after-send", "replaced-receipt", "replaced-fence", "replaced-after-commit"} {
+	for _, fault := range []string{"abrupt", "delayed", "reload-drift", "before-pin", "no-local", "no-ack", "no-device", "owner-changed", "stale-cas", "lost-reply", "no-remove-ack", "peer-before-send", "peer-after-send", "replaced-receipt", "replaced-fence", "replaced-after-commit"} {
 		t.Run(fault, func(t *testing.T) { runMemoryLoss(t, fault) })
 	}
 }
@@ -191,7 +191,7 @@ func runMemoryLoss(t *testing.T, fault string) {
 		req, err := strictActivationObject(q)
 		check(t, err)
 		id, _ := req["id"].(string)
-		expect, err := (cycleSelection{i, cutBefore, ownedRows{}, id}).encode()
+		expect, err := (cycleSelection{i, cutBefore, ownedRows{}, id, nil}).encode()
 		check(t, err)
 		if !bytes.Equal(q, expect) || lastID == id {
 			t.Fatal("unexpected controller read")
@@ -239,7 +239,7 @@ func runMemoryLoss(t *testing.T, fault string) {
 			return nil
 		}
 		for _, cut := range []cycleCut{cutInserted, cutRemoved} {
-			selectBytes, err := (cycleSelection{i, cut, rows, header.ID}).encode()
+			selectBytes, err := (cycleSelection{i, cut, rows, header.ID, nil}).encode()
 			if err == nil && bytes.Equal(selectBytes, raw) {
 				return rpc(raw, false)
 			}
@@ -332,10 +332,11 @@ func runMemoryLoss(t *testing.T, fault string) {
 	reply := db(insert)
 	rows, err = tx.result(reply)
 	check(t, err)
-	if fault != "no-ack" {
+	late := fault == "delayed" || fault == "reload-drift"
+	if fault != "no-ack" && !late {
 		transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 42}))
 	}
-	if fault != "no-device" {
+	if fault != "no-device" && !late {
 		transact(engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
 	}
 	if fault == "owner-changed" {
@@ -364,7 +365,24 @@ wait:
 		case q := <-requests:
 			if !q.write {
 				reads++
-				q.result <- db(q.wire)
+				raw := db(q.wire)
+				// OVSDB has committed. Independently advance the simulated
+				// daemon only after sampling the old cur_cfg and empty columns.
+				if late {
+					switch reads {
+					case 1:
+						transact(engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
+						if fault == "reload-drift" {
+							transact(engineUpdate("Port", rows.Port, ovsOp{"tag": 89}))
+							transact(engineUpdate("Port", rows.Port, ovsOp{"tag": 88}))
+						}
+					case 2:
+						transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 42}))
+					case 4:
+						transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 43}))
+					}
+				}
+				q.result <- raw
 				continue
 			}
 			writes++
@@ -393,7 +411,7 @@ wait:
 				if !bytes.Contains(out, []byte("timed out")) {
 					t.Fatalf("stale mutation not refused: %s", out)
 				}
-			} else if fault != "no-remove-ack" {
+			} else if fault != "no-remove-ack" && !late {
 				transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": 43}))
 			}
 			if fault == "replaced-after-commit" {
@@ -410,7 +428,15 @@ wait:
 		t.Fatal("fault injection did not run exactly as requested")
 	}
 	switch fault {
-	case "abrupt", "no-remove-ack", "replaced-after-commit":
+	case "delayed":
+		wantWrites, wantReads, wantCount = 1, 5, 2
+	case "reload-drift":
+		wantReads = 2
+	case "no-ack":
+		wantReads = maxReadyReads
+	case "no-remove-ack":
+		wantWrites, wantReads, wantCount = 1, 1+maxReadyReads, 2
+	case "abrupt", "replaced-after-commit":
 		wantWrites, wantReads, wantCount = 1, 2, 2
 	case "lost-reply", "peer-after-send":
 		wantWrites, wantCount = 1, 2
@@ -419,7 +445,7 @@ wait:
 	case "before-pin", "no-local", "replaced-receipt":
 		wantReads = 0
 	}
-	if writes != wantWrites || submitted.Load() != (writes != 0) || reads != wantReads || (proof != [32]byte{}) != (fault == "abrupt") {
+	if writes != wantWrites || submitted.Load() != (writes != 0) || reads != wantReads || (proof != [32]byte{}) != (fault == "abrupt" || fault == "delayed") {
 		t.Fatal("unexpected supervisor outcome", writes, reads, proof != [32]byte{}, "fenced", g.fence != [32]byte{})
 	}
 	checkActivationReport(t, m.store, plan.Hold.Digest)
@@ -439,6 +465,16 @@ wait:
 		!wantFence && !os.IsNotExist(err) {
 		t.Fatal("unexpected dispatch fence", err)
 	}
+	wantJournal := OVSMatchingCopies
+	switch {
+	case fault == "before-pin":
+		wantJournal = OVSIntentOnly
+	case fault == "no-local":
+		wantJournal = OVSSupervisorCopy
+	case wantFence:
+		wantJournal = OVSWithdrawalMarker
+	}
+	checkHoldObservation(t, m.store, approval, OVSArchiveRef{}, wantJournal)
 	if _, err := g.ordinary(ctx, event.Bound, withdrawalProposal{}); err != ErrPending {
 		t.Fatal("late retry authorized")
 	}

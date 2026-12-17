@@ -14,6 +14,7 @@ from unittest import mock
 FPK = Path(__file__).resolve().parents[1] / "packaging/fpk"
 sys.path.insert(0, str(FPK))
 import compare_return as gate
+import operator_kit as kit
 from verify import BINARY, CONFIG, INNER, OUTER, SCRIPTS
 
 
@@ -57,6 +58,9 @@ class ReturnTests(unittest.TestCase):
         self.app = {BINARY: self.manager, "ui/config": (FPK / "src/app/ui/config").read_bytes(),
                     "ui/images/icon_64.png": self.outer["ICON.PNG"],
                     "ui/images/icon_256.png": self.outer["ICON_256.PNG"]}
+        self.tools = {name: name.encode() for name in kit.TOOLS}
+        self.binaries = {"router-manager": self.manager, **self.tools}
+        self.app[kit.KIT] = kit.encode(self.manager, self.tools)
         self.assertEqual(set(self.app), INNER)
         self.handoff.write_bytes(tar({**self.outer, **{"app/" + k: v for k, v in self.app.items()}},
                                      handoff=True))
@@ -103,6 +107,32 @@ class ReturnTests(unittest.TestCase):
             self.assertIs(report[key], False)
         self.assertEqual(report["package_sha256"], gate.digest(self.package.read_bytes()))
         self.assertEqual(set(self.work.iterdir()), {self.package, self.handoff})
+
+    def test_static_verifier_reports_structure_not_runtime_acceptance(self):
+        # Use a disposable non-executable fixture to prove the CLI does
+        # not claim the gateway was started or lifecycle hooks exercised.
+        stage = self.work / "stage"
+        stage.mkdir(mode=0o700)
+        for name, data in gate.files(self.handoff.read_bytes(), gate.HANDOFF, handoff=True).items():
+            item = stage / name
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_bytes(data)
+            item.chmod(0o755 if name in SCRIPTS or name == "app/" + BINARY else 0o644)
+        for item in stage.rglob("*"):
+            if item.is_dir():
+                item.chmod(0o755)
+        result = subprocess.run([sys.executable, "-IB", str(FPK / "verify.py"), str(stage),
+                                 str(stage / "app" / BINARY)], cwd=self.work, timeout=10,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["result"], "package_structure_only")
+        self.assertEqual(report["manager_sha256"], gate.digest(self.manager))
+        self.assertEqual(report["operator_kit_sha256"], gate.digest(self.app[kit.KIT]))
+        self.assertIs(report["operator_tools_activated"], False)
+        for key in ("signature_verified", "platform_accepted", "lifecycle_verified", "gateway_verified",
+                    "bridge_verified", "withdrawal_verified", "forwarding_verified", "release_authorized"):
+            self.assertIs(report[key], False)
 
     def test_four_independent_pins(self):
         self.pack()

@@ -14,6 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"fnos-router/internal/lxcattrs"
+	"fnos-router/internal/lxclinks"
 )
 
 const (
@@ -26,28 +29,15 @@ func procfd(f *os.File) string { return "/proc/self/fd/" + strconv.FormatUint(ui
 // Bind mounts can share st_dev. Require a positive, equal mount ID for every
 // descriptor as well, including the rootfs directory versus its parent.
 func mountID(f *os.File) (uint64, error) {
-	info, err := os.Open("/proc/self/fdinfo/" + strconv.FormatUint(uint64(f.Fd()), 10))
-	if err != nil {
+	id, ok := lxclinks.MountID(f)
+	if !ok {
 		return 0, ErrTree
 	}
-	defer info.Close()
-	b, err := io.ReadAll(io.LimitReader(info, 4097))
-	if err != nil || len(b) > 4096 {
-		return 0, ErrTree
-	}
-	for line := range strings.SplitSeq(string(b), "\n") {
-		if val, ok := strings.CutPrefix(line, "mnt_id:"); ok {
-			n, err := strconv.ParseUint(strings.TrimSpace(val), 10, 64)
-			if err == nil && n > 0 {
-				return n, nil
-			}
-		}
-	}
-	return 0, ErrTree
+	return id, nil
 }
 
-// Refuse ACL, capability, overlay and user xattrs instead of silently losing
-// them. Linux llistxattr does not follow a guest symlink.
+// Host directories, brand-new staging and symlinks accept no attributes.
+// Linux llistxattr does not follow a guest symlink.
 func noAttrs(p string) bool {
 	b, err := syscall.BytePtrFromString(p)
 	if err != nil {
@@ -149,7 +139,7 @@ func diskRoot(root string, policy diskPolicy) (*os.File, uint64, error) {
 	actual, err := mountID(f)
 	st, statErr := f.Stat()
 	if err != nil || actual != mount || statErr != nil || st.Sys().(*syscall.Stat_t).Dev != pi.Sys().(*syscall.Stat_t).Dev ||
-		!localFS(f) || !noAttrs(procfd(f)+"/.") {
+		!localFS(f) {
 		f.Close()
 		return nil, 0, ErrTree
 	}
@@ -171,6 +161,8 @@ func unchanged(before, after os.FileInfo) bool {
 type scanner struct {
 	ctx            context.Context
 	tree           inventory
+	root           *os.File
+	links          lxclinks.Tracker
 	mapping        Mapping
 	mount, device  uint64
 	writer         *tar.Writer
@@ -195,9 +187,12 @@ func writeTree(ctx context.Context, root string, base Manifest, limit int64, dst
 	hash := sha256.New()
 	w := &sink{ctx, io.MultiWriter(dst, hash), limit}
 	tw := tar.NewWriter(w)
-	scan := scanner{ctx: ctx, mapping: mapping, mount: mount, device: uint64(stat.Dev), writer: tw}
-	if err := scan.visit(f, root, ".", st); err != nil {
+	scan := scanner{ctx: ctx, root: f, mapping: mapping, mount: mount, device: uint64(stat.Dev), writer: tw}
+	if err := scan.visit(f, root, ".", st, ""); err != nil {
 		return Manifest{}, err
+	}
+	if !scan.links.Complete(ctx, f) {
+		return Manifest{}, fail(ctx, ErrTree)
 	}
 	if err := scan.tree.complete(ctx); err != nil {
 		return Manifest{}, err
@@ -208,13 +203,15 @@ func writeTree(ctx context.Context, root string, base Manifest, limit int64, dst
 	base.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	base.TarBytes = limit - w.left
 	base.Entries = len(scan.tree.nodes)
+	base.Hardlinks = scan.tree.hardlinks
+	base.UserAttrs = scan.tree.attrs.Count
 	base.DataBytes = scan.tree.bytes
 	return base, nil
 }
 
 // f is a directory/regular file reopened by pinned FD, or an O_PATH descriptor
-// for the symlink itself. Disk names are always relative to a pinned parent.
-func (s *scanner) visit(f *os.File, disk, name string, before os.FileInfo) error {
+// for a symlink or alias. Disk names are always relative to a pinned parent.
+func (s *scanner) visit(f *os.File, disk, name string, before os.FileInfo, hardTarget string) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -229,7 +226,10 @@ func (s *scanner) visit(f *os.File, disk, name string, before os.FileInfo) error
 	switch {
 	case before.IsDir():
 		kind = tar.TypeDir
-	case before.Mode().IsRegular() && st.Nlink == 1:
+	case before.Mode().IsRegular() && hardTarget != "":
+		kind = tar.TypeLink
+		link = hardTarget
+	case before.Mode().IsRegular():
 		kind = tar.TypeReg
 		size = before.Size()
 	case before.Mode()&os.ModeSymlink != 0 && st.Nlink == 1:
@@ -243,6 +243,17 @@ func (s *scanner) visit(f *os.File, disk, name string, before os.FileInfo) error
 		return ErrTree
 	}
 	h := entry(name, kind, size, mode, int(st.Uid-s.mapping.UIDBase), int(st.Gid-s.mapping.GIDBase), before.ModTime(), link)
+	// The first data member carries all metadata for a closed hard-link
+	// group. Its aliases are O_PATH handles, not separately writable inodes.
+	if kind == tar.TypeReg || kind == tar.TypeDir {
+		record, ok := lxcattrs.Read(f)
+		if !ok {
+			return ErrTree
+		}
+		if record != "" {
+			h.PAXRecords = map[string]string{lxcattrs.PAXKey: record}
+		}
+	}
 	if err := s.tree.observe(h); err != nil {
 		return err
 	}
@@ -309,12 +320,22 @@ func (s *scanner) walk(dir *os.File, name string) error {
 		pinned := os.NewFile(uintptr(fd), "pinned-entry")
 		st, err := pinned.Stat()
 		mount, merr := mountID(pinned)
-		if err != nil || merr != nil || mount != s.mount || uint64(st.Sys().(*syscall.Stat_t).Dev) != s.device || !noAttrs(disk) {
+		if err != nil || merr != nil || mount != s.mount || uint64(st.Sys().(*syscall.Stat_t).Dev) != s.device ||
+			st.Mode()&os.ModeSymlink != 0 && !noAttrs(disk) {
 			pinned.Close()
 			return ErrTree
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			err = s.visit(pinned, disk, child, st)
+		var hardTarget string
+		if st.Mode().IsRegular() {
+			var ok bool
+			hardTarget, ok = s.links.Observe(s.ctx, s.root, child, st)
+			if !ok {
+				pinned.Close()
+				return fail(s.ctx, ErrTree)
+			}
+		}
+		if st.Mode()&os.ModeSymlink != 0 || hardTarget != "" {
+			err = s.visit(pinned, disk, child, st, hardTarget)
 			pinned.Close()
 		} else {
 			if !st.IsDir() && !st.Mode().IsRegular() {
@@ -335,7 +356,7 @@ func (s *scanner) walk(dir *os.File, name string) error {
 				f.Close()
 				return ErrTree
 			}
-			err = s.visit(f, disk, child, st)
+			err = s.visit(f, disk, child, st, "")
 			f.Close()
 		}
 		runtime.KeepAlive(dir)

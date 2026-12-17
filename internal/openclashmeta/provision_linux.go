@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -12,7 +13,8 @@ import (
 )
 
 // The control boundary in this file is local and synchronous. No manager,
-// HTTP client, command-line tool or FPK service obtains this capability.
+// HTTP client or FPK service obtains this capability. The isolated console
+// command requires a fresh independent local grant and explicit consent.
 var (
 	ErrDeclined    = errors.New("未获得本机独立确认，或离线来宾的归属、状态、信任条件已变化")
 	ErrUnconfirmed = errors.New("来宾事务结果未确认，请人工核对记录，不自动重试")
@@ -58,6 +60,7 @@ func (Read) MarshalJSON() ([]byte, error) { return nil, ErrDeclined }
 type Resolution struct {
 	Read
 	Packages                                          [13]IPK
+	RubyFeed, AddonFeed                               NativeFeed24
 	NativeSignatures, ExactTransaction, CompatibleABI bool
 }
 type Review struct {
@@ -89,7 +92,7 @@ type Receipt struct {
 // ApplyOpkg may perform one guest-only transaction, never shell out on fnOS.
 // Readback is a new independent read, not the package operation response.
 // Commit must durably record the exact receipt before clearing pending.
-// All functions honor cancellation. No default implementation is supplied.
+// All functions honor cancellation. See console24 for the local controller.
 type Local struct {
 	Probe   func(context.Context, Release) (Resolution, error)
 	Confirm func(context.Context, Review) (Consent, error)
@@ -136,7 +139,14 @@ func records(p releasePolicy, r Read) (map[string]string, bool) {
 	if !r.matches(p) {
 		return nil, false
 	}
-	_, err := parseFiles(map[string][]byte{releasePath: []byte(r.ReleaseFile), opkgDB: []byte(r.OpkgStatus)}, p.guest)
+	var requested map[string]IPK
+	if r.Pending != [16]byte{} && !r.HasNoCore && r.CoreHash == p.release.CoreExecutableSHA256 {
+		requested = make(map[string]IPK, len(p.release.Packages))
+		for _, pkg := range p.release.Packages {
+			requested[pkg.Name] = pkg
+		}
+	}
+	_, err := parseReceiptFiles(map[string][]byte{releasePath: []byte(r.ReleaseFile), opkgDB: []byte(r.OpkgStatus)}, p.guest, requested)
 	if err != nil {
 		return nil, false
 	}
@@ -152,7 +162,7 @@ func records(p releasePolicy, r Read) (map[string]string, bool) {
 	return m, true
 }
 
-func (r Resolution) before(p releasePolicy) (map[string]string, bool) {
+func (r Resolution) before(p releasePolicy, media Payload) (map[string]string, bool) {
 	if !r.matches(p) || !r.NativeSignatures || !r.ExactTransaction || !r.CompatibleABI ||
 		r.Packages != p.release.Packages || r.Pending != [16]byte{} || r.Revision == ^uint64(0) ||
 		!r.HasNoCore || r.CoreHash != "" || sum([]byte(r.OpkgStatus)) != p.release.InitialDBSHA256 {
@@ -164,6 +174,21 @@ func (r Resolution) before(p releasePolicy) (map[string]string, bool) {
 	}
 	for _, pkg := range r.Packages {
 		if m[pkg.Name] != "" {
+			return nil, false
+		}
+	}
+	if !r.RubyFeed.verified(p.release.IndexSHA256, p.rubyKeySHA, r.KeySHA256) ||
+		!r.AddonFeed.verified(p.release.AddonIndexSHA256, p.release.AddonKeySHA256, r.KeySHA256) {
+		return nil, false
+	}
+	available := maps.Clone(m)
+	for _, group := range []struct {
+		feed                             NativeFeed24
+		start, end, otherStart, otherEnd int
+	}{{r.RubyFeed, 0, 11, 11, 13}, {r.AddonFeed, 11, 13, 0, 11}} {
+		selected := r.Packages[group.start:group.end]
+		deps, ok := signedDependencies(group.feed.Packages, selected, r.Packages[group.otherStart:group.otherEnd])
+		if !ok || !matchIPKs(selected, deps, available, media.data[group.start:group.end]) {
 			return nil, false
 		}
 	}
@@ -187,7 +212,7 @@ func installed(p releasePolicy, before map[string]string, want Pending, r Read) 
 		rec := "\n" + m[pkg.Name] + "\n"
 		if !strings.Contains(rec, "\nVersion: "+pkg.Version+"\n") ||
 			!strings.Contains(rec, "\nArchitecture: "+pkg.Arch+"\n") ||
-			!strings.Contains(rec, "\nStatus: install ok installed\n") {
+			(!strings.Contains(rec, "\nStatus: install ok installed\n") && !strings.Contains(rec, "\nStatus: install user installed\n")) {
 			return false
 		}
 	}
@@ -219,7 +244,7 @@ func provision(ctx context.Context, p releasePolicy, sigs Approvals, source func
 		return true
 	}
 	result, err := local.Probe(review, p.release)
-	before, ok := result.before(p)
+	before, ok := result.before(p, payload)
 	if err != nil || !ok || !fresh() {
 		return Receipt{}, ErrDeclined
 	}

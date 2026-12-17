@@ -1,5 +1,6 @@
-// An opt-in foreground terminal for a single native LXC operation. Never
-// part of the HTTP manager or FPK, never installed as a background service.
+// An opt-in foreground terminal for one native LXC review. The FPK carries
+// inert kit data only. Installation, authorization and invocation are
+// independent of the package, its HTTP manager and background services.
 package main
 
 import (
@@ -22,7 +23,7 @@ import (
 	"fnos-router/internal/offlinerequest"
 )
 
-var usage = errors.New("用法：router-lxc-review [--acceptance-input] <管理器PID> <专用UID> <专用GID> <管理器SHA256> <status|create|start|stop> <实例ID> [创建专用：rootfs摘要 UID基址 GID基址]；仅 create 可用 new 生成实例ID，另须在本机输入待用磁盘标识。--acceptance-input 仅供首次断网验收的 create/start/stop，标准输出须重定向至 root 独占的 0600 空文件")
+var usage = errors.New("用法：router-lxc-review [--acceptance-input] <管理器PID> <专用UID> <专用GID> <管理器SHA256> {<status|start|stop> <实例ID> | create <新实例ID或new> <登记摘要> <UID基址> <GID基址> | prepared <登记摘要> <UID基址> <GID基址>}；create 和 prepared 另须在本机输入待用磁盘标识。--acceptance-input 仅供首次断网验收的 create/start/stop，标准输出须重定向至 root 独占的 0600 空文件。手动安装身份提示：router-lxc-review --installed <独立核准的管理器SHA256> <status|start|stop> <实例ID>，仍需本机确认。")
 
 func decimal(s string) uint32 {
 	n, err := strconv.ParseUint(s, 10, 32)
@@ -46,19 +47,48 @@ func exactHex(s string, n int) bool {
 	}
 	return false
 }
-func parse(args []string) (managerRef, lxclocal.Request, error) {
+func parseManager(args []string) (managerRef, error) {
 	var m managerRef
-	var op lxclocal.Request
-	if len(args) != 6 && len(args) != 9 {
-		return m, op, usage
+	if len(args) != 4 {
+		return m, usage
 	}
 	m.pid = int32(decimal(args[0]))
 	m.uid, m.gid = decimal(args[1]), decimal(args[2])
 	if m.pid <= 1 || m.uid == 0 || m.gid == 0 || !exactHex(args[3], 32) {
-		return m, op, usage
+		return m, usage
 	}
 	hex.Decode(m.digest[:], []byte(args[3]))
-	op.Action, op.ID = args[4], args[5]
+	return m, nil
+}
+func (m managerRef) mapping(uid, gid string) (lxclocal.Mapping, error) {
+	ids := lxclocal.Mapping{UIDBase: decimal(uid), GIDBase: decimal(gid)}
+	for _, r := range [][2]uint32{{ids.UIDBase, m.uid}, {ids.GIDBase, m.gid}} {
+		// Never map the package account into this guest.
+		if r[0] < 65536 || uint64(r[0])+65536 >= 1<<32 || (r[1] >= r[0] && r[1]-r[0] < 65536) {
+			return lxclocal.Mapping{}, usage
+		}
+	}
+	return ids, nil
+}
+func parse(args []string) (managerRef, lxclocal.Request, error) {
+	var op lxclocal.Request
+	if len(args) != 6 && len(args) != 8 && len(args) != 9 {
+		return managerRef{}, op, usage
+	}
+	m, err := parseManager(args[:4])
+	if err != nil {
+		return m, op, usage
+	}
+	op.Action = args[4]
+	if op.Action == "prepared" {
+		if len(args) != 8 || !exactHex(args[5], 32) {
+			return m, op, usage
+		}
+		op.RootfsSHA256 = args[5]
+		op.Mapping, err = m.mapping(args[6], args[7])
+		return m, op, err
+	}
+	op.ID = args[5]
 	switch op.Action {
 	case "status", "start", "stop":
 		if len(args) != 6 {
@@ -69,12 +99,9 @@ func parse(args []string) (managerRef, lxclocal.Request, error) {
 			return m, op, usage
 		}
 		op.RootfsSHA256 = args[6]
-		op.Mapping = lxclocal.Mapping{UIDBase: decimal(args[7]), GIDBase: decimal(args[8])}
-		for _, r := range [][2]uint32{{op.Mapping.UIDBase, m.uid}, {op.Mapping.GIDBase, m.gid}} {
-			// Never map the package account into this guest.
-			if r[0] < 65536 || uint64(r[0])+65536 >= 1<<32 || (r[1] >= r[0] && r[1]-r[0] < 65536) {
-				return m, op, usage
-			}
+		op.Mapping, err = m.mapping(args[7], args[8])
+		if err != nil {
+			return m, op, usage
 		}
 	default:
 		return m, op, usage
@@ -103,7 +130,7 @@ func isControlTTY(tty *os.File) bool {
 // out of argv, HTTP, the one-shot socket and the printed challenge.
 func preparedInput(ctx context.Context, tty console, op lxclocal.Request) ([32]byte, error) {
 	var disk [32]byte
-	if op.Action != "create" {
+	if op.Action != "create" && op.Action != "prepared" {
 		return disk, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -123,7 +150,7 @@ func preparedInput(ctx context.Context, tty console, op lxclocal.Request) ([32]b
 }
 
 func prompt(ctx context.Context, tty console, op lxclocal.Request, r offlinerequest.Review) error {
-	meaning := map[string]string{"create": "用已准备、独占的离线根目录创建关机容器", "start": "启动断网容器", "stop": "请求正常关机，不强停", "status": "只读核实已绑定的离线容器"}[op.Action]
+	meaning := map[string]string{"prepared": "仅核实待用磁盘，不创建或启动容器", "create": "用已准备、独占的离线根目录创建关机容器", "start": "启动断网容器", "stop": "请求正常关机，不强停", "status": "只读核实已绑定的离线容器"}[op.Action]
 	if meaning == "" || ctx.Err() != nil || string(r.Action) != op.Action {
 		return offlinerequest.ErrDeclined
 	}
@@ -131,11 +158,17 @@ func prompt(ctx context.Context, tty console, op lxclocal.Request, r offlinerequ
 	if _, err := rand.Read(challenge[:]); err != nil {
 		return offlinerequest.ErrDeclined
 	}
-	expected := fmt.Sprintf("%s %s %x", op.Action, op.ID, challenge)
-	if _, err := fmt.Fprintf(tty, "\n核对票号 %s；动作：%s。\n实例 %s；修订 %d；当前核对状态 %s。\n", r.Ticket, meaning, op.ID, r.Target.Revision, r.Target.State); err != nil {
+	subject := op.ID
+	if op.Action == "prepared" {
+		subject = op.RootfsSHA256
+		if _, err := fmt.Fprintf(tty, "\n核对票号 %s；动作：%s。\n", r.Ticket, meaning); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprintf(tty, "\n核对票号 %s；动作：%s。\n实例 %s；修订 %d；当前核对状态 %s。\n", r.Ticket, meaning, op.ID, r.Target.Revision, r.Target.State); err != nil {
 		return err
 	}
-	if op.Action == "create" {
+	expected := fmt.Sprintf("%s %s %x", op.Action, subject, challenge)
+	if op.Action == "create" || op.Action == "prepared" {
 		if _, err := fmt.Fprintf(tty, "已匹配待用磁盘标识；登记摘要 %s；UID/GID 基址 %d/%d。\n", op.RootfsSHA256, op.Mapping.UIDBase, op.Mapping.GIDBase); err != nil {
 			return err
 		}
@@ -169,7 +202,7 @@ func rootTerminal() bool {
 	if os.Getuid() != 0 || os.Geteuid() != 0 || os.Getgid() != 0 || os.Getegid() != 0 {
 		return false
 	}
-	status, err := os.ReadFile("/proc/self/status")
+	status, err := procRecord("/proc/self/status")
 	if err != nil || !lxcreview.RootAccount(string(status)) {
 		return false
 	}
@@ -183,14 +216,23 @@ func reviewArgs(args []string) (managerRef, lxclocal.Request, bool, error) {
 		args = args[1:]
 	}
 	m, op, err := parse(args)
-	if err != nil || capture && op.Action == "status" {
+	if err != nil || capture && op.Action != "create" && op.Action != "start" && op.Action != "stop" {
 		return managerRef{}, lxclocal.Request{}, false, usage
 	}
 	return m, op, capture, nil
 }
 
 func run(ctx context.Context, args []string) error {
-	m, op, capture, err := reviewArgs(args)
+	var m managerRef
+	var op lxclocal.Request
+	var capture bool
+	var installed func() bool
+	var err error
+	if len(args) > 0 && args[0] == "--installed" {
+		m, op, installed, err = installedSelection(args, installedSession)
+	} else {
+		m, op, capture, err = reviewArgs(args)
+	}
 	if err != nil {
 		return err
 	}
@@ -204,9 +246,12 @@ func run(ctx context.Context, args []string) error {
 			return errPrivateFile
 		}
 	}
-	m.birth = m.born()
-	m.binary, err = os.Stat(m.proc("exe"))
-	if err != nil || !m.matches() {
+	current := func() bool { return m.matches() }
+	if installed != nil {
+		var gateway gatewayPin
+		current = func() bool { return installed() && gateway.setupManager(&m) }
+	}
+	if !m.pinManager() || (installed != nil && !current()) {
 		return offlinerequest.ErrUnavailable
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
@@ -221,9 +266,12 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	t := terminal{backend: lxclocal.New(), operation: op, prepared: disk, handoff: handoff,
-		stillSame: m.matches,
+	t := terminal{operation: op, prepared: disk, handoff: handoff,
+		stillSame: current,
 		rendezvous: func(ctx context.Context, deadline time.Time, ticket string, process handler) error {
+			if installed != nil && !current() {
+				return offlinerequest.ErrUnavailable
+			}
 			l, err := m.listen()
 			if err != nil {
 				return offlinerequest.ErrUnavailable
@@ -237,7 +285,11 @@ func run(ctx context.Context, args []string) error {
 					return offlinerequest.ErrUnavailable
 				}
 			}
-			_, err = fmt.Fprintf(tty, "仅限本次本机核对：实例 %s，动作 %s。\n在已解锁的飞牛面板选择同一动作并输入一次性票号：%s\n自预检开始不足 60 秒有效，仍需在此终端逐项确认。\n", op.ID, op.Action, ticket)
+			subject := "实例 " + op.ID
+			if op.Action == "prepared" {
+				subject = "待用磁盘（不创建实例）"
+			}
+			_, err = fmt.Fprintf(tty, "仅限本次本机核对：%s，动作 %s。\n在已解锁的飞牛面板选择同一动作并输入一次性票号：%s\n自预检开始不足 60 秒有效，仍需在此终端逐项确认。\n", subject, op.Action, ticket)
 			if err != nil {
 				return offlinerequest.ErrUnavailable
 			}
@@ -250,6 +302,11 @@ func run(ctx context.Context, args []string) error {
 			return burn(reviewDir, ticket)
 		},
 		confirm: func(ctx context.Context, r offlinerequest.Review) error { return prompt(ctx, tty, op, r) },
+	}
+	if op.Action == "prepared" {
+		t.checkDisk = lxclocal.New().CheckPrepared
+	} else {
+		t.backend = lxclocal.New()
 	}
 	result, err := t.run(ctx)
 	if err != nil {
@@ -274,6 +331,12 @@ func main() {
 	syscall.Umask(0077)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "--init-storage" {
+		os.Exit(initStorageCLI(ctx, os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--check-setup" {
+		os.Exit(setupCLI(ctx, os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(ctx, os.Args[1:]); err != nil {
 		if err != usage && err != errPrivateFile && err != offlinerequest.ErrDeclined && err != offlinerequest.ErrUnavailable && err != offlinerequest.ErrInvalid {
 			err = lxcreview.ErrUnknown

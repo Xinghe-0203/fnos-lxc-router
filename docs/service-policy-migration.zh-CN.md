@@ -46,7 +46,7 @@ go test -race -count=1 -v -run '^TestServicePolicy' ./internal/lxcmigrate
 
 ### 从签名备份另存隔离候选盘
 
-[原生冷备库](../internal/lxcportable/lan_linux.go)已接入[本机管理员工具的版本 2 操作](../cmd/router-lxc-cold/README.md#另存静态-lan-候选盘版本-2)，没有接入 FPK 或网页。它不接收待编辑的来宾路径。**只读原始签名流，不打开或覆盖 S、R0。**
+[原生冷备库](../internal/lxcportable/lan_linux.go)已接入[本机管理员工具的版本 2 操作](../cmd/router-lxc-cold/README.md#另存静态-lan-候选盘版本-2)。FPK 只归档工具文件，网页没有改址入口。工具不接收待编辑的来宾路径。**只读原始签名流，不打开或覆盖 S、R0。**
 
 可在源端直接选择[版本 3 留证导出](../cmd/router-lxc-cold/README.md#源端可选留存静态-lan-证据版本-3)。程序在同一次停机导出的匿名暂存上测量两份规范文件，批准后重做，比对完整签名流及两项摘要；仅在回读最终文件并确认成功后使用本机回执。旧 MAC 仍由管理员核对，不属于文件摘要。只传原版签名备份，另用可信渠道核对记录；回执不是签名凭证。版本 1 的普通导出不留单独的 LAN 文件摘要或旧参数。若未另行留存，只能原样隔离恢复。命令 `preview-lan` 只核对输入参数和事先留存的摘要，不验签、不写文件。
 

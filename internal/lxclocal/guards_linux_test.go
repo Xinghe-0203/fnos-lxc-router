@@ -45,7 +45,7 @@ func TestGuestParentMustBeDedicated(t *testing.T) {
 }
 
 func TestPrepareRequiresVerifiedMappedGuest(t *testing.T) {
-	for _, test := range []string{"reject-stream", "missing-init", "loop", "outside-target", "missing-shell", "no-release", "bad-ownership", "writable-root", "hardlink", "fifo", "long-tree", "size", "xattr", "suid", "nested-mount", "extra-staging-file", "unsafe-runtime", "canceled"} {
+	for _, test := range []string{"reject-stream", "missing-init", "loop", "outside-target", "missing-shell", "no-release", "bad-ownership", "writable-root", "cross-root-hardlink", "fifo", "long-tree", "size", "xattr", "suid", "nested-mount", "extra-staging-file", "unsafe-runtime", "canceled"} {
 		t.Run(test, func(t *testing.T) {
 			c, h, op := fixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -72,8 +72,8 @@ func TestPrepareRequiresVerifiedMappedGuest(t *testing.T) {
 					h.badOwner = true
 				case "writable-root":
 					return os.Chmod(p, 0777)
-				case "hardlink":
-					return os.Link(filepath.Join(p, "bin/busybox"), filepath.Join(p, "bin/second"))
+				case "cross-root-hardlink":
+					return os.Link(filepath.Join(p, "bin/busybox"), filepath.Join(t.TempDir(), "outside"))
 				case "fifo":
 					return syscall.Mkfifo(filepath.Join(p, "signal"), 0600)
 				case "long-tree":

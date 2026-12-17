@@ -19,7 +19,7 @@
 | `istoreos-24-x86-64` · [24.10.8-2026073111](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | SquashFS | 230567680 | `eb71c816421c1620df4f98ec9395faca9d6c943c2d1a34c12f9274251bc602a0` |
 | 同上 | 原始 tar | 804098048 | `786230fd9cd90c2e6298e6a22247946448b2177513267cb318c89e376b59bf68` |
 
-[iStoreOS 分区源码](https://github.com/istoreos/istoreos/blob/istoreos-25.12/scripts/gen_image_generic.sh)将 rootfs 放在第二分区。两份实际文件的 MBR 第二分区均从第 263168 个 512 字节扇区开始，长 524288 个扇区。工具只复制 [SquashFS 4 的 bytes_used](https://github.com/torvalds/linux/blob/v6.12/fs/squashfs/squashfs_fs.h) 对应的固定字节范围，校验其摘要，并读完整个 gzip 以检查流尾和磁盘长度。24.10 这一份原厂文件在 gzip 之后还有 532 字节 [FWx0 签名记录](https://github.com/openwrt/fwtool/blob/master/fwimage.h)，仅对该固定发布物核对整包及尾部摘要；没有独立认证签名者。自备磁盘仍拒绝额外尾部。
+[iStoreOS 分区源码](https://github.com/istoreos/istoreos/blob/istoreos-25.12/scripts/gen_image_generic.sh)将 rootfs 放在第二分区。两份实际文件的 MBR 第二分区均从第 263168 个 512 字节扇区开始，长 524288 个扇区。工具只复制 [SquashFS 4 的 bytes_used](https://github.com/torvalds/linux/blob/v6.12/fs/squashfs/squashfs_fs.h) 对应的固定字节范围，校验其摘要，并读完整个 gzip 以检查流尾和磁盘长度。24.10 这一份原厂文件在 gzip 之后还有 532 字节 [FWx0 签名记录](https://github.com/openwrt/fwtool/blob/master/fwimage.h)，转换路径仅对该固定发布物核对整包及尾部摘要；没有独立认证签名者。自备磁盘仍拒绝额外尾部。
 
 ## 哪些来源做过独立验签
 
@@ -36,6 +36,21 @@ pin=$(awk -v file="*$name" '$2==file {print $1}' sha256sums)
 test "$pin" = 55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d1930456da4
 printf '%s  %s\n' "$pin" "$name" | sha256sum --check -
 ```
+
+### 新装前只读核对 iStoreOS 来源
+
+[离线诊断](../tools/istore-rootfs/source.go)仅检查上述原厂文件。先核对原文件名、长度和完整 SHA-256，再按固定发行版读取记录；不写盘、不联网、不接受自选公钥或时间。它不随 FPK 分发，不能用作[首盘授权](../cmd/router-lxc-seed/README.md)。
+
+- **24.10.8-2026073111：**用尾部自带的公钥复算，证书自签和压缩镜像的 Ed25519 签名均与该键一致。此键来自同一文件，不能证明发布者身份。证书有效期从 2025-04-18 06:30:09 UTC 到 2026-04-18 06:30:09 UTC，早于该版发布日期就已失效。参见 [24.10 的构建步骤](https://github.com/istoreos/istoreos/blob/istoreos-24.10/include/image-commands.mk#L85-L92)、[ucert 版本](https://github.com/istoreos/istoreos/blob/istoreos-24.10/package/system/ucert/Makefile#L6-L10)和[对应的有效期检查](https://github.com/openwrt/ucert/blob/00b921d80ac0dc47339305d803f865ff43c56d63/ucert.c#L313-L327)。这不能推断固件的实际签署时刻。
+- **25.12.6-2026112721：**固定镜像末尾无 FWx0 记录；这不代表其他渠道一定不存在分离签名。
+
+用下文构建的 `prepare` 和同一组 `id`、`image`，不要传 `-out`。24 版复算原始 Ed25519 消息时需在开发机内存中保存约 230 MiB 的压缩镜像；25 版流式读取。
+
+```bash
+"$work/prepare" -stage audit-source -id "$id" -in "$image"
+```
+
+两版正常核对都会输出 `publisherVerified: false`、`firstDiskAuthorized: false`，并以 **3** 退出，表示来源未获独立认证；输入或记录不符为 1，用法错误为 2。不要将此命令与安装串联。下文的格式转换是独立实验，不改变核对结论。
 
 ## 本地复现
 
@@ -61,12 +76,26 @@ sqfs2tar --no-skip --root-becomes . "$work/rootfs.squashfs" |
 
 ## 验证与边界
 
-使用 Go 1.27.5，两次分别从原始文件和管道转换，以下各自得到相同字节。逐项比较名称、类型、链接、属主、时间和普通文件内容，除以上权限与设备处理外均一致。不同 Go 版本的压缩输出可能不同，**下表不是应用的默认下载清单**。
+**同一 tar 可能得到不同的 gzip。** 两款固件分别经上文工具和 Debian `sqfs2tar` 1.3.2-1 转换，再用[官方 Go Linux amd64 工具链](https://go.dev/dl/) 1.27.5 和 1.26.9 从同一份原始 tar 构建。两次均使用 `gzip.BestSpeed`；每个版本的两个 gzip 流解压后做完整字节比较，内容完全相同，压缩字节不同。两个工具链归档本身的 SHA-256 分别为 `174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91` 与 `42d158b4d8f7b61ac0a830567c940a86098fb7aac52e467a5ebec03ef5cc2f8d`。下表只用于[只读核对](../cmd/openclash-check/README.md#断网复核)，不是默认下载清单、上游签名或来宾安装授权。
 
-| 衍生测试归档 | 条目数 | 压缩字节数 | 本次 SHA-256 |
-| --- | ---: | ---: | --- |
-| 25.12.6 | 8021 | 324349453 | `2887079195931992968a1588d7f09f236a78d33fad6ec33452aae194c630c6ec` |
-| 24.10.8 | 10130 | 339934505 | `bc958805ed17536399d07f9297b1dcdbf13d3b7c94744d42e791e3f4684008df` |
+| 衍生归档 | Go | 压缩字节数 | 压缩包 SHA-256 |
+| --- | --- | ---: | --- |
+| 25.12.6 | 1.27.5 | 324349453 | `2887079195931992968a1588d7f09f236a78d33fad6ec33452aae194c630c6ec` |
+| 25.12.6 | 1.26.9 | 317720377 | `f7b282ce1f7edecc57dadfc2c18f73a9675e24204b6c568977bbd42242d997fb` |
+| 24.10.8 | 1.27.5 | 339934505 | `bc958805ed17536399d07f9297b1dcdbf13d3b7c94744d42e791e3f4684008df` |
+| 24.10.8 | 1.26.9 | 333250442 | `64a32c1586786d95885df75d2aedad65f41f850e0db5252606fad53cc0bababb` |
+
+| 系统 | 条目 | 衍生 tar 字节数 | 衍生 tar SHA-256（非 `.tar.gz` 摘要） | 冷备格式重编码字节数 |
+| --- | ---: | ---: | --- | ---: |
+| 25.12.6 | 8021 | 740764672 | `3804b722ae091f4420475121798a8eacab8a23a5b70b1a7bf43ff3d454c9e19c` | 740768768 |
+| 24.10.8 | 10130 | 804097536 | `2ee5f3f9458b35f7de01a28d301b6e83fe317d0f93ff5c772b95e4b11edcdbb9` | 804099584 |
+
+冷备列是**静态格式**结果：从固定衍生包读取文件，套用受管根盘的路径、类型、链接与容量限制，按冷备 PAX 格式写入临时归档并独立读回比较。它不是已签名的实例备份，也没有验证实际 UID/GID 映射、扩展属性、挂载、停机或重启。不要按压缩包大小填写冷备上限；实际实例请用[源端容量测量](../cmd/router-lxc-cold/README.md#源端)。在含 `24/downloads`、`25/downloads` 的独立本地缓存副本上可复测格式；每个档案须命中上表对应版本的一个压缩包摘要。
+
+```bash
+GOTOOLCHAIN=local GOPROXY=off FNOS_COLD_LAYOUT_FIXTURES=/测试副本所在目录 \
+  go test -count=1 -run '^TestIStoreColdLayout$' -v ./internal/lxcportable
+```
 
 基础测试 `go test -race ./tools/istore-rootfs ./internal/downloads` 不联网。真实样本复验时，将上例 `sqfs2tar` 的原始输出另存为 `$work/raw.tar`（不是 gzip），执行：
 

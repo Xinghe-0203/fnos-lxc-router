@@ -42,7 +42,12 @@ func testIPK(t *testing.T, m Manifest) []byte {
 	if b, ok := fixtureIPKs.Load(m.Name); ok {
 		return b.([]byte)
 	}
-	b := ipkFixture(t, m)
+	var b []byte
+	if m.Name == "mihomo" {
+		b = coreFixtureIPK(t, m, "ustar")
+	} else {
+		b = ipkFixture(t, m)
+	}
 	fixtureIPKs.Store(m.Name, b)
 	return b
 }
@@ -55,7 +60,7 @@ func newProvisioning(t *testing.T) *provisioningFixture {
 	r.InitialDBSHA256 = sum(db[opkgDB])
 	r.RootSHA256 = sum([]byte("fixture-only-rootfs"))
 	f.p.guest.rootSHA = r.RootSHA256
-	r.CoreExecutableSHA256 = sum([]byte("fixture-only-core"))
+	r.CoreExecutableSHA256 = sum(syntheticCore())
 	r.Packages[11] = IPK{Name: "mihomo", Version: "1.0-r1", Arch: "x86_64"}
 	for i := range r.Packages {
 		a := &r.Packages[i]
@@ -85,6 +90,7 @@ func newProvisioning(t *testing.T) *provisioningFixture {
 		a.Size = int64(len(b))
 		a.SHA256 = sum(b)
 	}
+	rubyFeed, addonFeed := syntheticIndexes(t, &f.p)
 	sign := func(role string, key *[32]byte, sig *[64]byte) {
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -96,6 +102,7 @@ func newProvisioning(t *testing.T) *provisioningFixture {
 	sign("source", &f.p.sourceKey, &f.approvals.SourceReview)
 	sign("build", &f.p.buildKey, &f.approvals.BuildReview)
 	f.initial = Resolution{
+		RubyFeed: rubyFeed, AddonFeed: addonFeed,
 		Read: Read{Guest: Identity{Owner: [32]byte{1}, Session: [32]byte{2}, Instance: [16]byte{3}, Boot: [16]byte{4}, RootSHA256: r.RootSHA256},
 			Revision: 3, KeySHA256: r.GuestKeySHA256, Running: true, Unprivileged: true, NoNIC: true, NoHostMounts: true, NoMaintenance: true, ServiceDisabled: true, HasNoCore: true,
 			ReleaseFile: string(db[releasePath]), OpkgStatus: string(db[opkgDB])},
@@ -383,7 +390,9 @@ func TestGuestInstallCompetingApprovals(t *testing.T) {
 
 func TestGuestInstallSourceMedia(t *testing.T) {
 	f := newProvisioning(t)
-	for _, b := range [][]byte{[]byte("raw executable"), ipkFixture(t, Manifest{Name: "other", Version: "1.0-r1", Arch: "x86_64", Depends: []string{"libc"}})} {
+	m := Manifest{Name: "mihomo", Version: "1.0-r1", Arch: "x86_64", Depends: []string{"libc"}}
+	for _, b := range [][]byte{[]byte("raw executable"), ipkFixture(t, Manifest{Name: "other", Version: "1.0-r1", Arch: "x86_64", Depends: []string{"libc"}}),
+		coreFixtureIPK(t, m, "script"), coreFixtureIPK(t, m, "setuid"), coreFixtureIPK(t, m, "extra")} {
 		if err := os.WriteFile(f.core.Name(), b, 0600); err != nil {
 			t.Fatal(err)
 		}

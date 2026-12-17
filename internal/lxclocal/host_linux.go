@@ -36,8 +36,15 @@ func trustedProgram(path string) bool {
 }
 
 func (systemHost) trusted(root string) error {
+	if root != base {
+		return ErrUnavailable
+	}
+	return trustedStorageFS(root)
+}
+
+func trustedStorageFS(root string) error {
 	var fs syscall.Statfs_t
-	if root != base || os.Getuid() != 0 || os.Geteuid() != 0 || !trustedDir(root) || syscall.Statfs(root, &fs) != nil {
+	if os.Getuid() != 0 || os.Geteuid() != 0 || !trustedDir(root) || syscall.Statfs(root, &fs) != nil {
 		return ErrUnavailable
 	}
 	for _, v := range []string{"uid_map", "gid_map"} {

@@ -1,16 +1,30 @@
 # iStoreOS / OpenClash 备份、迁移与回退
 
-**当前 FPK 是 LXC 验证预览，不会在飞牛上执行容器导出、导入或接网。** 下文区分独立 Debian 中的原生导出、项目签名包的合成测试、KVM 实验和未来的跨设备验收。不要仅凭此预览删除原实例或唯一一份数据。
+**先认清实例由谁管理。** 本项目的原生 LXC 实例走[签名冷备](#原生-lxc-签名冷备)；Incus 和 KVM 实验使用不同格式。FPK 携带冷备工具文件，但网页不执行导入或导出。当前没有跨飞牛设备恢复后可用的实测结论。保留原实例、原始归档和独立的恢复手段。
 
 ## 1. 识别备份类型
 
 | 来源 | 可以复用的能力 | 本项目当前边界 |
 | --- | --- | --- |
+| 本项目登记的原生 LXC 实例 | [本机 `.cold` 冷备](../cmd/router-lxc-cold/README.md) | 可核验来源、停机导出、验签并在同架构目标准备受管根盘。不会自动创建、启动或接网。 |
 | Incus 管理的 LXC 系统容器 | [Incus 原生 export/import](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/) | 已实现参数规划、签名封装、验签及单次离线恢复流程的库接口，未接入面板或真实守护进程。容器仍需目标内核支持。 |
-| 原生 LXC，未由 Incus 托管 | [lxc-to-incus 预检](https://linuxcontainers.org/incus/docs/main/howto/migrate_from_lxc/) | 只规划指定单个已关机实例的 dry-run。不直接转换，不提供跨主机恢复。 |
+| 其他原生 LXC，计划转为 Incus | [lxc-to-incus 预检](https://linuxcontainers.org/incus/docs/main/howto/migrate_from_lxc/) | 只规划指定单个已关机实例的 dry-run。不能把未登记实例直接交给本项目的冷备工具。 |
 | KVM 实验分支的 x86_64 虚拟机 | [.fnrb 整机冷备份](../internal/backup/README.md) | 可在文件夹内导出、校验及恢复磁盘，不适用于容器。默认 FPK 不启用 KVM 实验操作。 |
 
-用于**初装**的 rootfs 下载包不包含你后来安装的软件、订阅或规则。即使文件扩展名都是 tar.gz，也不代表三种来源可以互相导入。
+用于**初装**的 rootfs 下载包不包含你后来安装的软件、订阅或规则。不要靠改文件名、解压再打包或复制宿主目录转换备份格式。
+
+### 原生 LXC 签名冷备
+
+只在[获准的隔离环境](agent-handoff.zh-CN.md#先判断能否开始)中，由本机管理员使用独立核准的工具副本。先看[支持的对象和容量](../internal/lxcportable/README.md#数据范围和保护)。临时目录中的导出和恢复测试通过，不代表飞牛上的实际 UID/GID 映射、重启或转发已验证。
+
+| 要确认的问题 | 如何判定 |
+| --- | --- |
+| 所有数据都在这个根盘里吗？ | 按[停机前清单](#2-停机前列清单)逐项核实实际持久化位置。外部卷不随盘迁移；遇到子挂载、不完整的硬链接组、ACL 或不支持的扩展属性时停止，不删文件求通过。 |
+| 能导出吗？ | 正常停机后先[测量容量](../cmd/router-lxc-cold/README.md#源端)，再独立审查、批准导出。归档、回执和来源公钥须分别核实，私钥不随包传输。 |
+| 能在目标机使用吗？ | [接收端](../cmd/router-lxc-cold/README.md#接收端)的 `verified-only` 只表示文件验签通过；`prepared-only` 只表示新盘已准备。还须以新身份创建、断网冷启动两次并核对软件、配置和持久文件。 |
+| 换机后能恢复原业务吗？ | 如需[另存静态 LAN 候选盘](service-policy-migration.zh-CN.md#从签名备份另存隔离候选盘)，保留原样盘；新盘单独核对。再按[换机验收](production-acceptance.zh-CN.md#原生-lxc-换机验收)重做网络与分流测试。源、目标不能同时上线。 |
+
+这里不需要 Incus 的 `backup_import_copy`。下面的 Debian 记录只说明 Incus 路径的情况。
 
 ### 为什么能启停 OpenWrt，却不能直接恢复副本？
 
@@ -65,10 +79,11 @@ Incus 上游在 [#4566](https://github.com/lxc/incus/pull/4566) 合入了复制�
 
 ## 3. 导出与传输
 
+- **原生 LXC 冷备**只交付完成回读的签名归档。中断、发现 `.pending`、`.part` 或结果不明时，保留工作目录，按[本机批准与失败处理](../cmd/router-lxc-cold/README.md#本机批准与失败处理)独立核查。不得删除标记、换票重试或把部分文件传给目标端。
 - **Incus 规划器**核对本机 API 扩展与 CLI 选项，不根据程序名称猜测能力。规划的原生导出不使用 `--optimized-storage`、`--root-only` 或 `--instance-only`，避免绑定原存储驱动或跳过依赖卷和快照。历史快照也可能携带旧权限和旧密钥，执行前必须另行复核。详见[规划器约束](../internal/lxcmigrate/README.md)。
 - **KVM 原型**保留当前系统盘和所有登记的数据盘、可选 EFI 变量和设置，磁盘总量不超过 64 GiB；不保留快照树或内存。仅在明确指定受管 QCOW2 时调用受信系统的 `/usr/bin/qemu-img` 展开差分链。当前管理器登记的 raw 盘直接流式读取，不调用转换器。
-- **两个路径都没有内置加密。** 归档可能含订阅链接、密码、私钥和旧快照。只经已认证的加密通道传输，存放在权限受限的加密卷。在源端另存导出时间（含时区）、版本、最终文件长度和 SHA-256，按摘要关联本次备份与盘卷清单。通过可信渠道核对这些记录，不把密码或订阅地址写进交接单。散列不能证明来源，不能信任陌生包中自带的校验文件或来源声明。
-- 导出中断时丢弃不完整文件。不要解压再重打包 Incus 归档：普通复制或非特权 tar 解压可能改变 UID/GID、扩展属性（xattr）、文件能力、ACL、链接和设备节点。虚拟机 raw 盘保存的是文件系统字节，不能用它替代容器的 UID 映射和设备授权。
+- **以上路径都没有内置加密。** 归档可能含订阅链接、密码、私钥和旧快照。只经已认证的加密通道传输，存放在权限受限的加密卷。在源端另存导出时间（含时区）、版本、最终文件长度和 SHA-256，按摘要关联本次备份与盘卷清单。通过可信渠道核对这些记录，不把密码或订阅地址写进交接单。散列不能证明来源，不能信任陌生包中自带的校验文件或来源声明。
+- 导出中断后的部分文件不能用于恢复。不要解压再重打包 Incus 归档：普通复制或非特权 tar 解压可能改变 UID/GID、扩展属性（xattr）、文件能力、ACL、链接和设备节点。虚拟机 raw 盘保存的是文件系统字节，不能用它替代容器的 UID 映射和设备授权。
 
 ### 浏览器里的保存结果
 
@@ -97,7 +112,7 @@ KVM 实验管理器每个独立数据目录最多保留 **80 份**成品 `.fnrb`
 
 ### 已有归档，能先在电脑上检查吗？
 
-可以，但仅限上面的**签名外层 tar**。在 Linux 上单独构建 [router-verify](../cmd/router-verify/README.md)，不需要 root 或 Incus，不随 FPK 安装。原生 `incus.tar.gz`、`rootfs.tar.gz` 和 KVM 的 `.fnrb` 都不是它的输入。
+下列方法仅限上面的 **Incus 签名外层 tar**。在 Linux 上单独构建 [router-verify](../cmd/router-verify/README.md)，不需要 root 或 Incus，不随 FPK 安装。原生 LXC 的 `.cold` 请按[接收端验签](../cmd/router-lxc-cold/README.md#接收端)处理；`incus.tar.gz`、`rootfs.tar.gz` 和 KVM 的 `.fnrb` 也都不是 `router-verify` 的输入。
 
 - 准备权限为 `0400` 或 `0600` 的归档、从独立可信渠道取得的 Ed25519 公钥（PKIX `PUBLIC KEY` PEM），以及本人所有的空闲私有工作目录（`0700`）。按[命令说明](../cmd/router-verify/README.md#使用)提供绝对路径。程序会使用临时存储，不改原件，也不把来宾文件解压到宿主。
 - 如果另有完整外层 tar 的可信摘要，用 `--expected-sha256` 指定它。不要填内层压缩流的摘要。若没有可信公钥，停止验包；**单独一份 SHA-256 不能替代签名**。
@@ -105,7 +120,7 @@ KVM 实验管理器每个独立数据目录最多保留 **80 份**成品 `.fnrb`
 
 ## 4. 恢复与验收
 
-**以下是独立、隔离测试环境的后续人工验收要求，不是当前 FPK 的操作入口。** 就 Incus 迁移而言，只实测过原生导出，没有导入并恢复整包。保留源实例和原始归档，每步分别记录“通过 / 未通过 / 未验证”；缺少证据时不进入下一步。
+**本节说明 Incus 和 KVM 实验的隔离验收，不是当前 FPK 的操作入口。** 原生 LXC 请走[单根盘恢复与验收](#原生-lxc-签名冷备)。就 Incus 迁移而言，只实测过原生导出，没有导入并恢复整包。保留源实例和原始归档，每步分别记录“通过 / 未通过 / 未验证”；缺少证据时不进入下一步。
 
 1. **先核对目标条件。** 只考虑同架构恢复。Incus 规划器区分 `x86_64` 和 `aarch64`，不代表已在 ARM 飞牛验证。核对目标服务端扩展与 CLI 选项、受限项目、存储池、卷名、空间、UID/GID 映射、xattr/ACL 和所选模式需要的 TUN 或 nftables/TPROXY。签名包迁移要求实例不套用配置集。条件不符就停止，不自动装模块或改用特权容器。
 2. **按归档有无网卡处理 OVS。** `networkReviewRequired: true` 表示仍需网络复核，**不表示有网卡**。看 `hasNIC` 并按下表核对[导入计划](../internal/lxcmigrate/plan.go)和[目标复查](../internal/lxcmigrate/restore.go)。
@@ -133,8 +148,8 @@ KVM 实验管理器每个独立数据目录最多保留 **80 份**成品 `.fnrb`
 在仓库根目录运行：
 
 ```sh
-go test -race -count=1 -v ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
-go vet ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
+go test -race -count=1 ./cmd/router-lxc-cold ./internal/lxcportable ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
+go vet ./cmd/router-lxc-cold ./internal/lxcportable ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
 ```
 
 要走完整的管理器 HTTP 路径，可按[演示回归步骤](development.zh-CN.md#一条命令回归演示流程)运行 `python3 tools/check-preview.py dist/router-manager`。它在同一台电脑上验证 KVM 合成盘的停机导出、截断文件拒收、导入新 ID、内容一致及重启后保留网络复核要求。它不调用真实 Incus、libvirt 或飞牛，也没有迁移 OpenClash 数据。
@@ -142,4 +157,4 @@ go vet ./internal/backup ./internal/lxcmigrate ./internal/incuslocal
 - **Incus 模拟验证**：测试覆盖原生流字节保持、独立公钥验签、坏包及错配卷拒绝、并发时同一确认只消费一次、导入回应缺失后要求人工核对。生命周期测试使用模拟本地 API，不连接真实守护进程。
 - **KVM 文件验证**：用合成盘测试多盘与 EFI 回环、损坏归档拒收、取消、并发导入，以及 GNU tar 和 sha256sum 互通。系统没有受信的 `/usr/bin/qemu-img` 时，真实差分盘转换测试显示 `SKIP`，模拟转换通过不能替代它。
 
-**尚未验证**：把这份原生导出封装成项目签名包、真实导入与恢复、含 OpenClash 的完整备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。执行器接入和隔离实机验收之前，不应将上述步骤理解为当前预览包已有的一键迁移功能。
+**尚未验证**：把前述 Incus 原生导出封装成项目签名包、实际导入与恢复、含已装 OpenClash 的完整备份、跨飞牛设备恢复、目标端 xattr/UID 正确性、OVS 试接与转发。不能据此认定已能在飞牛上一键迁移。

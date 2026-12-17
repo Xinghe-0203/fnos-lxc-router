@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,12 +15,15 @@ import (
 // process. These inputs must be assembled inside it. The platform still
 // owes an exclusive native generation, independent guard and an atomic
 // birth source. In particular, no adapter based on lookup after an ACK
-// can implement exchange. There is no live sender or user-supplied plugin.
+// can implement exchange. Only the authenticated native channel is
+// accepted by holdNativeVeth; the exchange function is for offline tests.
 type vethOwnerWork struct {
+	birth          *nativeVethBirth
 	review         func(context.Context, vethCreateReview) (vethCreateConsent, error)
 	witness        func(context.Context, vethCreateReview, [32]byte) (vethVacancyWitness, error)
 	exchange       func(context.Context, vethVacant, []byte, takeVethBirth) (int, vethAnswer, vethHandoff, error)
 	recordProposal func(context.Context, vethCleanupProposal) error
+	offerOVS       func(context.Context, vethTransferOffer)
 	contain        func(context.Context, vethCreateReview) error
 }
 
@@ -85,6 +89,9 @@ func (v *vethVault) retainedPins(hold [32]byte) int {
 }
 
 func holdNativeVeth(ctx context.Context, catalog storage, p vethCreatePlan, src nativeVethFiles, w vethOwnerWork) ([32]byte, error) {
+	if w.birth == nil || w.exchange != nil {
+		return [32]byte{}, ErrLease
+	}
 	return nativeVethVault.run(ctx, catalog, p, src, w, vethOwnerReads{
 		before: nativeVethFiles.beforeVethBirth,
 		device: func(f *os.File, n vethNode, e vethExpected) bool {
@@ -97,7 +104,7 @@ func holdNativeVeth(ctx context.Context, catalog storage, p vethCreatePlan, src 
 func (v *vethVault) run(ctx context.Context, catalog storage, p vethCreatePlan, src nativeVethFiles, w vethOwnerWork, probes vethOwnerReads) ([32]byte, error) {
 	var none [32]byte
 	if ctx == nil || ctx.Err() != nil || !p.valid() || time.Until(p.Until) <= 0 || time.Until(p.Until) > 90*time.Second ||
-		w.review == nil || w.witness == nil || w.exchange == nil || w.recordProposal == nil || w.contain == nil ||
+		w.review == nil || w.witness == nil || (w.exchange == nil) == (w.birth == nil) || w.recordProposal == nil || w.contain == nil ||
 		probes.before == nil || probes.device == nil || probes.detached == nil {
 		return none, ErrInvalid
 	}
@@ -164,7 +171,84 @@ func (v *vethVault) run(ctx context.Context, catalog storage, p vethCreatePlan, 
 			return k.withBirth(ctx, f, r, probes.detached, use)
 		},
 	}
+	if w.birth != nil {
+		if v != &nativeVethVault {
+			return none, ErrLease
+		}
+		session, err := w.birth.open(ctx, p)
+		if err != nil {
+			return none, err
+		}
+		defer session.channel.Close()
+		c.armBirth = session.arm
+		// Use only the copies inside this vault. The original descriptors
+		// may already have been closed or reused by the provisioning code.
+		w.exchange = func(ctx context.Context, v vethVacant, b []byte, take takeVethBirth) (int, vethAnswer, vethHandoff, error) {
+			return session.exchange(ctx, k.files, v, b, take)
+		}
+	}
+	if w.offerOVS != nil {
+		c.transfer = func(ctx context.Context, f *vethCreateFence, offer vethTransferOffer) {
+			k.offerOVS(ctx, catalog, f, offer, w.offerOVS)
+		}
+	}
 	return c.run(ctx, catalog, p)
+}
+
+// The original marker descriptor stays open after yielding the directory
+// lock. The broker cannot recover a usable Current function from the ledger;
+// the callback becomes unusable before the owner seals the generation.
+func (k *vethCustody) offerOVS(ctx context.Context, catalog storage, f *vethCreateFence, offer vethTransferOffer,
+	consume func(context.Context, vethTransferOffer)) {
+	// Only the independent watcher of an already armed, uncertain attempt
+	// may finish withdrawal after caller cancellation. The caller still
+	// supplies the context for starting the actual operator.
+	life, stop := context.WithDeadline(context.WithoutCancel(ctx), offer.Until)
+	var mu sync.Mutex
+	defer func() {
+		stop()
+		// Drain the one read-side owner check before sealing the files.
+		mu.Lock()
+		mu.Unlock()
+	}()
+	offer.guarded = &custodyScope{life: life}
+	offer.guarded.use = func(ctx context.Context, use func(context.Context, custodyRead) bool) bool {
+		if ctx == nil || ctx.Err() != nil || life.Err() != nil || !mu.TryLock() {
+			return false
+		}
+		defer mu.Unlock()
+		check, cancel := context.WithDeadline(ctx, offer.Until)
+		var reader sync.Mutex
+		defer func() {
+			cancel()
+			reader.Lock()
+			reader.Unlock()
+		}()
+		halt := context.AfterFunc(life, cancel)
+		defer halt()
+		read := func() (vethOVSState, bool) {
+			if !reader.TryLock() {
+				return vethOVSState{}, false
+			}
+			defer reader.Unlock()
+			if check.Err() != nil || life.Err() != nil || k.sealed.Load() || k.files.bound != offer.Generation || !k.current(check, true) {
+				return vethOVSState{}, false
+			}
+			state, err := readVethOVSTransfer(catalog, offer.Ref)
+			seal := state.Seal
+			pinned, e := f.file.Stat()
+			named, ne := os.Lstat(filepath.Join(catalog.dir, vethCreatePendingName))
+			return state, err == nil && e == nil && ne == nil && seal.Receipt == k.receipt &&
+				switchIdentity(pinned) == seal.Marker && switchIdentity(named) == seal.Marker &&
+				k.current(check, true) && life.Err() == nil && check.Err() == nil
+		}
+		_, ok := read()
+		return ok && (use == nil || use(check, read)) && life.Err() == nil && check.Err() == nil
+	}
+	offer.Current = func(ctx context.Context) bool { return offer.guarded.use(ctx, nil) }
+	if ctx.Err() == nil && offer.Current(ctx) {
+		consume(ctx, offer)
+	}
 }
 
 // Lend only duplicates from custody, never reopen the original objects by

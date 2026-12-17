@@ -97,6 +97,7 @@ func run() (result error) {
 	}
 	if fpk {
 		h.restrictReview(account)
+		h.bindRootProbe(account, os.Getenv("FNOS_MANAGER_PROFILE"))
 		if account == lxcreview.DisplayOnly {
 			log.Print("内核未提供 CapAmb，仅保留非特权面板功能。本次启动不开放本机核对。")
 		}

@@ -17,7 +17,7 @@ import (
 type operatorScope struct{ catalog storage }
 
 func rootOperatorScope() operatorScope {
-	return operatorScope{storage{filepath.Join("/var/lib", DirectoryName), 0}}
+	return operatorScope{storage{dir: filepath.Join("/var/lib", DirectoryName)}}
 }
 
 // Re-exec pins the image even if its pathname changes. The controller must
@@ -158,9 +158,17 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 	// 15-second watch expires first, even after a full 90-second review.
 	child, stop := context.WithTimeout(context.Background(), 110*time.Second)
 	defer stop()
-	cmd, pipe, err := startController(child, o.catalog)
+	var pin *int
+	held := -1
+	if o.catalog.transfer != nil && o.catalog.owner == 0 && nativeTrust != "" {
+		pin = &held
+	}
+	cmd, pipe, err := startController(child, o.catalog, pin)
 	if err != nil {
 		return none, err
+	}
+	if held >= 0 {
+		defer syscall.Close(held)
 	}
 	var g *cycleSupervisor
 	defer func() {
@@ -174,6 +182,12 @@ func (scope operatorScope) supervise(ctx context.Context, o operatorInputs) (ope
 		}
 	}()
 	pid := cmd.Process.Pid
+	if pin != nil {
+		current, ok := nativeChildID(int32(os.Getpid()))
+		if held < 3 || !ok || current != int32(pid) || !nativePipes(int32(os.Getpid()), current) {
+			return none, ErrReview
+		}
+	}
 	if sendOperator(ctx, pipe, "begin", operatorStart{o.target, os.Getpid(), pid, o.round}) != nil {
 		return none, ErrReview
 	}
@@ -274,7 +288,13 @@ func supervisedWithdrawal(ctx context.Context, pipe operatorPipe, g *cycleSuperv
 	}
 	// Require our own cut in addition to the controller's readback. The
 	// controller is still waiting for the exact withdrawal response.
-	restored, err := g.read.observe(ctx, g.target.Intent, cutRemoved, b.Rows)
+	restored, err := g.read.observeReady(ctx, g.target.Intent, cutRemoved, b.Rows, func(ctx context.Context) bool {
+		if g.closed.Load() || !g.witnessed(ctx) || !g.mu.TryLock() {
+			return false
+		}
+		defer g.mu.Unlock()
+		return !g.closed.Load() && g.intact()
+	})
 	inserted := w.Request.Current
 	g.mu.Lock()
 	intact := !g.closed.Load() && g.intact()

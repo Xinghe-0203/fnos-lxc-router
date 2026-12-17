@@ -30,7 +30,7 @@ func TestPinnedRubyIndexes(t *testing.T) {
 		id, file, digest, abi, ruby, yaml string
 		p                                 profile
 	}{
-		{"24", "24-packages-Packages", "d514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a", "libruby3.3", "3.3.14-r2", "0.2.5-r1", profiles[0]},
+		{"24", "24-packages-Packages", downloads.Ruby24IndexSHA, "libruby3.3", "3.3.14-r2", "0.2.5-r1", profiles[0]},
 		{"25", "25-packages-packages.adb", "489a2df58f787e40778b7ea4b71b6d5b49fe20008740da84969f5282cfdf5608", "libruby3.4", "3.4.13-r1", "0.2.5-r2", profiles[1]},
 	} {
 		t.Run(tc.id, func(t *testing.T) {

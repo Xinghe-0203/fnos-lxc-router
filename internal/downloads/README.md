@@ -20,18 +20,26 @@
 - **Incus 镜像**：[上游定义](https://linuxcontainers.org/incus/docs/main/reference/image_format/)要求镜像元数据。统一镜像里含 `metadata.yaml` 和 `rootfs/`；拆分镜像则把元数据和根文件系统分开提供。只有根文件系统不等于已有完整镜像，更不证明来宾可以启动。
 - **已用实例的备份**：应覆盖安装后的持久数据及必要配置，参见[恢复清单](../../docs/migration.md)。不能把下载缓存当成运行实例的备份，也不能把备份塞进“离线导入镜像”来恢复设置。
 
+## 核对 OpenClash 离线依赖
+
+1. 在非演示 LXC 面板的「依赖」中导入[已核对的 iStoreOS 派生根文件系统](../../docs/istoreos-offline.zh-CN.md#验证与边界)，不能用原厂整盘镜像替代。只支持表中四个确切的 `.tar.gz` 摘要。
+2. 在同一页缓存对应的 **OpenClash 0.48.002**：24 版用 IPK，25 版用 APK。页面根据本地根盘索引提示格式；显示提示不代表文件已经通过复核。
+3. 点 **核对离线清单**。管理器重新读取、校验两份文件，分别列出插件声明和 Firewall4 清单缺少的包，以及数据库中是否存在 OpenClash、Mihomo 包名。相同缺项只算一次。25 版另核对签名记录和来宾内置公钥 ID，详见[结果解读](../../cmd/openclash-check/README.md#如何解读结果)。
+
+此操作不下载、不解包到磁盘、不修改来宾。结果只反映本次读取的归档，不监视磁盘，也不验证发布者或实际服务。核对途中更换槽位、修改文件或取消请求时不会返回有效清单。刷新、锁定、切到后台或清单过期会清空显示；外部更换缓存后请刷新重查。两版原始归档均缺 `ruby` 和 `ruby-yaml`；把依赖包存入缓存不会写入归档。切勿为通过检查而混装两个版本或禁用验签。
+
 ## 24 版 Ruby 依赖组
 
-LXC 面板「依赖」里展开 **OpenWrt 24.10.8 · Ruby 依赖**。一次可缓存 11 个 x86_64 IPK（合计 1,642,649 字节），也可只核对本地文件。它们是[固定索引快照](../../cmd/openclash-check/ruby.zh-CN.md)中补齐 iStoreOS 24.10.8 原始清单缺项的候选文件，**不是为 25 版准备的 APK**。24 版来宾已有库的 ABI 和冲突仍需来宾包管理器独立检查。
+LXC 面板「依赖」里展开 **OpenWrt 24.10.8 · Ruby 依赖**。一次可缓存 11 个 x86_64 IPK（合计 1,642,580 字节），也可只核对本地文件。它们是[固定索引快照](../../cmd/openclash-check/ruby.zh-CN.md)中补齐 iStoreOS 24.10.8 原始清单缺项的候选文件，**不是为 25 版准备的 APK**。24 版来宾已有库的 ABI 和冲突仍需来宾包管理器独立检查。
 
-- 从已验签的 `24-packages-Packages` 固定文件名、大小和整包 SHA-256，见 [ruby24.go](ruby24.go)。这里没有取得 11 个真实二进制做兼容性测试。上游滚动源可能已撤下旧文件；失败不换版本，不关闭校验。
+- 2026-12-14 的 [OpenWrt 索引](https://downloads.openwrt.org/releases/24.10.8/packages/x86_64/packages/Packages)同时通过 OpenPGP 和 24.10 usign 验签。11 个同名同版 IPK 的整包摘要均与 12 月 11 日不同。实测新版原件全部符合[固定清单](ruby24.go)，已验证缓存导入、读回和控制字段，未安装或执行。旧缓存按原摘要保留，不能当作新版。上游若再次重建，停止下载，先核实新索引和每个包；不自动更新摘要、不跳过校验。
 - 显式缓存按顺序处理，失败时保留此前校验成功项。手动重试会先复核旧文件；只做整组核对时既不修复，也不下载。结果按文件逐一读取，不是原子快照，不作为安装许可。
 - 两项操作仅在非演示 LXC 模式通过现有管理员认证后接受无请求体、无查询参数的 `POST /api/v1/dependency-sets/openwrt-24-ruby/download` 或 `/verify`。前者返回任务编号，后者返回每个固定文件的 `matched`、`missing`、`mismatch` 或 `unreadable`。已有单项导入接口接受固定 ID。
 - 本组不含 OpenClash、Mihomo 或订阅。缓存操作不读写来宾，不启动插件、不装软件，不为 [插件及核心信任缺口](../../cmd/openclash-check/README.md)放行。
 
 ## 校验已有缓存
 
-在非演示面板的「依赖」中，点击固定发布物旁的「校验缓存」。管理器会从本地重新读取文件，核对大小和 SHA-256。根文件系统还会复核归档结构，系统盘会检查 gzip 和 MBR；IPK、APK 不做包内结构验证。结果只适用于本次读取，不等于验签、安装或运行成功。自备文件不参与这项固定摘要校验。
+在非演示面板的「依赖」中，点击固定发布物旁的「校验缓存」。管理器会从本地重新读取文件，核对大小和 SHA-256。根文件系统还会复核归档结构，系统盘会检查 gzip 和 MBR；单项「校验缓存」不解析 IPK、APK 包内结构。结果只适用于本次读取，不等于验签、安装或运行成功。自备文件不参与这项固定摘要校验。
 
 每次只校验一个文件，期间同一条目不能下载、导入或删除。请求设有 2 分钟超时；断开或超时后，若没收到成功结果，请重新核对。校验不会访问发布站点、覆盖或自动修复缓存。提示摘要不符时，不要使用该文件；请核实来源及版本后再重新导入。
 
@@ -46,21 +54,21 @@ LXC 面板「依赖」里展开 **OpenWrt 24.10.8 · Ruby 依赖**。一次可�
 | [iStoreOS 24 Legacy](https://fw.koolcenter.com/iStoreOS/x86_64/version.latest) | `istoreos-24-x86-64` | 24.10.8-2026073111 | 241428616 | `2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c` |
 | [OpenClash IPK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | `openclash-ipk` | 0.48.002 | 10710754 | `f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e` |
 | [OpenClash APK](https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002) | `openclash-apk` | 0.48.002 | 10702048 | `f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b` |
-| OpenWrt 24.10.8 · libruby3.3 | `owrt24-libruby3-3` | 3.3.14-r2 | 1391343 | `a9a8450a9cd948728cad71662d8ac4aa00f15cf7260de9bbf1765cef5df695f2` |
-| OpenWrt 24.10.8 · libyaml | `owrt24-libyaml` | 0.2.5-r1 | 42303 | `ef81f5c420ee4dce419552229d633e9662c0706a9c01f56f5347bcef59ee93b4` |
-| OpenWrt 24.10.8 · ruby | `owrt24-ruby` | 3.3.14-r2 | 2549 | `9b873245d9d5b3f5138c773d7979e4a772774301304ac064636fe4ae7c1fc2e5` |
-| OpenWrt 24.10.8 · ruby-bigdecimal | `owrt24-ruby-bigdecimal` | 3.3.14-r2 | 43772 | `33516da86b15cb4cff92334edd288fe51bd7e3aad68bcc079c9ff5166dfba09c` |
-| OpenWrt 24.10.8 · ruby-date | `owrt24-ruby-date` | 3.3.14-r2 | 64409 | `8cae77180919cb23393a9fc48d667157b878e3b7e09ce118e1a4908be8fd5c9b` |
-| OpenWrt 24.10.8 · ruby-digest | `owrt24-ruby-digest` | 3.3.14-r2 | 25805 | `a3cee4196c9a39b8ae5c1d0b807a8d6fa90b202f1b2977150e5ddbbdc6636f03` |
-| OpenWrt 24.10.8 · ruby-enc | `owrt24-ruby-enc` | 3.3.14-r2 | 10560 | `6f16b8c356290b8848321a415fa8be0a3a5db830575d915624e19d1b3f2c653c` |
-| OpenWrt 24.10.8 · ruby-stringio | `owrt24-ruby-stringio` | 3.3.14-r2 | 13368 | `ff579958ebdc64a171a77b2f7ec14d22df6083c588f7efa6307b1c7d6bcad4c0` |
-| OpenWrt 24.10.8 · ruby-pstore | `owrt24-ruby-pstore` | 3.3.14-r2 | 7936 | `12b58e13937c665a49a11d3da88aeaeb21627522886fafec36215c491c79a95d` |
-| OpenWrt 24.10.8 · ruby-psych | `owrt24-ruby-psych` | 3.3.14-r2 | 35212 | `e3c7931713ae8e6525d521c30f2cbb593abf8a3a7522962e5af7511d137ff771` |
-| OpenWrt 24.10.8 · ruby-yaml | `owrt24-ruby-yaml` | 3.3.14-r2 | 5392 | `ad2399d681134b55217c713a61da184bc0c94249bbe681192bc61fca38bd188a` |
+| OpenWrt 24.10.8 · libruby3.3 | `owrt24-libruby3-3` | 3.3.14-r2 | 1391228 | `ca0d8fcd84bb0489217985ba6c5d18a46a0f98d898eb3f50a4828ab43888bcbe` |
+| OpenWrt 24.10.8 · libyaml | `owrt24-libyaml` | 0.2.5-r1 | 42300 | `8164014d3efa211ef4324383f5d57f6a00d01a2e7fed4b643afa17113bb72f5a` |
+| OpenWrt 24.10.8 · ruby | `owrt24-ruby` | 3.3.14-r2 | 2549 | `01bed1190221e786392c6f618cd2f1bd9c1f69899c84610fb470e8f674d60f44` |
+| OpenWrt 24.10.8 · ruby-bigdecimal | `owrt24-ruby-bigdecimal` | 3.3.14-r2 | 43782 | `2a35bad76df9aafa5efea186b526ff180605eb0a00c5344c6d559ccdf7e65c28` |
+| OpenWrt 24.10.8 · ruby-date | `owrt24-ruby-date` | 3.3.14-r2 | 64408 | `e403613f103141db5c4e775c75a35e7ba8cb0463cdd3ee90c284fcc09a15d475` |
+| OpenWrt 24.10.8 · ruby-digest | `owrt24-ruby-digest` | 3.3.14-r2 | 25830 | `e8b09be1048a6bd15de8686c0384846d639c039d5e852b4b277a89557d4e5746` |
+| OpenWrt 24.10.8 · ruby-enc | `owrt24-ruby-enc` | 3.3.14-r2 | 10566 | `1b6aa6c063decb1b80be10001ab0c441bafcbc58f5d43f9da43e434286388701` |
+| OpenWrt 24.10.8 · ruby-stringio | `owrt24-ruby-stringio` | 3.3.14-r2 | 13369 | `83886b8dd2f7e6d93b24fea759ccf9b4e689bb52f9ec8d79c53b7889ddb6ff00` |
+| OpenWrt 24.10.8 · ruby-pstore | `owrt24-ruby-pstore` | 3.3.14-r2 | 7947 | `dd5be034cfd5953254ca2f6c0f7d60722d0332f77f7890f283510efe5aa7ccc7` |
+| OpenWrt 24.10.8 · ruby-psych | `owrt24-ruby-psych` | 3.3.14-r2 | 35211 | `f8d85e39cc6149bc49c38047aade2bf4f76778b48044406b5f241f2881ab9a6c` |
+| OpenWrt 24.10.8 · ruby-yaml | `owrt24-ruby-yaml` | 3.3.14-r2 | 5390 | `8ff87bd31dc4f0389fe63197a0b9235e488bc395b54fa27365643e6f0e1c0b17` |
 
 [OpenWrt](https://github.com/openwrt/openwrt/blob/v25.12.6/COPYING) 与 [iStoreOS](https://github.com/istoreos/istoreos/blob/istoreos-25.12/COPYING) 的主仓库 COPYING 标注 GPL-2.0-only，其他组件可能使用不同许可证；[OpenClash v0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/LICENSE) 主仓库为 MIT。不要据此推断第三方包、代理内核或数据文件的许可范围。
 
-在仓库根目录可离线重跑面板回调与整组核对回归：`node --test tests/ruby_cache_ui.js` 和 `GOPROXY=off go test -race -run TestRuby24 ./internal/downloads ./cmd/router-manager`。如设置 `FNOS_OPENCLASH_INDEXES` 为本地索引目录的绝对路径，还会复核 11 项固定清单与上述快照的文件名、大小、摘要和依赖顺序；该测试本身不替代独立验签。网络接口使用进程内合成应答，并未获取真实二进制。
+在仓库根目录可离线重跑面板回调与整组核对回归：`node --test tests/ruby_cache_ui.js tests/openclash_inventory_ui.js` 和 `GOPROXY=off go test -race -run TestRuby24 ./internal/downloads ./cmd/router-manager`。[签名和实包复验](../../cmd/openclash-check/ruby.zh-CN.md#24-版实包复验)需要独立保存的索引、签名及 IPK。测试不会联网下载或安装软件。
 
 ### 摘要一致和来源验签是两种检查
 

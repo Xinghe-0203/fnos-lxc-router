@@ -36,16 +36,26 @@ func openRaw(path string) (*os.File, error) {
 type storePin [5]inode
 
 func (c *Client) storage() (storePin, error) {
+	return c.storageMetadata(false)
+}
+
+// The staging name is only for validating a completely new store prior
+// to atomic publication. All actual leases open the fixed .lock.
+func (c *Client) storageMetadata(staging bool) (storePin, error) {
+	lease := ".lock"
+	if staging {
+		lease = initLease
+	}
 	var keys storePin
-	for i, leaf := range []string{".", "prepared", "records", "instances", ".lock"} {
+	for i, leaf := range []string{".", "prepared", "records", "instances", lease} {
 		path := filepath.Join(c.root, leaf)
 		st, err := os.Lstat(path)
 		mode := os.ModeDir | 0700
-		if leaf == ".lock" {
+		if leaf == lease {
 			mode = 0600
 		}
 		if err != nil || !private(st, c.owner, mode) || !noAttrs(path) ||
-			(leaf == ".lock" && st.Size() != 0) || (i > 0 && node(st).Dev != keys[0].Dev) {
+			(leaf == lease && st.Size() != 0) || (i > 0 && node(st).Dev != keys[0].Dev) {
 			return storePin{}, ErrOwnership
 		}
 		keys[i] = node(st)

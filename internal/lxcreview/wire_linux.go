@@ -27,18 +27,26 @@ var ErrUnknown = errors.New("本次结果未确认，请由本机管理员核实
 // Parse rejects even syntactically legal JSON variations. The ticket is
 // never a lookup key for arbitrary targets and cannot select an argument.
 func Parse(raw []byte) (offlinerequest.Action, error) {
+	action, _, err := ParseBinding(raw)
+	return action, err
+}
+
+// ParseBinding derives a local replay guard from the canonical ticket
+// alone, so changing the action cannot make a second attempt admissible.
+// This hash is private to the manager and is not an authorization.
+func ParseBinding(raw []byte) (offlinerequest.Action, [32]byte, error) {
 	var p struct {
 		Ticket string
 		Action offlinerequest.Action
 	}
 	if len(raw) > offlinerequest.MaxBytes || json.Unmarshal(raw, &p) != nil {
-		return "", offlinerequest.ErrInvalid
+		return "", [32]byte{}, offlinerequest.ErrInvalid
 	}
 	expected, err := offlinerequest.Proposal(p.Ticket, p.Action)
 	if err != nil || !bytes.Equal(raw, expected) {
-		return "", offlinerequest.ErrInvalid
+		return "", [32]byte{}, offlinerequest.ErrInvalid
 	}
-	return p.Action, nil
+	return p.Action, sha256.Sum256([]byte(p.Ticket)), nil
 }
 
 // Receipt is released to the panel only after the local terminal has
@@ -56,6 +64,8 @@ func (r Receipt) Valid(action offlinerequest.Action, sent, now time.Time) bool {
 		return false
 	}
 	switch action {
+	case offlinerequest.Prepared:
+		return r.State == "disk-verified"
 	case offlinerequest.Start:
 		return r.State == "running"
 	case offlinerequest.Create, offlinerequest.Stop:

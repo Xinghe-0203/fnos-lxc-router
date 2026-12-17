@@ -31,7 +31,7 @@ type supervisorInputs struct {
 // A prior observation, even after the supervisor has died, cannot be
 // bypassed by asking for a different vault. No code creates or empties it.
 func (s supervisorInputs) privateVault() storage {
-	return storage{filepath.Join(filepath.Dir(s.catalog.dir), ".fnos-lxc-supervision"), s.catalog.owner}
+	return storage{dir: filepath.Join(filepath.Dir(s.catalog.dir), ".fnos-lxc-supervision"), owner: s.catalog.owner}
 }
 
 type supervisorArm struct {
@@ -198,7 +198,17 @@ func (g *cycleSupervisor) dispatch(ctx context.Context, b guardedRows, request w
 	deadline, cancel := context.WithDeadline(ctx, g.watch.Plan.Until)
 	defer cancel()
 	i := g.target.Intent
-	current, err := g.read.observe(deadline, i, cutInserted, b.Rows)
+	// During ordinary withdrawal the controller already saw a ready cut.
+	// Do not mask a regression. On controller loss ours may be the first read.
+	var current removalPin
+	var err error
+	if g.ended {
+		current, err = g.read.observeReady(deadline, i, cutInserted, b.Rows, func(ctx context.Context) bool {
+			return stable() && g.intact() && g.witnessed(ctx) && g.intact() && stable()
+		})
+	} else {
+		current, err = g.read.observe(deadline, i, cutInserted, b.Rows)
+	}
 	if err != nil {
 		return nil, empty, ErrPending
 	}
@@ -267,7 +277,14 @@ func (g *cycleSupervisor) await(cmd *exec.Cmd) {
 	var proof [32]byte
 	if safe && abnormal && !g.spent && g.pinned && ctx.Err() == nil {
 		var stray *lockedDir
-		stray, proof, err = g.catalog.lockWithReport(func(d *lockedDir) [32]byte {
+		catalog := g.catalog
+		if catalog.transfer != nil {
+			// The original direct child really exited and the watch is
+			// still armed. Only this single withdrawal may use a fresh
+			// containment context, never an insertion or a retry.
+			catalog.transfer = catalog.transfer.onRecovery(ctx)
+		}
+		stray, proof, err = catalog.lockWithReport(func(d *lockedDir) [32]byte {
 			return g.afterLoss(ctx, d)
 		})
 		if err != ErrPending {
@@ -307,7 +324,9 @@ func (g *cycleSupervisor) afterLoss(ctx context.Context, d *lockedDir) [32]byte 
 	if err != nil {
 		return none
 	}
-	after, err := g.read.observe(ctx, g.target.Intent, cutRemoved, g.bound.Rows)
+	after, err := g.read.observeReady(ctx, g.target.Intent, cutRemoved, g.bound.Rows, func(ctx context.Context) bool {
+		return stable() && g.intact() && g.witnessed(ctx) && g.intact() && stable()
+	})
 	if err != nil || !uniqueOVSIDs(before.Current.Versions[0], before.Current.Versions[1], before.PortVersion, before.IntfVersion, after.Current.Versions[0], after.Current.Versions[1]) ||
 		!g.witnessed(ctx) || !stable() || !g.intact() || ctx.Err() != nil {
 		return none

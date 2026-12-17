@@ -39,7 +39,7 @@ type LANReview struct {
 // Only the inventory fields are used by readTree and populate. Leave all
 // signer-bound provenance blank: this can never pass Manifest.valid.
 func (r LANReview) inventory() Manifest {
-	return Manifest{SHA256: r.UnsignedRootfsSHA256, TarBytes: r.TarBytes, DataBytes: r.DataBytes, Entries: r.Entries}
+	return Manifest{SHA256: r.UnsignedRootfsSHA256, TarBytes: r.TarBytes, DataBytes: r.DataBytes, Entries: r.Entries, Hardlinks: r.Source.Hardlinks, UserAttrs: r.Source.UserAttrs}
 }
 
 // ReviewLAN rechecks the signed backup against an independently approved
@@ -151,13 +151,17 @@ const (
 	dhcpFile    = "etc/config/dhcp"
 )
 
-// readTree already rejects noncanonical names, hard links, duplicates and
+// readTree already rejects noncanonical names, indirect hard links, duplicates and
 // nondirectory ancestors. For the LAN pair also match the detached NIC's
 // guest ownership/mode policy and reject alternate spellings and link aliases.
 func lanEntry(h *tar.Header) bool {
 	var link string
 	if h.Typeflag == tar.TypeSymlink {
 		link = guestTarget(h.Name, h.Linkname)
+	} else if h.Typeflag == tar.TypeLink {
+		// A LAN rewrite must never also rewrite another path to the same inode.
+		// The reverse ordering is rejected by the regular-file check below.
+		link = h.Linkname
 	}
 	for _, name := range [...]string{"etc", "etc/config", networkFile, dhcpFile} {
 		if strings.EqualFold(link, name) {
@@ -166,7 +170,7 @@ func lanEntry(h *tar.Header) bool {
 		if !strings.EqualFold(h.Name, name) {
 			continue
 		}
-		if h.Name != name || h.Uid != 0 || h.Gid != 0 {
+		if h.Name != name || h.Uid != 0 || h.Gid != 0 || len(h.PAXRecords) != 0 {
 			return false
 		}
 		if name == networkFile || name == dhcpFile {

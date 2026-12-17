@@ -204,6 +204,8 @@ func (v *vault) binding() (string, error) {
 	return sum(encode(keys)), nil
 }
 
+const workspaceReserve = 64 << 20
+
 func (v *vault) room(bytes int64, entries int) bool {
 	var st syscall.Statfs_t
 	if bytes < 0 || entries < 0 || syscall.Fstatfs(int(v.dir.Fd()), &st) != nil || st.Bsize <= 0 {
@@ -211,7 +213,7 @@ func (v *vault) room(bytes int64, entries int) bool {
 	}
 	// Conservative minimum, not a reservation. The controller remains
 	// fail-closed on quotas or ENOSPC. Btrfs can report no inode limit.
-	n := bytes + (64 << 20) + int64(entries)*8192
+	n := bytes + workspaceReserve + int64(entries)*8192
 	return st.Bavail >= uint64(n/st.Bsize+1) && (st.Files == 0 || st.Ffree >= uint64(entries+16))
 }
 func (v *vault) create(name string) (*os.File, error) {

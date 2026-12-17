@@ -31,6 +31,9 @@ type native interface {
 	CheckPrepared(context.Context, string, uint32, uint32) (lxclocal.Prepared, error)
 }
 type transfer interface {
+	ExportApps(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer, *guest.Network) (lxcportable.Manifest, lxcportable.AppData, *lxcportable.LANFileDigests, error)
+	VerifyApps(context.Context, io.Reader, ed25519.PublicKey) (lxcportable.Manifest, lxcportable.AppData, error)
+	MeasureStopped(context.Context, lxcportable.Source, string) (int64, error)
 	Export(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer) (lxcportable.Manifest, error)
 	ExportLAN(context.Context, lxcportable.Source, string, ed25519.PrivateKey, io.Writer, guest.Network) (lxcportable.Manifest, lxcportable.LANFileDigests, error)
 	Verify(context.Context, io.Reader, ed25519.PublicKey) (lxcportable.Manifest, error)
@@ -56,12 +59,14 @@ type request struct {
 
 	LAN               *lanPlan       `json:"lan,omitempty"`
 	OperatorSourceLAN *guest.Network `json:"operatorSourceLAN,omitempty"`
+	SourceAppData     string         `json:"sourceAppDataSHA256,omitempty"`
 }
 type archiveRecord struct {
 	Manifest    lxcportable.Manifest        `json:"manifest"`
 	Artifact    string                      `json:"artifactSHA256"`
 	Size        int64                       `json:"artifactBytes"`
 	SourceFiles *lxcportable.LANFileDigests `json:"sourceFiles,omitempty"`
+	Apps        *lxcportable.AppData        `json:"appData,omitempty"`
 }
 
 type review struct {
@@ -113,13 +118,24 @@ func (r request) valid(verb string) bool {
 	case "export-lan":
 		version = 3
 	}
-	if r.Version != version || (r.LAN != nil) != (version == 2) || (r.OperatorSourceLAN != nil) != (version == 3) ||
+	// v4 is an explicit strict file-inventory option, not a different
+	// archive format. Never accept v4 evidence under older requests or
+	// silently fall back to a capacity/parameter-only operation.
+	if r.Version == 4 {
+		if verb == "measure-export" || verb == "preview-lan" ||
+			(r.exporting() && r.SourceAppData != "") || (!r.exporting() && !hexValue(r.SourceAppData, 64)) {
+			return false
+		}
+	} else if r.Version != version || r.SourceAppData != "" {
+		return false
+	}
+	if (r.LAN != nil) != (version == 2) || (r.OperatorSourceLAN != nil) != (version == 3) ||
 		!hexValue(r.Ticket, 32) || !hexValue(r.Host, 64) || !hexValue(r.Signer, 64) || !hexValue(r.SourceID, 32) ||
 		r.Limit < 1024 || r.Limit > maxTar || r.Limit%512 != 0 {
 		return false
 	}
 	if r.exporting() {
-		return (verb == "review-"+r.Action || verb == r.Action) && r.SourceBinding == "" && r.Revision == 0 && r.Rootfs == "" && r.Artifact == "" && r.UID == 0 && r.GID == 0
+		return (verb == "review-"+r.Action || verb == r.Action || (r.Action == "export" && verb == "measure-export")) && r.SourceBinding == "" && r.Revision == 0 && r.Rootfs == "" && r.Artifact == "" && r.UID == 0 && r.GID == 0
 	}
 	if !hexValue(r.SourceBinding, 64) || !hexValue(r.Rootfs, 64) || !hexValue(r.Artifact, 64) || r.Revision < 2 || r.Revision%2 != 0 {
 		return false

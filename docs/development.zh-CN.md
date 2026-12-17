@@ -197,13 +197,16 @@ PY
 | --- | --- |
 | `GET /status` | 包含 `runtime`、`demo`、`live`、`report`、服务端探测完成时刻 `observedAt`（UTC）以及管理器进程在线时长 `managerUptimeSeconds`。两项时间均不代表旁路由或 OpenClash 的运行时长。 |
 | `GET /bridges` | 当前能核实的网桥名。读取失败时不要退回任意手填桥名。 |
-| `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。缓存存在不表示已安装。 |
+| `GET /dependencies` | 依赖条目、版本、摘要与缓存状态。非演示 LXC 的本地根盘可有 `inventoryPlugin` 格式提示，不是校验或安装回执。 |
 | `POST /dependencies/{id}/download` | 固定发布物异步下载，不接收任意 URL。 |
 | `POST /dependencies/{id}/verify` | 空请求体，手动重读已缓存的固定发布物。同步返回 `id`、`size`、`sha256`；仅通过结构检查的根文件系统和系统盘另有 `structure`（`rootfs` 或 `image`）。不联网、不验签、不安装。 |
+| `POST /dependency-sets/openclash/inventory` | 仅非演示 LXC，空请求体、无参数。重读当前固定派生归档和匹配的插件；仅返回[离线清单](../cmd/openclash-check/README.md#如何解读结果)，不下载、修复或安装。忙碌或核对期间缓存变化返回 409，取消或超时 408，文件不支持或不匹配 422。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
 | `GET /instances`（LXC） | `runtime=lxc`、`instanceControl=unavailable`。不枚举 KVM 文件；`instances=[]` 只说明面板不直接列出受管容器，不能据此判断宿主上没有来宾。`guest.state=unknown` 不是已关机。 |
 | `GET /lxc/review` | 仅启动身份已核实的非演示 FPK。由 `GET /instances` 的 `reviewProtocol=local-once/v1` 标识。手动查询候选窗口，不主动连接。`reason` 为 `not-configured`、`untrusted`、`busy` 或 `local-review-required`，仅最后一个返回 `available=true`，不等于已授权。 |
-| `POST /lxc/review` | 严格匹配[一次性请求](../internal/offlinerequest/README.md)，`application/json`，最多 128 字节。仅[本机 root 终端](native-review.zh-CN.md)明确确认且后端核实最终状态才返回 200 和 `source=local-terminal`、`action`、`state`、`observedAtMs`。409 未能交接，429 请求忙，502 结果未确认。错误不自动重试。 |
+| `POST /lxc/offline/{action}` | 网页面向单次本机核对的断网入口。仅 `prepared`、`create`、`start`、`stop`、`status`，请求体与 `POST /lxc/review` 的同步核对格式相同，路径和正文动作必须相同。请求头 `X-Fnos-Operation` 为独立的随机 32 位小写十六进制查询编号，非全零、不同于票号。`202 accepted` 仅为受理。相同编号、票号和动作的重复请求只返回原受理结果，不再次发送。相同编号改动作或票号返回 409；相同票号换编号、跨入口重复或繁忙返回 429。 |
+| `GET /lxc/offline/result` | 同样的双重认证和 `X-Fnos-Operation`，不带查询串或正文，不触达宿主。核对 `operation`、`action` 和 `phase`：`pending` 等待本机，`not-submitted` 未发送，`unknown` 结果不明，`observed` 才有 `local-terminal` 的回读状态及 `observedAtMs`、`checkedAtMs`。`prepared` 只接受 `disk-verified`，不能用实例状态或恢复回执代替。回执有效期不足 30 秒，查不到编号返回 404。失联时只读查询，禁止重发。详见[交接说明](native-review.zh-CN.md#提交后怎样看结果)。 |
+| `POST /lxc/review` | 旧同步入口不接受 `prepared`。严格匹配[一次性请求](../internal/offlinerequest/README.md)，`application/json`，最多 128 字节。仅[本机 root 终端](native-review.zh-CN.md)明确确认且后端核实最终状态才返回 200 和 `source=local-terminal`、`action`、`state`、`observedAtMs`。409 未能交接，429 请求忙，502 结果未确认。错误不自动重试。 |
 | `POST /lxc/plan` | 仅 LXC 模式，只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空；非空需为清单中的 rootfs 编号，不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 

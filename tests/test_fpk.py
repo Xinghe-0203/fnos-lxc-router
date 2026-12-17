@@ -53,6 +53,13 @@ class StageTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "unexpected stage file: manifest"):
             self.payload(self.stage)
 
+    def test_operator_kit_file_size_before_read(self):
+        kit = self.stage / "app" / verify["KIT"]
+        with kit.open("wb") as fd:
+            fd.truncate(verify["KIT_LIMIT"] + 1)
+        with self.assertRaisesRegex(SystemExit, "invalid stage size"):
+            self.payload(self.stage)
+
     def test_stage_executable_requires_safe_permissions(self):
         exe = self.stage / "app" / verify["BINARY"]
         for mode, reason in ((0o644, "unsafe executable"), (0o775, "unsafe executable"),
@@ -70,6 +77,7 @@ class StageTests(unittest.TestCase):
             ("app/ui/images/icon_64.png", 0o600, "unexpected file mode"),
             ("config/privilege", 0o666, "unexpected file mode"),
             ("wizard/install", 0o755, "unexpected file mode"),
+            ("app/" + verify["KIT"], 0o755, "unexpected file mode"),
             ("app/" + verify["BINARY"], 0o700, "unsafe executable"),
         ):
             with self.subTest(name=name, mode=oct(mode)):
@@ -87,6 +95,7 @@ class StageTests(unittest.TestCase):
             ("app.tgz", 0o600, "unexpected file mode"),
             ("app.tgz", 0o666, "unexpected file mode"),
             ("ui/images/icon_256.png", 0o600, "unexpected file mode"),
+            (verify["KIT"], 0o755, "unexpected file mode"),
             ("ui/", 0o700, "unexpected directory mode"),
             ("ui/", 0o777, "unexpected directory mode"),
             (verify["BINARY"], 0o700, "unsafe executable"),

@@ -8,12 +8,23 @@ import (
 // The only private controller factory for the signed adapter. Neither the
 // inherited target nor round digest is a trust anchor. The child must have
 // its OWN authenticated lookup, not a transport sent by its parent.
-func (a labAssignment) controller(ctx context.Context, pins labPins, port labPort, t cycleTarget, id [32]byte) (controllerInputs, error) {
+func (a labAssignment) controller(ctx context.Context, pins labPins, port labPort, t cycleTarget, id [32]byte, catalog storage) (controllerInputs, error) {
+	if port.native != nil {
+		if ctx == nil {
+			port.native.close()
+			return controllerInputs{}, ErrNoLabProvider
+		}
+		context.AfterFunc(ctx, port.native.close)
+	}
 	o := a.Generation.Owner
 	if t != o.Target {
 		return controllerInputs{}, ErrReview
 	}
 	s, err := a.join(ctx, pins, port, controllerInsert, id)
+	if err != nil {
+		return controllerInputs{}, err
+	}
+	catalog, err = s.catalogForCustody(ctx, catalog)
 	if err != nil {
 		return controllerInputs{}, err
 	}
@@ -43,13 +54,19 @@ func (a labAssignment) controller(ctx context.Context, pins labPins, port labPor
 		}
 		return lease, nil
 	}
-	return controllerInputs{acquire: acquire, read: read, attach: attach, witness: s.witness, bind: s.bind, isolate: s.isolate}, nil
+	return controllerInputs{catalog: catalog, acquire: acquire, read: read, attach: attach,
+		witness: s.witness, bind: s.bind, isolate: s.isolate}, nil
 }
 
 // This boundary remains package-private. A separately approved isolation
 // provider must supply the actual data planes and pinned identities. No
 // production binary constructs one or exports this as a mutation.
 func (scope operatorScope) runLab(ctx context.Context, a labAssignment, pins labPins, port labPort) ([32]byte, error) {
+	// Caller cancellation alone cannot close the independent supervisor
+	// channel before its bounded post-loss withdrawal has finished.
+	if port.native != nil {
+		defer port.native.close()
+	}
 	var none [32]byte
 	id := a.id(pins)
 	if id == none || ctx == nil || ctx.Err() != nil {
@@ -57,6 +74,18 @@ func (scope operatorScope) runLab(ctx context.Context, a labAssignment, pins lab
 	}
 	ctx, cancel := context.WithDeadline(ctx, a.Until)
 	defer cancel()
+	var s *labSession
+	var err error
+	if a.Transfer != (vethOVSRef{}) {
+		s, err = a.join(ctx, pins, port, supervisorWithdraw, id)
+		if err != nil {
+			return none, err
+		}
+		scope.catalog, err = s.catalogForCustody(ctx, scope.catalog)
+		if err != nil {
+			return none, err
+		}
+	}
 	recheck := func(c context.Context) error {
 		probe, err := scope.prepareLab(c, a.Prepared.Receipt)
 		if err != nil {
@@ -70,9 +99,11 @@ func (scope operatorScope) runLab(ctx context.Context, a labAssignment, pins lab
 	if err := recheck(ctx); err != nil {
 		return none, err
 	}
-	s, err := a.join(ctx, pins, port, supervisorWithdraw, id)
-	if err != nil {
-		return none, err
+	if s == nil {
+		s, err = a.join(ctx, pins, port, supervisorWithdraw, id)
+		if err != nil {
+			return none, err
+		}
 	}
 	o := a.Generation.Owner
 	capture, err := port.open.captureSupervisor(ctx, o.Target, o.Epoch)

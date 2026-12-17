@@ -245,6 +245,9 @@ func (open switchDial) observer(before switchObservation, intent portIntent) cyc
 		if q.intent != intent {
 			return nil, ErrActivationTopology
 		}
+		if q.ready != nil {
+			return open.readAfterCommit(ctx, q, before.Endpoint)
+		}
 		raw, _, err := open.read(ctx, switchSelection{cycle: q}, before.Endpoint)
 		return raw, err
 	}

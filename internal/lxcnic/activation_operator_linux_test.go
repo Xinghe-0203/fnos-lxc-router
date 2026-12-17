@@ -29,10 +29,10 @@ func TestOperatorWorker(t *testing.T) {
 	}
 	cwd, err := os.Getwd()
 	check(t, err)
-	if filepath.Base(cwd) != "nic" || os.Getenv("FNOS_UNTRUSTED") != "" {
+	if (filepath.Base(cwd) != "nic" && filepath.Base(cwd) != DirectoryName) || os.Getenv("FNOS_UNTRUSTED") != "" {
 		t.Fatal("unexpected bootstrap")
 	}
-	s := storage{cwd, uint32(os.Geteuid())}
+	s := storage{dir: cwd, owner: uint32(os.Geteuid())}
 	scope := operatorScope{s}
 	scope.controller(t.Context(), privateControllerArgs, func(ctx context.Context, target cycleTarget, round [32]byte) (controllerInputs, error) {
 		if round != [32]byte{} {

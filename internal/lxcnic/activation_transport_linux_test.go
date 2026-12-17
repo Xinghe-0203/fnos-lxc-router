@@ -106,7 +106,7 @@ func TestPinnedSwitchRejectsBeforeDial(t *testing.T) {
 	p := switchObservation{i.Pin, i.Before, sampleEndpoint()}
 	altered := i
 	altered.Attempt[1]++
-	q := cycleSelection{i, cutBefore, ownedRows{}, testID}
+	q := cycleSelection{i, cutBefore, ownedRows{}, testID, nil}
 	for _, edit := range []func(*switchObservation){
 		func(v *switchObservation) { v.Endpoint.Start = 0 },
 		func(v *switchObservation) { v.Pin.Uplink.IfIndex++ },

@@ -18,6 +18,7 @@ type cycleSelection struct {
 	cut    cycleCut
 	rows   ownedRows
 	id     string
+	ready  *readyWindow // local, synchronous only; never encoded or sent to OVSDB
 }
 
 type cycleReader func(context.Context, cycleSelection) ([]byte, error)
@@ -132,6 +133,10 @@ func (s cycleSelection) encode() ([]byte, error) {
 }
 
 func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut, rows ownedRows) (removalPin, error) {
+	return read.observeWindow(ctx, i, cut, rows, nil)
+}
+
+func (read cycleReader) observeWindow(ctx context.Context, i portIntent, cut cycleCut, rows ownedRows, window *readyWindow) (removalPin, error) {
 	var none removalPin
 	want, err := i.cycleProjection(cut, rows)
 	if err != nil || read == nil || ctx == nil || ctx.Err() != nil {
@@ -142,11 +147,12 @@ func (read cycleReader) observe(ctx context.Context, i portIntent, cut cycleCut,
 		return none, ErrActivationTopology
 	}
 	id := hex.EncodeToString(nonce[:])
-	raw, err := read(ctx, cycleSelection{i, cut, rows, id})
+	q := cycleSelection{i, cut, rows, id, window}
+	raw, err := read(ctx, q)
 	if err != nil || ctx.Err() != nil {
 		return none, ErrActivationTopology
 	}
-	return parseCycleReply(i, cut, rows, id, raw, want)
+	return parseCycleReply(i, cut, rows, q.finalID(), raw, want)
 }
 
 // Both the live reader and the offline archive checker derive want from the

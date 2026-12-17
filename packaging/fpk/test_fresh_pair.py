@@ -51,7 +51,7 @@ class FreshPair(unittest.TestCase):
         with self.assertRaises(h.Hold):
             h.export(self.base.dir / "other", {**self.files, "../install": b"not allowed"})
 
-    def test_seed_cannot_ride_in_fpk(self):
+    def test_seed_cannot_be_installed_directly_in_fpk(self):
         f = fixtures.ReturnTests()
         f.setUp()
         self.addCleanup(f.doCleanups)
@@ -60,7 +60,7 @@ class FreshPair(unittest.TestCase):
         f.app["server/" + h.SEED] = self.files[h.SEED]
         f.pack()
         with self.assertRaises(h.Hold):
-            h.package(f.package.read_bytes(), f.manager)
+            h.package(f.package.read_bytes(), f.binaries)
 
     def test_witness_binds_the_separately_approved_seed(self):
         def check(w):
@@ -90,7 +90,7 @@ class FreshPair(unittest.TestCase):
             build.assert_not_called()
 
     @unittest.skipUnless(os.getuid() and os.getgid(), "positive CLI requires a non-root build worker")
-    def test_cli_rebuilds_four_tools_and_only_executes_offline_observer(self):
+    def test_cli_rebuilds_all_tools_and_only_executes_offline_observer(self):
         package = Path(self.base.common[2])
         package.write_bytes(b"package")
         package.chmod(0o600)
@@ -142,7 +142,7 @@ class FreshPair(unittest.TestCase):
                           h.fpk.digest(witness), sha("recipe"))
             self.assertEqual(audited["status"], "offline_witness_consistent_only")
             self.assertEqual(verified, [self.trace])
-            self.assertEqual(built, [*h.TOOLS, h.SEED] * 3)
+            self.assertEqual(built, list(h.INVENTORY_TOOLS) * 3)
             self.assertEqual([c.args[3] for c in snapshot.call_args_list], [True] * 3)
 
 

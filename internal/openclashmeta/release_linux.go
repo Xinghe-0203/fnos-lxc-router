@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"fnos-router/internal/downloads"
@@ -29,6 +30,7 @@ type IPK struct {
 // No URL, shell fragments, command options, subscriptions or host paths.
 type Release struct {
 	RootSHA256, InitialDBSHA256, IndexSHA256 string
+	AddonIndexSHA256, AddonKeySHA256         string
 	GuestKeySHA256                           [3]string // SHA-256 of each current public-key file, sorted
 	Packages                                 [13]IPK   // 11 dependencies, managed core IPK, LuCI plugin
 	CoreExecutableSHA256                     string
@@ -39,9 +41,10 @@ type Approvals struct {
 }
 
 type releasePolicy struct {
-	release             Release
-	sourceKey, buildKey [ed25519.PublicKeySize]byte
-	guest               profile
+	release                  Release
+	rubyIndexSHA, rubyKeySHA string
+	sourceKey, buildKey      [ed25519.PublicKeySize]byte
+	guest                    profile
 }
 
 // Only a reviewed source change can populate these keys AND exact core
@@ -62,7 +65,7 @@ func pinned24() releasePolicy {
 		r.Packages[i] = IPK{a.Name, a.Version, a.Arch, a.SHA256, a.Size}
 	}
 	r.Packages[12] = IPK{pluginName, pluginVersion, p.arch, p.pluginSHA, p.pluginSize}
-	return releasePolicy{release: r, guest: p}
+	return releasePolicy{release: r, guest: p, rubyIndexSHA: downloads.Ruby24IndexSHA, rubyKeySHA: rubyKeySHA}
 }
 
 func validDigest(v string) bool {
@@ -83,14 +86,17 @@ func (r Release) digest() [32]byte {
 }
 
 func claim(role string, digest [32]byte) []byte {
-	return append([]byte("fnos-router/guest-opkg-24/v1/"+role+"\x00"), digest[:]...)
+	return append([]byte("fnos-router/guest-opkg-24/v2/"+role+"\x00"), digest[:]...)
 }
 
 func (p releasePolicy) trusted(s Approvals) bool {
 	r := p.release
 	if p.sourceKey == [32]byte{} || p.buildKey == [32]byte{} || p.sourceKey == p.buildKey ||
 		!validDigest(r.RootSHA256) || !validDigest(r.InitialDBSHA256) || !validDigest(r.CoreExecutableSHA256) ||
-		r.RootSHA256 != p.guest.rootSHA || r.IndexSHA256 != downloads.Ruby24IndexSHA || p.guest.manager != "opkg" || p.guest.format != "ipk" ||
+		r.RootSHA256 != p.guest.rootSHA || r.IndexSHA256 != p.rubyIndexSHA || !validDigest(p.rubyIndexSHA) ||
+		!validDigest(p.rubyKeySHA) || !slices.Contains(r.GuestKeySHA256[:], p.rubyKeySHA) ||
+		!validDigest(r.AddonIndexSHA256) || r.IndexSHA256 == r.AddonIndexSHA256 ||
+		!validDigest(r.AddonKeySHA256) || !slices.Contains(r.GuestKeySHA256[:], r.AddonKeySHA256) || p.guest.manager != "opkg" || p.guest.format != "ipk" ||
 		r.Packages[11].Name != "mihomo" || r.Packages[12] != (IPK{pluginName, pluginVersion, p.guest.arch, p.guest.pluginSHA, p.guest.pluginSize}) {
 		return false
 	}
@@ -164,6 +170,9 @@ func media(ctx context.Context, p releasePolicy, source func(context.Context, st
 		if err != nil || int64(len(b)) != pkg.Size || sum([]byte(b)) != pkg.SHA256 {
 			return Payload{}, ErrMedia
 		}
+		if i == 11 && !checkedCoreIPK(ctx, b, p.release.CoreExecutableSHA256) {
+			return Payload{}, ErrMedia
+		}
 		if i == 12 {
 			if _, err := verifiedPlugin(strings.NewReader(b), p.guest); err != nil {
 				return Payload{}, ErrMedia
@@ -171,7 +180,10 @@ func media(ctx context.Context, p releasePolicy, source func(context.Context, st
 		} else {
 			// Also reject a naked core executable, mislabeled package or
 			// unsupported control format even if its bytes were reviewed.
-			m, err := ipk([]byte(b))
+			// Only accept a folded final Description for the exact full-file
+			// Ruby pins above. Do not broaden the plugin or core parser.
+			multiline := i < len(ruby) && pkg.SHA256 == ruby[i].SHA256 && pkg.Size == ruby[i].Size
+			m, err := ipkControl([]byte(b), multiline)
 			if err != nil || m.Name != pkg.Name || m.Version != pkg.Version || m.Arch != pkg.Arch {
 				return Payload{}, ErrMedia
 			}

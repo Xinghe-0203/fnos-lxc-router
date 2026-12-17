@@ -47,6 +47,10 @@ cmp -s -- "$manager" app/server/router-manager || {
     exit 1
 }
 chmod 755 app/server/router-manager
+# Only the manager is installed as an executable. Keep the independent
+# operator tools in one data file; pin its digest across fnpack and smoke.
+kit_sha=$(python3 -IB "$root/operator_kit.py" app/server/router-manager app/server/operator-kit.tar)
+[[ $kit_sha =~ ^[a-f0-9]{64}$ ]] || exit 1
 for item in manifest config/{privilege,resource} app/ui/config wizard/{install,upgrade,uninstall}; do
     install -m644 "$root/src/$item" "$item"
 done
@@ -66,12 +70,12 @@ cp ICON_256.PNG app/ui/images/icon_256.png
 # The private top-level staging directory remains 0700.
 chmod 755 app app/server app/ui app/ui/images config cmd wizard
 chmod 644 app/ui/images/icon_64.png app/ui/images/icon_256.png
-python3 "$root/verify.py" "$stage" "$manager"
+python3 -IB "$root/verify.py" "$stage" "$manager" "$kit_sha"
 if [[ ${2:-} == --prepare-signer ]]; then
     # Deliver the application tree only. Never ask for keys, run fnpack,
     # invoke an external validator or publish an installer from this path.
     bash "$root/smoke.sh" "$stage" --offline
-    python3 "$root/verify.py" "$stage" "$manager"
+    python3 -IB "$root/verify.py" "$stage" "$manager" "$kit_sha"
     input=$(mktemp --tmpdir="$TMPDIR" 'fnos-router-signer-input.XXXXXXXX.tar')
     trap 'rm -rf -- "$stage"; rm -f -- "$input"' EXIT
     env -u TAR_OPTIONS tar --format=ustar --sort=name --mtime=@0 --numeric-owner \
@@ -91,7 +95,7 @@ if [[ -n ${FNOS_VALIDATOR:-} ]]; then python3 "$FNOS_VALIDATOR" "$stage"; fi
 # member without changing the caller's umask or publishing its output.
 (umask 022; "$fnpack" build --nosign)
 chmod 600 fnos-router.fpk
-python3 "$root/verify.py" fnos-router.fpk "$manager"
+python3 -IB "$root/verify.py" fnos-router.fpk "$manager" "$kit_sha"
 version=$(awk '$1=="version"{print $3}' manifest)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'unsafe version' >&2; exit 1; }
 name="fnos-router-$version-x86-preview-unsigned.fpk"

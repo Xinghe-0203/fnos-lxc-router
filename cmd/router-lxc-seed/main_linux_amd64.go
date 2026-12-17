@@ -1,5 +1,5 @@
-// router-lxc-seed is a standalone local operator tool, never an FPK
-// component, broker, setuid program, web route or unattended installer.
+// router-lxc-seed is an independent local operator tool archived as data in
+// the FPK. Never a broker, setuid program, web route or unattended installer.
 package main
 
 import (
@@ -18,11 +18,12 @@ import (
 	"time"
 
 	"fnos-router/internal/lxclocal"
+	"fnos-router/internal/lxcportable"
 	"fnos-router/internal/lxcseed"
 )
 
 var (
-	denied    = errors.New("仅限本机管理员在前台控制终端执行 router-lxc-seed inspect、prepare 或 verify。未能核实输入、目标或本次授权。")
+	denied    = errors.New("仅限本机管理员在前台控制终端执行 router-lxc-seed inspect、prepare 或 verify（iStoreOS 须加 -istore24 或 -istore25）。未能核实输入、目标或本次授权。")
 	uncertain = errors.New("无法确认新装磁盘的最终状态。请保留现场，使用原始操作单独立核对，禁止重试或覆盖。")
 )
 
@@ -41,6 +42,7 @@ type console interface {
 }
 
 type command struct {
+	major   lxcseed.IStore
 	host    receiver
 	term    console
 	load    func() (lxcseed.Request, [32]byte, error)
@@ -57,9 +59,26 @@ type review struct {
 	digest             string
 }
 
-func known(args []string) bool {
-	return len(args) == 1 && (args[0] == "inspect" || args[0] == "prepare" || args[0] == "verify")
+func selectSeed(args []string) (string, lxcseed.IStore, bool) {
+	if len(args) != 1 {
+		return "", 0, false
+	}
+	verb, suffix, found := strings.Cut(args[0], "-")
+	if verb != "inspect" && verb != "prepare" && verb != "verify" {
+		return "", 0, false
+	}
+	if !found {
+		return verb, 0, true
+	}
+	switch suffix {
+	case "istore24":
+		return verb, lxcseed.IStore24, true
+	case "istore25":
+		return verb, lxcseed.IStore25, true
+	}
+	return "", 0, false
 }
+func known(args []string) bool { _, _, ok := selectSeed(args); return ok }
 
 func (c command) current(ctx context.Context, r review) bool {
 	if ctx.Err() != nil || !c.term.foreground() {
@@ -85,7 +104,15 @@ func (c command) review(ctx context.Context) (review, error) {
 		return review{}, denied
 	}
 	p, e := c.inspect(ctx, req)
-	if e != nil || p.SourceSHA256 != lxcseed.SourceSHA256 || p.UIDBase != req.UIDBase || p.GIDBase != req.GIDBase ||
+	pin := lxcseed.SourceSHA256
+	if c.major != 0 {
+		layout, err := c.major.Layout()
+		if err != nil || p.Schema != lxcseed.IStoreSchema {
+			return review{}, denied
+		}
+		pin = layout.Image.SHA256
+	}
+	if e != nil || p.IStore.Major != c.major || p.SourceSHA256 != pin || p.UIDBase != req.UIDBase || p.GIDBase != req.GIDBase ||
 		p.MAC != req.Network.MAC || p.AddressMode != req.Network.AddressMode || p.Address != req.Network.Address ||
 		p.Gateway != req.Network.Gateway || len(req.Network.DNS) > 3 {
 		return review{}, denied
@@ -93,7 +120,7 @@ func (c command) review(ctx context.Context) (review, error) {
 	var dns [3]string
 	copy(dns[:], req.Network.DNS)
 	r := review{req, stamp, dest, p, p.Fingerprint()}
-	if p.DNS != dns || len(r.digest) != 64 || r.digest == lxcseed.SourceSHA256 || !c.current(ctx, r) {
+	if p.DNS != dns || len(r.digest) != 64 || r.digest == pin || !c.current(ctx, r) {
 		return review{}, denied
 	}
 	again, e := c.host.Receiver(ctx, req.UIDBase, req.GIDBase)
@@ -110,7 +137,14 @@ func (c command) describe(ctx context.Context, r review) error {
 	}
 	// All network data is bounded and validated. JSON escapes controls;
 	// display only on the verified controlling terminal.
-	summary := fmt.Sprintf("新装 OpenWrt 25.12.6 x86-64，仅离线根盘。不创建实例、不启动、不接网。\n目标标识 %x\n%s\n", r.destination, data)
+	summary := fmt.Sprintf("新装 OpenWrt 25.12.6 x86-64，仅离线根盘。配方 v2 不启用 sysntpd，不修改旧盘、不创建实例、不启动、不接网。\n目标标识 %x\n%s\n", r.destination, data)
+	if c.major != 0 {
+		layout, e := c.major.Layout()
+		if e != nil {
+			return denied
+		}
+		summary = fmt.Sprintf("新装 iStoreOS %s x86-64 隔离根盘。已核对独立登记的来源与构建签名，不代表联网或实机验收。\n不启用公网服务、DHCP 服务、自动挂载、插件或核心。不创建实例、不启动、不接网。\n另有隔离策略：精简系统初始化、控制台和热插拔；省略 %d 项，收回 10 个 setuid 位。请对照隔离首盘清单逐项核对。\n目标标识 %x\n%s\n", layout.Image.Version, r.recipe.IStore.OmittedEntries, r.destination, data)
+	}
 	return c.term.display(ctx, summary)
 }
 
@@ -123,7 +157,11 @@ func (c command) confirm(ctx context.Context, r review) (time.Time, error) {
 	limit := c.now().Add(time.Minute)
 	prompt, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	message := fmt.Sprintf("请独立核对上游签名、专用映射、目标标识、配方和三项变化。\n仅在确认无误后，60 秒内输入一行 PREPARE <另行核准的64位配方摘要> %s\n不接受原包摘要；其他输入取消。\n", token)
+	changes := fmt.Sprintf("全部 %d 项变化", len(r.recipe.Changes))
+	if c.major != 0 {
+		changes = "4 项主要变化以及完整隔离策略、删减清单与签名者指纹"
+	}
+	message := fmt.Sprintf("请独立核对上游签名、专用映射、目标标识、配方和%s。\n仅在确认无误后，60 秒内输入一行 PREPARE <另行核准的64位配方摘要> %s\n不接受原包摘要；其他输入取消。\n", changes, token)
 	if c.term.display(prompt, message) != nil {
 		return time.Time{}, denied
 	}
@@ -191,14 +229,15 @@ func (c command) verify(ctx context.Context, r review) error {
 }
 
 func (c command) run(ctx context.Context, args []string) error {
-	if !known(args) || ctx == nil || c.host == nil || c.term == nil || c.load == nil || c.inspect == nil || c.now == nil {
+	verb, major, ok := selectSeed(args)
+	if !ok || major != c.major || ctx == nil || c.host == nil || c.term == nil || c.load == nil || c.inspect == nil || c.now == nil {
 		return denied
 	}
 	r, e := c.review(ctx)
 	if e != nil || c.describe(ctx, r) != nil {
 		return denied
 	}
-	switch args[0] {
+	switch verb {
 	case "inspect":
 		if !c.current(ctx, r) || c.term.display(ctx, "只读核对，未写入。配方 SHA-256 "+r.digest+"\n") != nil {
 			return denied
@@ -264,6 +303,12 @@ func execute(args []string) error {
 	ctx, cancel := context.WithTimeout(sig, 4*time.Minute)
 	defer cancel()
 	c := command{host: lxclocal.New(), term: t, load: lxcseed.Manifest, inspect: lxcseed.Inspect, prepare: lxcseed.Prepare, random: rand.Reader, now: time.Now}
+	_, major, _ := selectSeed(args)
+	if major != 0 {
+		backend := lxcportable.IStoreSeed{Major: major}
+		c.major = major
+		c.load, c.inspect, c.prepare = major.Manifest, backend.Inspect, backend.Prepare
+	}
 	return c.run(ctx, args)
 }
 

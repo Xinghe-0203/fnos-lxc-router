@@ -150,7 +150,7 @@ func newOwnedVethLab(t *testing.T) *ownedVethLab {
 	d.close()
 	dst := filepath.Join(filepath.Dir(m.store.dir), DirectoryName)
 	check(t, os.Rename(m.store.dir, dst))
-	l := &ownedVethLab{s: storage{dst, m.store.owner}}
+	l := &ownedVethLab{s: storage{dir: dst, owner: m.store.owner}}
 	tg := labTarget(i)
 	p := vethCreatePlan{Owner: vethOwner{tg, [32]byte{16}, [32]byte{17}, 81, 92},
 		Init: vethNode{3, 31}, Root: vethNode{4, 41}, PeerIDs: [2]uint32{0, 9},

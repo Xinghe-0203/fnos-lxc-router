@@ -21,10 +21,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import compare_return as fpk
+import operator_kit as kit
 
 MANAGER, REVIEW, OBSERVER = "router-manager", "router-lxc-review", "router-lxc-acceptance"
 SEED = "router-lxc-seed"
 TOOLS = (MANAGER, REVIEW, OBSERVER)
+# All first-party operator bytes travel in one inert file. This must not
+# expand either debug pair's export scope or enroll the reference OVS worker.
+INVENTORY_TOOLS = (MANAGER, *kit.TOOLS)
 FILES = {"pair.json", REVIEW, OBSERVER}
 FRESH_SCHEMA = "fnos-helper-pair/fresh-v1"
 SEED_PROOFS = {"approvedSeedSource", "separateSeedInstall", "seedInspect", "seedPrepare", "seedVerify"}
@@ -37,7 +41,8 @@ PROOFS = {"targetSupport", "appCenterInstall", "approvedHelperSource", "separate
 ACCESS = {"anonymous": "denied", "ordinary": "denied", "ordinaryWithKey": "denied",
           "adminWithoutKey": "denied", "adminWithKey": "desktop", "nonRootHelper": "denied",
           "submission": "fnos-gateway", "confirmation": "separate-tty"}
-USAGE = """helper_pair.py export TREE TARGET_VERSION FPK FPK_SHA256 NEW_PRIVATE_DIR
+USAGE = """helper_pair.py inspect-kit TREE TARGET_VERSION FPK FPK_SHA256
+helper_pair.py export TREE TARGET_VERSION FPK FPK_SHA256 NEW_PRIVATE_DIR
 helper_pair.py check  TREE TARGET_VERSION FPK FPK_SHA256 PRIVATE_DIR APPROVED_PAIR_SHA256
 helper_pair.py audit  TREE TARGET_VERSION FPK FPK_SHA256 PRIVATE_DIR APPROVED_PAIR_SHA256 EVIDENCE_DIR LAUNCH_SHA256 WITNESS_SHA256 RECIPE_SHA256
 For first disk preparation use export-fresh, check-fresh, audit-fresh with the same arguments."""
@@ -101,13 +106,18 @@ def command(argv, cwd, env, data=b""):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
-def snapshot(tree, dest, env, fresh=False):
+def snapshot(tree, dest, env, fresh=False, *, inventory=False):
     """Read exact tracked blobs. No checkout, untracked embeds, filters or project scripts."""
     git = ["/usr/bin/git", "--no-optional-locks", "--no-replace-objects"]
     paths = ["go.mod", "internal", *(f"cmd/{t}" for t in TOOLS), "packaging/fpk/src",
-             "packaging/fpk/assets", "packaging/fpk/verify.py", "packaging/fpk/compare_return.py"]
+             "packaging/fpk/assets", "packaging/fpk/verify.py", "packaging/fpk/compare_return.py",
+             "packaging/fpk/operator_kit.py"]
     if fresh:
         paths.extend(["cmd/" + SEED, "packaging/fpk/helper_pair.py"])
+    if inventory:
+        need(fresh, "incomplete_inventory")
+        paths.extend("cmd/" + name for name in INVENTORY_TOOLS if name not in (*TOOLS, SEED))
+        paths.extend("packaging/fpk/" + name for name in ("build.sh", "smoke.sh", "return_inventory.py"))
     need(command(git + ["cat-file", "-t", tree], ROOT, env) == b"tree\n", "expected_tree")
     listing = command(git + ["ls-tree", "-rlz", tree, "--", *paths], ROOT, env)
     entries = {}
@@ -145,10 +155,20 @@ def snapshot(tree, dest, env, fresh=False):
         need("packaging/fpk/helper_pair.py" in hashes and
              any(p.startswith("cmd/" + SEED + "/") and p.endswith(".go") for p in hashes),
              "missing_fresh_source")
+    if inventory:
+        # The package verifier reads lifecycle files from the local trusted
+        # checkout, including the fallback for deliberately absent no-op hooks.
+        # Reject extra files there, even when Git itself ignores them.
+        need(all(path in hashes for path in paths if path.startswith("packaging/") and
+                 path not in ("packaging/fpk/src", "packaging/fpk/assets")), "missing_inventory_source")
+        for subdir in ("src", "assets"):
+            for item in (HERE / subdir).rglob("*"):
+                need(not item.is_symlink() and (item.is_dir() or item.relative_to(ROOT).as_posix() in hashes),
+                     "untracked_package_input")
     return fpk.digest(canonical(hashes))
 
 
-def package(data, manager):
+def package(data, binaries):
     """Bounded fnpack 1.3.4 debug subset; signed returns have a different gate."""
     try:
         outer = fpk.files(fpk.gunzip(data), fpk.OUTER | {"app.tgz"})
@@ -156,20 +176,57 @@ def package(data, manager):
         meta = fpk.strict_manifest(outer["manifest"])
         need(meta.get("checksum") == hashlib.md5(nested, usedforsecurity=False).hexdigest(),
              "invalid_debug_package_checksum")
-        inner = fpk.files(fpk.gunzip(nested), fpk.INNER | fpk.CONFIG)
+        inner = fpk.files(fpk.gunzip(nested, app=True), fpk.INNER | fpk.CONFIG)
         for name in fpk.CONFIG:
             need(inner.pop(name) == outer[name], "conflicting_config")
-        need(inner[fpk.BINARY] == manager, "different_manager")
-        fpk.verify_contents(outer, inner)
+        need(tuple(binaries) == INVENTORY_TOOLS and inner[fpk.BINARY] == binaries[MANAGER],
+             "different_manager_or_tool_set")
+        fpk.verify_contents(outer, inner, rebuilt_tools={k: binaries[k] for k in kit.TOOLS})
         return meta
     except SystemExit:
         raise Hold("unexpected_debug_package") from None
 
 
-def build(work, tree, target, source, expected, fresh=False):
+def verified_inventory(work, tree, target, source, expected):
     need(pin(tree, 40) and pin(expected), "invalid_build_pin")
     data = read(source, fpk.LIMIT, private=False)
     need(fpk.digest(data) == expected, "package_pin_mismatch")
+    inputs, toolchain, bins = rebuild(work, tree, True, inventory=True)
+    meta = package(data, bins)
+    need(version(target) >= version(meta["os_min_version"]), "target_too_old")
+    need(distinct([expected, inputs, *(fpk.digest(val) for val in bins.values())]), "duplicate_build_digest")
+    return meta, inputs, toolchain, bins
+
+
+def inspect_kit(work, tree, target, source, expected):
+    need(source.is_absolute(), "absolute_paths_required")
+    meta, inputs, go, binaries = verified_inventory(work, tree, target, source, expected)
+    tools = {k: binaries[k] for k in kit.TOOLS}
+    return {"status": "debug_kit_bytes_only", "tree": tree, "target": target,
+            "app": meta["appname"], "version": meta["version"], "go": go,
+            "inputsSha256": inputs, "packageSha256": expected,
+            "managerSha256": fpk.digest(binaries[MANAGER]),
+            "operatorKitSha256": fpk.digest(kit.encode(binaries[MANAGER], tools)),
+            "bundledToolSha256": {name: fpk.digest(data) for name, data in tools.items()},
+            "signatureVerified": False, "workerEnrollmentVerified": False,
+            "platformApproved": False, "installationVerified": False, "releaseAuthorized": False}
+
+
+def build(work, tree, target, source, expected, fresh=False):
+    meta, inputs, toolchain, all_bins = verified_inventory(work, tree, target, source, expected)
+    selected = (*TOOLS, SEED) if fresh else TOOLS
+    bins = {name: all_bins[name] for name in selected}
+    pair = {"schema": FRESH_SCHEMA if fresh else "fnos-helper-pair/v1",
+            "app": meta["appname"], "version": meta["version"],
+            "target": target, "arch": "amd64", "go": toolchain, "tree": tree, "inputsSha256": inputs,
+            "packageSha256": expected, "kind": "unsigned-debug-only", "profile": "linux-amd64-v1-static",
+            "binaries": {key: fpk.digest(val) for key, val in bins.items()}}
+    return pair, {"pair.json": canonical(pair), **{name: val for name, val in bins.items() if name != MANAGER}}
+
+
+def rebuild(work, tree, fresh, *, inventory=False):
+    """Build from exact tracked objects; execute none of the resulting programs."""
+    need(pin(tree, 40) and (not inventory or fresh), "invalid_build_pin")
     go = shutil.which("go")
     need(go and os.path.isabs(go), "trusted_go_required")
     env = dict(PATH="/usr/bin:/bin", HOME=str(work), TMPDIR=str(work), LC_ALL="C",
@@ -181,11 +238,11 @@ def build(work, tree, target, source, expected, fresh=False):
     env["GOCACHE"] = str(work / "cache")
     src = work / "source"
     src.mkdir()
-    inputs = snapshot(tree, src, env, fresh)
+    inputs = snapshot(tree, src, env, fresh, inventory=inventory)
     toolchain = command([go, "version"], src, env).decode("ascii").strip()
     need(re.fullmatch(r"go version go1\.[0-9]+(?:\.[0-9]+)? linux/amd64", toolchain), "unexpected_go")
     bins = {}
-    tools = TOOLS + (SEED,) if fresh else TOOLS
+    tools = INVENTORY_TOOLS if inventory else TOOLS + (SEED,) if fresh else TOOLS
     for name in tools:
         exe = work / name
         command([go, "build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w",
@@ -194,15 +251,7 @@ def build(work, tree, target, source, expected, fresh=False):
         need(b"ELF64" in elf and b"X86-64" in elf and b"INTERP" not in elf and b"(NEEDED)" not in elf,
              "not_static_amd64")
         bins[name] = exe.read_bytes()
-    meta = package(data, bins[MANAGER])
-    need(version(target) >= version(meta["os_min_version"]), "target_too_old")
-    pair = {"schema": FRESH_SCHEMA if fresh else "fnos-helper-pair/v1",
-            "app": meta["appname"], "version": meta["version"],
-            "target": target, "arch": "amd64", "go": toolchain, "tree": tree, "inputsSha256": inputs,
-            "packageSha256": expected, "kind": "unsigned-debug-only", "profile": "linux-amd64-v1-static",
-            "binaries": {key: fpk.digest(val) for key, val in bins.items()}}
-    need(distinct([expected, inputs, *pair["binaries"].values()]), "duplicate_build_digest")
-    return pair, {"pair.json": canonical(pair), **{name: bins[name] for name in tools if name != MANAGER}}
+    return inputs, toolchain, bins
 
 
 def artifacts(files):
@@ -318,16 +367,24 @@ def audit(work, evidence, pair, launch, witness_pin, rootfs):
 
 def main(args):
     mode = args[0].removesuffix("-fresh") if args else ""
-    if len(args) != {"export": 6, "check": 7, "audit": 11}.get(mode, -1):
+    inspect = mode == "inspect-kit"
+    if len(args) != {"export": 6, "check": 7, "audit": 11, "inspect-kit": 5}.get(mode, -1) or (
+            inspect and args[0] != mode):
         print(USAGE, file=sys.stderr)
         return 2
-    action, tree, target, package_path, package_pin, bundle_path, *extra = args
+    action, tree, target, package_path, package_pin, *rest = args
     fresh = action != mode
     os.umask(0o077)
     try:
         need(0 < os.getuid() == os.geteuid() and 0 < os.getgid() == os.getegid(), "nonroot_required")
-        need(distinct([package_pin, *extra[:1], *extra[2:]]), "invalid_or_duplicate_pins")
         version(target)
+        if inspect:
+            with tempfile.TemporaryDirectory(prefix="fnos-kit.") as temp:
+                report = inspect_kit(Path(temp).resolve(), tree, target, Path(package_path), package_pin)
+            print(canonical(report).decode("ascii"), end="")
+            return 0
+        bundle_path, *extra = rest
+        need(distinct([package_pin, *extra[:1], *extra[2:]]), "invalid_or_duplicate_pins")
         bundle = Path(bundle_path)
         need(bundle.is_absolute() and Path(package_path).is_absolute() and
              (mode != "audit" or Path(extra[1]).is_absolute()), "absolute_paths_required")

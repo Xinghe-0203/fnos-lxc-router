@@ -404,3 +404,17 @@ func TestLossOfLocalSessionInvalidatesAllCopies(t *testing.T) {
 		})
 	}
 }
+
+func TestDiskSealAndInstanceSnapshotsAreDisjoint(t *testing.T) {
+	disk := Snapshot{Identity: [32]byte{9}, State: "disk-verified"}
+	for _, a := range []Action{Prepared, Status, Create, Start, Stop} {
+		if disk.allows(a) != (a == Prepared) {
+			t.Fatal("disk became an instance action")
+		}
+	}
+	for _, s := range []Snapshot{{State: "disk-verified"}, sample("disk-verified"), sample("bound"), sample("stopped"), sample("create-checked"), sample("running")} {
+		if s.allows(Prepared) {
+			t.Fatal("instance or missing seal authorized a disk observation")
+		}
+	}
+}

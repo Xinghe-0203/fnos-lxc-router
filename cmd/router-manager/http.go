@@ -81,6 +81,8 @@ type Server struct {
 	exporting  map[string]bool
 	panelRead  func() guestObservation
 	review     reviewGate
+	rootProbe  func(context.Context) (rootEvidence, error)
+	rootCheck  sync.Mutex
 	lxcProbe   func(context.Context) lxcprobe.Report
 	lxcBridges func(context.Context) ([]string, error)
 	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
@@ -130,6 +132,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/verify", s.verifyArtifact)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/import", s.importArtifact)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openclash/inventory", s.openClashInventory)
 	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/download", s.downloadRuby24)
 	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/verify", s.verifyRuby24)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.job)
@@ -138,6 +141,8 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/v1/instances", s.instances)
 	s.mux.HandleFunc("GET /api/v1/lxc/review", s.lxcReview)
 	s.mux.HandleFunc("POST /api/v1/lxc/review", s.lxcReview)
+	s.mux.HandleFunc("POST /api/v1/lxc/offline/{action}", s.lxcReview)
+	s.mux.HandleFunc("GET /api/v1/lxc/offline/result", s.lxcResult)
 	s.mux.HandleFunc("POST /api/v1/instances", s.createInstance)
 	s.mux.HandleFunc("POST /api/v1/instances/{id}/{action}", s.action)
 	s.mux.HandleFunc("POST /api/v1/import", s.importInstance)
@@ -244,10 +249,14 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		report = s.vm.Preflight(r.Context())
 	}
 	observedAt := time.Now()
-	jsonOut(w, 200, map[string]any{
+	result := map[string]any{
 		"demo": s.cfg.Demo, "live": s.cfg.Live, "runtime": s.cfg.Runtime, "report": report,
 		"observedAt": observedAt.UTC(), "managerUptimeSeconds": int64(observedAt.Sub(s.startedAt) / time.Second),
-	})
+	}
+	if probe := s.observeRoot(r); probe != nil {
+		result["localBackend"] = probe
+	}
+	jsonOut(w, 200, result)
 }
 func (s *Server) bridges(w http.ResponseWriter, r *http.Request) {
 	b, err := s.bridgesFor(r.Context())
@@ -312,7 +321,7 @@ func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dependencies(w http.ResponseWriter, r *http.Request) {
-	jsonOut(w, 200, s.dl.Catalog())
+	jsonOut(w, 200, s.dependencyCatalog())
 }
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
@@ -436,6 +445,9 @@ func (s *Server) stopJobs() []<-chan struct{} {
 	defer s.mu.Unlock()
 	s.cancelJobs()
 	var running []<-chan struct{}
+	if done := s.review.draining(); done != nil {
+		running = append(running, done)
+	}
 	for _, j := range s.jobs {
 		if j.Status == "running" {
 			running = append(running, j.finished)

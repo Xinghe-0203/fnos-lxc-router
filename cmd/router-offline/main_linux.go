@@ -19,6 +19,8 @@ import (
 )
 
 const help = `用法（独立 Linux 测试机的本地管理员）：
+  router-offline check-detached <Incus 证书 SHA256> <实验实例 UUID> <镜像 SHA256> <池>
+    仅读 fnos-router-lab 关机配置，不证明实际 OVS 隔离，不授权启停或挂网。
   router-offline maintenance hold|status
   router-offline maintenance release <本次 holdId>
   router-offline reserve <已验证的 Incus 镜像指纹> <本地存储池>
@@ -57,7 +59,7 @@ func execute(args []string) error {
 		if len(args) != 3 {
 			return errors.New(help)
 		}
-	case "reconcile":
+	case "reconcile", "check-detached":
 		if len(args) != 5 {
 			return errors.New(help)
 		}
@@ -81,6 +83,9 @@ func execute(args []string) error {
 	defer cancelSignal()
 	ctx, cancel := context.WithTimeout(cancelCtx, 2*time.Minute)
 	defer cancel()
+	if args[0] == "check-detached" {
+		return writeDetached(ctx, os.Stdout, args[1:], incuslocal.New().CheckDetached)
+	}
 	if args[0] == "panel-pin" || args[0] == "panel-sample" {
 		return writePanelObservation(ctx, os.Stdout, ledger, args[1], args[0] == "panel-pin", incuslocal.New().InspectSettled)
 	}
@@ -166,6 +171,24 @@ func writeDiagnostic(ctx context.Context, out io.Writer, root, id string, probe 
 	n, err := out.Write(line)
 	if err != nil || n != len(line) {
 		return errors.New("未能完整写出脱敏诊断")
+	}
+	return nil
+}
+
+func writeDetached(ctx context.Context, out io.Writer, args []string, check func(context.Context, incuslocal.DetachedPin) error) error {
+	if len(args) != 4 {
+		return errors.New(help)
+	}
+	p := incuslocal.DetachedPin{ServerSHA256: args[0], InstanceUUID: args[1], ImageSHA256: args[2], Pool: args[3]}
+	if err := check(ctx, p); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	const result = `{"scope":"incus-detached-config-only","guest":"stopped","nic":"detached","ovsTopology":"unverified","authorized":false}` + "\n"
+	if n, err := io.WriteString(out, result); err != nil || n != len(result) {
+		return errors.New("未能完整写出实验配置核对结果")
 	}
 	return nil
 }

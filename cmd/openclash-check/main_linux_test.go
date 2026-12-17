@@ -137,8 +137,17 @@ func TestNoCacheRepair(t *testing.T) {
 // Optional end-to-end check. The environment variable names an independently
 // prepared lab directory; this test never downloads or writes either cache.
 func TestPinnedOfflineCopies(t *testing.T) {
+	testOfflinePair(t, os.Getenv("FNOS_OPENCLASH_FIXTURES"), pin24, pin25)
+}
+
+func TestPinnedOfflineCopiesGo1269(t *testing.T) {
+	testOfflinePair(t, os.Getenv("FNOS_OPENCLASH_GO1269_FIXTURES"),
+		"64a32c1586786d95885df75d2aedad65f41f850e0db5252606fad53cc0bababb",
+		"f7b282ce1f7edecc57dadfc2c18f73a9675e24204b6c568977bbd42242d997fb")
+}
+
+func testOfflinePair(t *testing.T, base, pin24, pin25 string) {
 	blockHTTP(t)
-	base := os.Getenv("FNOS_OPENCLASH_FIXTURES")
 	if base == "" {
 		t.Skip("no offline copies supplied")
 	}
@@ -183,5 +192,88 @@ func TestPinnedOfflineCopies(t *testing.T) {
 				t.Fatalf("unexpected inventory: %+v", report)
 			}
 		})
+	}
+}
+
+func TestRubyIndexInputBoundary(t *testing.T) {
+	blockHTTP(t)
+	base := t.TempDir()
+	for _, tc := range []struct {
+		extra []string
+		exit  int
+	}{
+		{[]string{"--ruby24-index-dir", "relative"}, 2},
+		{[]string{"--ruby24-index-dir", "https://example.invalid/"}, 2},
+		{[]string{"--key", base}, 2},
+		{[]string{"--ruby24-index-dir", base, "--ruby24-index-dir", base}, 2},
+		{[]string{"--ruby24-index-dir", base}, 1},
+	} {
+		var out, diag bytes.Buffer
+		if exit := run(t.Context(), append(options(base, pin24), tc.extra...), &out, &diag); exit != tc.exit || out.Len() != 0 || strings.Contains(diag.String(), base) {
+			t.Fatal("invalid feed inputs leaked or accepted", exit)
+		}
+	}
+	if got := run(t.Context(), append(options(base, pin25), "--ruby24-index-dir", base), io.Discard, io.Discard); got != 1 {
+		t.Fatal(" APK path accepted IPK verification")
+	}
+}
+
+// The extra directory names a local, complete copy of the 24.x cache including
+// the eleven unmodified Ruby IPK slots; normal inventory fixtures stay read-only.
+func TestPinnedRubyCommand(t *testing.T) {
+	base, indexes := os.Getenv("FNOS_OPENCLASH_RUBY24_CACHE"), os.Getenv("FNOS_OPENCLASH_INDEXES")
+	if base == "" {
+		t.Skip("no full Ruby cache supplied")
+	}
+	if !filepath.IsAbs(base) || !filepath.IsAbs(indexes) {
+		t.Fatal("provide absolute offline directories")
+	}
+	blockHTTP(t)
+	pin, err := os.ReadFile(filepath.Join(base, "local-rootfs-x86-64.current"))
+	if err != nil {
+		t.Fatal("missing offline current pointer")
+	}
+	beforeCache, beforeIndex := snapshotOf(t, base), snapshotOf(t, indexes)
+	var out, diag bytes.Buffer
+	args := append(options(base, string(pin)), "--ruby24-index-dir", indexes)
+	if exit := run(t.Context(), args, &out, &diag); exit != 3 || diag.Len() != 0 {
+		t.Fatalf("expected missing dependencies after signed audit, got %d: %s", exit, diag.String())
+	}
+	var report openclashmeta.Report
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	feed := report.GuestIPK
+	if feed == nil || feed.Scope != "guest-key-ruby-ipks-only" || feed.SignerID != "d310c6f2833e97f7" || feed.IndexSHA != "ed5bd9e01b991092231b411ea8fabb93bdb8ba557890a087bf8296398d97da65" || feed.InstallAuthorized || feed.TotalBytes != 1642580 || len(feed.Matched) != 11 || report.Records != 1041 || report.OpenClashRecord || report.MihomoRecord || report.GuestAPK != nil || !slices.Equal(report.MissingDeclared, []string{"ruby", "ruby-yaml"}) || !slices.Contains(report.NotChecked, "publisher-signature") {
+		t.Fatal("unexpected signed dependency report")
+	}
+	for _, s := range []string{base, indexes, "untrusted comment: ", "Package: "} {
+		if strings.Contains(out.String(), s) {
+			t.Fatal("raw data escaped")
+		}
+	}
+	if !reflect.DeepEqual(beforeCache, snapshotOf(t, base)) || !reflect.DeepEqual(beforeIndex, snapshotOf(t, indexes)) {
+		t.Fatal("offline inputs changed")
+	}
+}
+
+func TestCommandProvisionLXC24ExactAndUnapproved(t *testing.T) {
+	blockHTTP(t)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"provision-lxc24"}, 1},
+		{[]string{"provision-lxc24", "--yes"}, 2},
+		{[]string{"provision-lxc24", "--cache-dir", "/untrusted"}, 2},
+		{[]string{"provision-lxc24", "--guest", "other", "--yes"}, 2},
+		{[]string{"provision-lxc25"}, 2},
+		{[]string{"--provision-lxc24"}, 2},
+	} {
+		var out, diag bytes.Buffer
+		if code := run(t.Context(), tc.args, &out, &diag); code != tc.want || out.Len() != 0 || strings.Contains(diag.String(), "/untrusted") ||
+			tc.want == 1 && diag.String() != openclashmeta.ErrTrust.Error()+"\n" {
+			t.Fatalf("unexpected command result %d: %s", code, diag.String())
+		}
 	}
 }

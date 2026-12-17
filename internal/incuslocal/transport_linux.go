@@ -111,6 +111,15 @@ func transferError(ctx context.Context, canRead bool, err error) error {
 // connection or replayable body. Paths are constructed from validated fields;
 // a provider-supplied operation URL is never dialed or used as a request path.
 func (c *Client) exchange(ctx context.Context, method, path string, input any) (envelope, error) {
+	return c.exchangeLocal(ctx, Project, method, path, input)
+}
+
+// Only the existing offline project may submit operations. The detached
+// lab is a separate read-only scope and cannot send bodies or wait on jobs.
+func (c *Client) exchangeLocal(ctx context.Context, project, method, path string, input any) (envelope, error) {
+	if project != Project && (project != labProject || method != http.MethodGet || input != nil || !labReadPath(path)) {
+		return envelope{}, ErrPolicy
+	}
 	if err := ctx.Err(); err != nil {
 		return envelope{}, err
 	}
@@ -125,7 +134,7 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 		}
 	}
 
-	target := "http://unix.socket/1.0" + path + "?project=" + Project
+	target := "http://unix.socket/1.0" + path + "?project=" + project
 	wait := method == http.MethodGet && operationWait(path)
 	if wait {
 		target += "&timeout=6"
@@ -162,6 +171,9 @@ func (c *Client) exchange(ctx context.Context, method, path string, input any) (
 	if err != nil {
 		return envelope{}, transferError(ctx, method == http.MethodGet && resp.StatusCode == http.StatusOK &&
 			len(resp.Header.Values("Location")) == 0, err)
+	}
+	if project == labProject && (len(resp.Header.Values("Location")) > 0 || !unambiguousLabJSON(data)) {
+		return envelope{}, ErrUnavailable
 	}
 	if json.Unmarshal(data, &env) != nil {
 		return envelope{}, errors.Join(ErrUnavailable, ctx.Err())

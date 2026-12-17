@@ -214,6 +214,12 @@ func (i portIntent) finish(ops []ovsOp, seq int64, ports any, removal bool) (por
 		waitRows("Bridge", match("_uuid", uuidAtom(i.Pin.BridgeUUID)), ovsOp{"ports": ports}),
 		waitRows("Open_vSwitch", db, ovsOp{"next_cfg": seq + 1}),
 		ovsOp{"op": "commit", "durable": true})
+	return encodePortOperations(i, ops, removal)
+}
+
+// Share strict envelope handling with the separately enrolled, isolated
+// two-patch exercise. No wire operation is user-supplied.
+func encodePortOperations(i portIntent, ops []ovsOp, removal bool) (portTransaction, error) {
 	binding := digest(ops)
 	tx := portTransaction{intent: i, id: hex.EncodeToString(binding[:16]), removal: removal}
 	params := []any{"Open_vSwitch"}
@@ -234,38 +240,9 @@ func (i portIntent) finish(ops []ovsOp, seq int64, ports any, removal bool) (por
 // port, a connected guest, nor a completed kernel-side rollback.
 func (tx portTransaction) result(raw []byte) (ownedRows, error) {
 	var none ownedRows
-	m, err := strictActivationObject(raw)
-	results, ok := m["result"].([]any)
-	remote, present := m["error"]
-	if err != nil || !validID(tx.id) || m["id"] != tx.id || len(m) != 3 || !present || remote != nil ||
-		!ok || len(tx.verbs) == 0 || len(results) != len(tx.verbs) {
-		return none, ErrPending
-	}
-	var inserted []string
-	for j, verb := range tx.verbs {
-		value, ok := results[j].(map[string]any)
-		if !ok {
-			return none, ErrPending
-		}
-		switch verb {
-		case "wait", "commit":
-			if len(value) != 0 {
-				return none, ErrPending
-			}
-		case "insert":
-			atom, ok := value["uuid"].([]any)
-			if len(value) != 1 || !ok || len(atom) != 2 || atom[0] != "uuid" {
-				return none, ErrPending
-			}
-			id, _ := atom[1].(string)
-			inserted = append(inserted, id)
-		case "mutate", "delete":
-			if len(value) != 1 || value["count"] != json.Number("1") {
-				return none, ErrPending
-			}
-		default:
-			return none, ErrPending
-		}
+	inserted, err := tx.mutationIDs(raw)
+	if err != nil {
+		return none, err
 	}
 	if tx.removal && len(inserted) == 0 {
 		return none, nil
@@ -278,4 +255,43 @@ func (tx portTransaction) result(raw []byte) (ownedRows, error) {
 		return none, ErrPending
 	}
 	return r, nil
+}
+
+// Caller must bind the returned UUIDs to the exact request and reject
+// unexpected cardinality or duplicate identities before using them.
+func (tx portTransaction) mutationIDs(raw []byte) ([]string, error) {
+	m, err := strictActivationObject(raw)
+	results, ok := m["result"].([]any)
+	remote, present := m["error"]
+	if err != nil || !validID(tx.id) || m["id"] != tx.id || len(m) != 3 || !present || remote != nil ||
+		!ok || len(tx.verbs) == 0 || len(results) != len(tx.verbs) {
+		return nil, ErrPending
+	}
+	var inserted []string
+	for j, verb := range tx.verbs {
+		value, ok := results[j].(map[string]any)
+		if !ok {
+			return nil, ErrPending
+		}
+		switch verb {
+		case "wait", "commit":
+			if len(value) != 0 {
+				return nil, ErrPending
+			}
+		case "insert":
+			atom, ok := value["uuid"].([]any)
+			if len(value) != 1 || !ok || len(atom) != 2 || atom[0] != "uuid" {
+				return nil, ErrPending
+			}
+			id, _ := atom[1].(string)
+			inserted = append(inserted, id)
+		case "mutate", "delete":
+			if len(value) != 1 || value["count"] != json.Number("1") {
+				return nil, ErrPending
+			}
+		default:
+			return nil, ErrPending
+		}
+	}
+	return inserted, nil
 }

@@ -264,7 +264,9 @@ func (c isolatedCycle) round(parent context.Context, d *lockedDir, held *os.File
 	if !stable() || recovery.Err() != nil {
 		return none
 	}
-	after, err := c.read.observe(recovery, i, cutInserted, rows)
+	after, err := c.read.observeReady(recovery, i, cutInserted, rows, func(ctx context.Context) bool {
+		return stable() && c.witnessed(ctx, t, p.Epoch, watch.ID) && stable()
+	})
 	if err != nil {
 		return none
 	}

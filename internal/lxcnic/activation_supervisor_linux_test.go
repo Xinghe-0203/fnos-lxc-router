@@ -55,7 +55,7 @@ func TestSupervisedCycleChild(t *testing.T) {
 	if filepath.Base(cwd) != "nic" || !in.Target.valid() {
 		t.Fatal("wrong fixture")
 	}
-	f := cycleLabAt(t, storage{cwd, uint32(os.Geteuid())}, in.Target)
+	f := cycleLabAt(t, storage{dir: cwd, owner: uint32(os.Geteuid())}, in.Target)
 	src := f.c
 	f.c.review = func(ctx context.Context, r cycleReview) (cycleConsent, error) {
 		want, err := src.review(ctx, r)
@@ -123,8 +123,9 @@ func TestSupervisedCycleChild(t *testing.T) {
 // The supervisor exits after reaping its direct child and recording a mock
 // CAS dispatch, before an acknowledgement. No orphan is needed.
 type lostSupervisor struct {
-	Dir  string
-	Hold [32]byte
+	Dir      string
+	Hold     [32]byte
+	Approved Receipt
 }
 
 func checkSupervisorCrash(t *testing.T) {
@@ -147,8 +148,9 @@ func checkSupervisorCrash(t *testing.T) {
 	if err != nil || !filepath.IsLocal(rel) || filepath.Base(rel) != "nic" || notice.Hold == [32]byte{} {
 		t.Fatal("unexpected private fixture")
 	}
-	s := supervisorInputs{catalog: storage{notice.Dir, uint32(os.Geteuid())}}
+	s := supervisorInputs{catalog: storage{dir: notice.Dir, owner: uint32(os.Geteuid())}}
 	checkActivationReport(t, s.catalog, notice.Hold)
+	checkHoldObservation(t, s.catalog, notice.Approved, OVSArchiveRef{}, OVSWithdrawalMarker)
 	vault := s.privateVault()
 	if d, err := vault.lock(); d != nil || err != ErrPending {
 		t.Fatal("lost supervisor state was reusable", err)
@@ -240,7 +242,7 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				}
 				f.stage = cutRemoved
 				if fault == "supervisor-loss" {
-					if err := json.NewEncoder(os.Stdout).Encode(lostSupervisor{f.s.dir, p.Hold.Digest}); err != nil {
+					if err := json.NewEncoder(os.Stdout).Encode(lostSupervisor{f.s.dir, p.Hold.Digest, f.target.Intent.Approved}); err != nil {
 						os.Exit(75)
 					}
 					os.Exit(74)
@@ -375,6 +377,20 @@ func TestSupervisorControllerLoss(t *testing.T) {
 				t.Fatal("reused occupied supervisor directory")
 			}
 			checkActivationReport(t, f.s, p.Hold.Digest)
+			want := OVSMatchingCopies
+			switch fault {
+			case "before-pin", "wrong-digest":
+				want = OVSIntentOnly
+			case "no-local":
+				want = OVSSupervisorCopy
+			case "damaged-copy", "rebound-local", "fence-damaged", "fence-exists":
+				want = 0
+			default:
+				if wantAttempts == 1 {
+					want = OVSWithdrawalMarker
+				}
+			}
+			checkHoldObservation(t, f.s, f.target.Intent.Approved, OVSArchiveRef{}, want)
 		})
 	}
 }

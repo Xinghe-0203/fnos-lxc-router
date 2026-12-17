@@ -6,6 +6,9 @@
 
 | 我想做什么 | 去哪里看 |
 | --- | --- |
+| 确认还缺哪些实现、平台支持或发行材料 | [交接前的缺项与责任方](agent-handoff.zh-CN.md#交接前谁来补什么) |
+| 交给飞牛侧 Agent，先确认能否开始测试 | [隔离验收](agent-handoff.zh-CN.md#先判断能否开始) · [脱敏回报模板](agent-handoff.zh-CN.md#只回报脱敏结论) |
+| 区分包内工具文件、平台验签和独立执行权限 | [工具清单与交付边界](helper-pair.zh-CN.md#随包工具与独立授权) |
 | 判断是否能上线，逐项核对面板、容器、网络和换机 | [生产发布验收单](production-acceptance.zh-CN.md) |
 | 查看隔离 fnOS 实测截图、区分安装成功与容器就绪、复测各阶段 | [实测记录与复测方法](validation.zh-CN.md) |
 | 更新卡住或提示卸载，判断旧版和缓存是否还在 | [更新与恢复实测](upgrade.zh-CN.md) |
@@ -15,6 +18,8 @@
 | 断网核对 OpenClash 插件与 iStoreOS 的已装包清单 | [openclash-check 直接缺项](../cmd/openclash-check/README.md) · [Ruby 间接缺项与索引日期](../cmd/openclash-check/ruby.zh-CN.md) |
 | 读懂检测结果和当前包用户的权限边界 | [检查项说明](../internal/lxcprobe/README.md) |
 | 选网桥、规划地址、判断哪些测试还没做 | [网络与验收](network-and-acceptance.zh-CN.md) · [无网卡虚拟机的 OVSDB 只读实测](offline-ovsdb.zh-CN.md) |
+| 确认控制台是否独立、失联时谁来阻断 | [本机控制台的边界](../internal/lxcnic/management-console.zh-CN.md) · [双向阻断组件](../internal/ovscontain/README.md) · [独立隔离见证](../internal/ovscontain/measure-witness.zh-CN.md) |
+| 区分受限网络探测与完整业务分流 | [单客户端探测的范围](../internal/ovscontain/probe.zh-CN.md) · [业务对照与换机复测](service-policy-migration.zh-CN.md) |
 | 用本机 root 终端核对单次原生 LXC 操作 | [独立工具、网页入口与异常处置](native-review.zh-CN.md) · [调试包与本机工具配对](helper-pair.zh-CN.md) · [隔离飞牛验收流程](fnos-lxc-acceptance.zh-CN.md) |
 | 准备新装 OpenWrt 或备份原生来宾 | [本机准备固定版本根文件系统](../cmd/router-lxc-seed/README.md) · [本机签名冷备和离线恢复](../cmd/router-lxc-cold/README.md) |
 | 查看独立管理员命令、权限要求与操作结果不确定时的处置 | [Incus 离线验收工具](offline-incus.zh-CN.md) |

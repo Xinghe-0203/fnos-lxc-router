@@ -8,10 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"os"
 	"slices"
 	"strings"
-	"syscall"
 
 	"fnos-router/internal/downloads"
 )
@@ -20,6 +18,13 @@ const (
 	pluginName    = "luci-app-openclash"
 	pluginVersion = "0.48.002"
 	rootSlot      = "local-rootfs-x86-64"
+
+	// Provisioning remains pinned to the originally reviewed Go 1.27.5
+	// archives only. The 1.26.9 variants are for Check's read-only inventory.
+	root24        = "bc958805ed17536399d07f9297b1dcdbf13d3b7c94744d42e791e3f4684008df"
+	root25        = "2887079195931992968a1588d7f09f236a78d33fad6ec33452aae194c630c6ec"
+	audit24Go1269 = "64a32c1586786d95885df75d2aedad65f41f850e0db5252606fad53cc0bababb"
+	audit25Go1269 = "f7b282ce1f7edecc57dadfc2c18f73a9675e24204b6c568977bbd42242d997fb"
 )
 
 // The root pins identify the project's derived tar.gz files, NOT the vendor's
@@ -33,12 +38,12 @@ type profile struct {
 var profiles = [...]profile{
 	{
 		version: "24.10.8-2026073111", manager: "opkg", format: "ipk", arch: "all",
-		rootSHA:   "bc958805ed17536399d07f9297b1dcdbf13d3b7c94744d42e791e3f4684008df",
+		rootSHA:   root24,
 		pluginSHA: "f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e", pluginSize: 10710754,
 	},
 	{
 		version: "25.12.6-2026112721", manager: "apk", format: "apk", arch: "noarch",
-		rootSHA:   "2887079195931992968a1588d7f09f236a78d33fad6ec33452aae194c630c6ec",
+		rootSHA:   root25,
 		pluginSHA: "f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b", pluginSize: 10702048,
 	},
 }
@@ -65,10 +70,12 @@ type Report struct {
 	Plugin           Manifest `json:"verifiedArtifact"`
 	MissingDeclared  []string `json:"missingDeclared"`
 	MissingFirewall4 []string `json:"missingFirewall4"`
+	KmodRecords      []string `json:"kernelPackageRecords"`
 	OpenClashRecord  bool     `json:"openClashRecord"`
 	MihomoRecord     bool     `json:"mihomoRecord"`
 	NotChecked       []string `json:"notChecked"`
 
+	GuestIPK *GuestIPKCheck `json:"guestIPKCheck,omitempty"`
 	GuestAPK *GuestAPKCheck `json:"guestAPKCheck,omitempty"`
 }
 
@@ -83,68 +90,109 @@ type Manifest struct {
 	apkSignature apkSignature
 }
 
-// Check only reads an existing cache. Manager.New is inert. OpenRootFS checks
-// the slot digest and tar structure, Path checks the official package pin.
-// Rehash the bytes actually examined so a changed pin, descriptor or reopened
-// path cannot yield a report for a different pair. Never repair a bad slot.
+// Match only the exact published lab pairs. Both gzip variants for each
+// release decoded to the same tar bytes in an independent comparison.
+// Use a copy: readInventory must hash the exact requested gzip bytes, not
+// silently switch to an alternate cache entry or change any release policy.
+func auditProfile(pin string) (profile, bool) {
+	original := pin
+	switch pin {
+	case audit24Go1269:
+		original = root24
+	case audit25Go1269:
+		original = root25
+	}
+	for _, p := range profiles {
+		if p.rootSHA == original {
+			p.rootSHA = pin
+			return p, true
+		}
+	}
+	return profile{}, false
+}
+
+// CachePlugin identifies the compatible slot for a recorded local digest.
+// It never means a cache file exists, was re-read or is safe to install.
+func CachePlugin(rootSHA string) string {
+	p, ok := auditProfile(rootSHA)
+	if !ok {
+		return ""
+	}
+	return "openclash-" + p.format
+}
+
+// CheckCurrent uses the same manager and slot guards as download and import.
+// Only the manager's current local pointer selects a reviewed lab profile.
+func CheckCurrent(ctx context.Context, cache *downloads.Manager) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	pin, err := cache.LocalRootHint()
+	if err != nil {
+		return Report{}, errRoot
+	}
+	p, ok := auditProfile(pin)
+	if !ok {
+		return Report{}, errProfile
+	}
+	return check(ctx, cache, p)
+}
+
+// Check is the read-only CLI with an explicit, independently supplied digest.
 func Check(ctx context.Context, dir, rootSHA string) (Report, error) {
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	for _, p := range profiles {
-		if rootSHA == p.rootSHA {
-			return check(ctx, downloads.New(dir), p)
-		}
+	p, ok := auditProfile(rootSHA)
+	if !ok {
+		return Report{}, errProfile
 	}
-	return Report{}, errProfile
+	return check(ctx, downloads.New(dir), p)
 }
 
 func check(ctx context.Context, cache *downloads.Manager, p profile) (Report, error) {
-	root, err := cache.OpenRootFS(ctx, rootSlot)
+	return checkFeed(ctx, cache, p, nil)
+}
+
+func checkFeed(ctx context.Context, cache *downloads.Manager, p profile, feed *NativeFeed24) (Report, error) {
+	var report Report
+	err := cache.InspectOpenClash(ctx, p.rootSHA, "openclash-"+p.format, func(root, plugin io.Reader) error {
+		keyFiles := make(map[string][]byte)
+		records, err := readInventory(ctx, root, p, keyFiles)
+		if err != nil {
+			return err
+		}
+		manifest, err := verifiedPlugin(cancellable{ctx, plugin}, p)
+		if err != nil {
+			return err
+		}
+		report = summarize(p, manifest, records)
+		if feed != nil {
+			report.GuestIPK, err = auditRuby24(ctx, cache, *feed, keyFiles, records)
+			if err != nil {
+				return err
+			}
+		}
+		if p.manager == "apk" {
+			keys, err := parseGuestKeys(keyFiles)
+			if err != nil {
+				return err
+			}
+			result := manifest.apkSignature.inspect(keys)
+			report.GuestAPK = &result
+		}
+		return ctx.Err()
+	})
+	// Never expose an OS path, package body or partial report to the caller.
 	if err != nil {
 		if ctx.Err() != nil {
 			return Report{}, ctx.Err()
 		}
-		return Report{}, errRoot
-	}
-	defer root.Close()
-	keyFiles := make(map[string][]byte)
-	records, err := readInventory(ctx, root, p, keyFiles)
-	if err != nil {
-		return Report{}, err
-	}
-	path, err := cache.Path("openclash-" + p.format)
-	if err != nil {
-		return Report{}, errPlugin
-	}
-	before, err := os.Lstat(path)
-	if err != nil || !before.Mode().IsRegular() || before.Size() != p.pluginSize {
-		return Report{}, errPlugin
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return Report{}, errPlugin
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !os.SameFile(before, st) || st.Size() != p.pluginSize {
-		return Report{}, errPlugin
-	}
-	manifest, err := verifiedPlugin(f, p)
-	if err != nil {
-		return Report{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return Report{}, err
-	}
-	report := summarize(p, manifest, records)
-	if p.manager == "apk" {
-		keys, err := parseGuestKeys(keyFiles)
-		if err != nil {
+		switch err {
+		case downloads.ErrBusy, downloads.ErrPairChanged, errRoot, errDB, errPlugin, errGuestKeys, errNativeFeed:
 			return Report{}, err
 		}
-		result := manifest.apkSignature.inspect(keys)
-		report.GuestAPK = &result
+		return Report{}, errors.New("派生 rootfs 或对应的插件缓存缺失、损坏或与支持的版本不符")
 	}
 	return report, nil
 }
@@ -195,10 +243,20 @@ func summarize(p profile, m Manifest, records map[string]string) Report {
 		}
 		return out
 	}
+	// Only report exact package records on the bounded Firewall4 checklist.
+	// This never establishes that the running host or guest can use a module.
+	required := strings.Fields(firewall4)
+	kmods := []string{}
+	for _, name := range required {
+		if _, ok := records[name]; ok && strings.HasPrefix(name, "kmod-") {
+			kmods = append(kmods, name)
+		}
+	}
 	return Report{
 		Scope: "offline-inventory-only", GuestRelease: "iStoreOS " + p.version, GuestArch: "x86_64",
 		RootSHA: p.rootSHA, Manager: p.manager, GuestKernel: records["kernel"], Records: len(records),
-		Plugin: m, MissingDeclared: missing(m.Depends), MissingFirewall4: missing(strings.Fields(firewall4)),
+		Plugin: m, MissingDeclared: missing(m.Depends), MissingFirewall4: missing(required),
+		KmodRecords:     kmods,
 		OpenClashRecord: records[pluginName] != "", MihomoRecord: records["mihomo"] != "",
 		NotChecked: []string{"publisher-signature", "dependency-closure", "installed-files", "host-kernel-capabilities", "mihomo-core", "service-state", "network"},
 	}

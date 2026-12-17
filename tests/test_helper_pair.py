@@ -144,20 +144,20 @@ class Pair(unittest.TestCase):
         for key in h.fpk.INFO:
             del f.outer[key]
         f.pack()
-        self.assertEqual(h.package(f.package.read_bytes(), f.manager)["appname"], "fnos-router")
+        self.assertEqual(h.package(f.package.read_bytes(), f.binaries)["appname"], "fnos-router")
         with self.assertRaises(h.Hold):
-            h.package(f.package.read_bytes(), b"other")
+            h.package(f.package.read_bytes(), {**f.binaries, h.MANAGER: b"other"})
         for key in ("server/router-lxc-review", "server/router-lxc-acceptance", "bin/install"):
             f.app[key] = b"inert"
             f.pack()
             with self.assertRaises(h.Hold):
-                h.package(f.package.read_bytes(), f.manager)
+                h.package(f.package.read_bytes(), f.binaries)
             del f.app[key]
         f.outer["config/privilege"] = b'{"defaults":{"run-as":"root"}}'
         f.app["config/privilege"] = f.outer["config/privilege"]
         f.pack()
         with self.assertRaises(h.Hold):
-            h.package(f.package.read_bytes(), f.manager)
+            h.package(f.package.read_bytes(), f.binaries)
 
     def test_launch_requires_approved_same_fpk_and_distinct_owners(self):
         h.check_launch(self.launch, self.launch_pin, sha("package"))
@@ -278,7 +278,7 @@ class Pair(unittest.TestCase):
                 return b"go version go1.24.9 linux/amd64\n"
             self.assertEqual(argv[1:7], ["build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w", "-o"])
             out = Path(argv[7])
-            self.assertIn(out.name, h.TOOLS)
+            self.assertIn(out.name, h.INVENTORY_TOOLS)
             self.assertEqual(argv[8], "./cmd/" + out.name)
             out.write_bytes(out.name.encode())
             return b""
@@ -294,7 +294,7 @@ class Pair(unittest.TestCase):
             self.assertEqual(commands, [])
             pair, outputs = h.build(self.dir, "1"*40, "1.2.1202", package, sha("package"))
         self.assertEqual(set(outputs), h.FILES)
-        self.assertEqual(len(commands), 7)
+        self.assertEqual(len(commands), 1 + 2 * len(h.INVENTORY_TOOLS))
         self.assertEqual(pair["binaries"][h.REVIEW], sha(h.REVIEW))
         self.assertEqual(pair["kind"], "unsigned-debug-only")
 

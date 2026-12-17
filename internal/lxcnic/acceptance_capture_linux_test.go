@@ -172,11 +172,11 @@ func TestSupervisorCaptureRejectsSubstitution(t *testing.T) {
 				if _, err := c.finish(operatorEvidence{}); err != ErrPending {
 					t.Error("usable rejected evidence")
 				}
-				if _, err := c.read(ctx, cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID}); err != ErrPending || n != opens {
+				if _, err := c.read(ctx, cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID, nil}); err != ErrPending || n != opens {
 					t.Error("replayed acquisition")
 				}
 			}()
-			q := cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID}
+			q := cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID, nil}
 			switch fault {
 			case "expired":
 				c.until = time.Now().Add(-time.Second)
@@ -249,7 +249,7 @@ func TestSupervisorCaptureRejectsSubstitution(t *testing.T) {
 			}
 			f.stage = cutRemoved
 			if fault == "undo-id" {
-				if _, err := c.read(ctx, cycleSelection{f.target.Intent, f.stage, order.current.Rows, undo.id}); err != ErrPending || opens != 3 {
+				if _, err := c.read(ctx, cycleSelection{f.target.Intent, f.stage, order.current.Rows, undo.id, nil}); err != ErrPending || opens != 3 {
 					t.Fatal("withdrawal ID replay")
 				}
 				return
@@ -285,7 +285,7 @@ func TestSupervisorCaptureNoQueue(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	q := cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID}
+	q := cycleSelection{f.target.Intent, cutBefore, ownedRows{}, testID, nil}
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.read(ctx, q)

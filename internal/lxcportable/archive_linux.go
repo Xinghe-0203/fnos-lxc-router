@@ -13,18 +13,25 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"fnos-router/internal/lxcattrs"
 )
 
 type node struct {
-	typ        byte
-	executable bool
-	link       string
+	typ            byte
+	executable     bool
+	link           string
+	size, mtime    int64
+	mode, uid, gid uint16
 }
 type inventory struct {
-	nodes map[string]node
-	names int
-	bytes int64
-	last  string
+	nodes     map[string]node
+	names     int
+	bytes     int64 // stored payload, once per inode
+	logical   int64 // charge every name against the existing data limit
+	hardlinks int
+	attrs     lxcattrs.Budget
+	last      string
 }
 
 func validText(s string) bool {
@@ -90,7 +97,7 @@ func (v *inventory) observe(h *tar.Header) error {
 	}
 	if !validName(h.Name) || !h.ModTime.Equal(time.Unix(0, h.ModTime.UnixNano())) || h.Size < 0 || h.Uid < 0 || h.Uid > 65535 || h.Gid < 0 || h.Gid > 65535 ||
 		h.Mode < 0 || h.Mode&^01777 != 0 || h.Typeflag != tar.TypeDir && h.Mode&01000 != 0 ||
-		h.Typeflag != tar.TypeReg && h.Size != 0 || h.Typeflag != tar.TypeSymlink && h.Linkname != "" {
+		h.Typeflag != tar.TypeReg && h.Size != 0 || h.Typeflag != tar.TypeSymlink && h.Typeflag != tar.TypeLink && h.Linkname != "" {
 		return ErrTree
 	}
 	if len(v.nodes) == 0 {
@@ -120,14 +127,29 @@ func (v *inventory) observe(h *tar.Header) error {
 			return ErrTree
 		}
 	}
+	if record, present := h.PAXRecords[lxcattrs.PAXKey]; present {
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir ||
+			top == "proc" || top == "sys" || top == "dev" || top == "run" || !v.attrs.Add(record) {
+			return ErrTree
+		}
+	}
 	n := node{typ: h.Typeflag}
 	switch h.Typeflag {
 	case tar.TypeReg:
 		v.bytes += h.Size
+		n.size, n.mtime = h.Size, h.ModTime.UnixNano()
+		n.mode, n.uid, n.gid = uint16(h.Mode), uint16(h.Uid), uint16(h.Gid)
 		n.executable = h.Size > 0 && h.Mode&0111 != 0
-		if h.Name == "etc/openwrt_release" && (h.Size == 0 || h.Size > 16<<10) {
+	case tar.TypeLink:
+		// Exact root-relative name only; never clean, resolve, or follow it.
+		// Only the original data member may be referenced, never another alias.
+		target, ok := v.nodes[h.Linkname]
+		if !ok || target.typ != tar.TypeReg || target.mode != uint16(h.Mode) ||
+			target.uid != uint16(h.Uid) || target.gid != uint16(h.Gid) || target.mtime != h.ModTime.UnixNano() {
 			return ErrTree
 		}
+		n.size, n.executable = target.size, target.executable
+		v.hardlinks++
 	case tar.TypeDir:
 	case tar.TypeSymlink:
 		n.link = guestTarget(h.Name, h.Linkname)
@@ -137,12 +159,19 @@ func (v *inventory) observe(h *tar.Header) error {
 	default:
 		return ErrTree
 	}
+	if n.size > maxData-v.logical {
+		return ErrLimit
+	}
+	v.logical += n.size
+	if h.Name == "etc/openwrt_release" && (n.size == 0 || n.size > 16<<10) {
+		return ErrTree
+	}
 	n.link = strings.Clone(n.link)
 	v.nodes[strings.Clone(h.Name)] = n
 	return nil
 }
 func (v *inventory) complete(ctx context.Context) error {
-	if v.nodes["etc/openwrt_release"].typ != tar.TypeReg {
+	if v.nodes["etc/openwrt_release"].size == 0 {
 		return ErrTree
 	}
 	for _, name := range []string{"bin/sh", "sbin/init"} {
@@ -200,10 +229,16 @@ func readTree(ctx context.Context, f *os.File, m Manifest, stage treeWriter) err
 			return fail(ctx, ErrBundle)
 		}
 		h := entry(raw.Name, raw.Typeflag, raw.Size, raw.Mode, raw.Uid, raw.Gid, raw.ModTime, raw.Linkname)
+		// Keep only the bounded, validated private extension. Any other
+		// unrecognized PAX data will fail the canonical byte-for-byte check.
+		if record, present := raw.PAXRecords[lxcattrs.PAXKey]; present {
+			h.PAXRecords = map[string]string{lxcattrs.PAXKey: record}
+		}
 		if err = tree.observe(h); err != nil {
 			return err
 		}
-		if len(tree.nodes) > m.Entries || tree.bytes > m.DataBytes || canonical.WriteHeader(h) != nil {
+		if len(tree.nodes) > m.Entries || tree.bytes > m.DataBytes || tree.hardlinks > m.Hardlinks || tree.attrs.Count > m.UserAttrs ||
+			canonical.WriteHeader(h) != nil {
 			return fail(ctx, ErrBundle)
 		}
 		q.left = h.Size
@@ -218,7 +253,8 @@ func readTree(ctx context.Context, f *os.File, m Manifest, stage treeWriter) err
 	if err := tree.complete(ctx); err != nil {
 		return err
 	}
-	if len(tree.nodes) != m.Entries || tree.bytes != m.DataBytes || canonical.Close() != nil || out.left != 0 || hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
+	if len(tree.nodes) != m.Entries || tree.bytes != m.DataBytes || tree.hardlinks != m.Hardlinks || tree.attrs.Count != m.UserAttrs ||
+		canonical.Close() != nil || out.left != 0 || hex.EncodeToString(hash.Sum(nil)) != m.SHA256 {
 		return fail(ctx, ErrBundle)
 	}
 	if stage != nil {

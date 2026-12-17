@@ -1,7 +1,8 @@
 'use strict'
 const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
-// Store only display choices. The panel still works if embedded storage is disabled.
+// Only display choices use persistent storage. The separate one-shot review
+// can submit only with a per-tab lookup (see review.js).
 function setupDisplay() {
   const themes = $$('#appearance [name=theme]')
   const opaque = $('#opaque')
@@ -326,6 +327,7 @@ function readiness(checks, ready) {
     ['内核转发能力', ['nf_tables', 'nft_tproxy', 'nft_socket']],
     ['Firewall4 与策略路由', ['nf_tables_inet', 'ip_multiple_tables', 'nf_conntrack', 'nft_ct',
       'nf_nat', 'nft_chain_nat', 'nft_redir', 'nft_fib_inet']],
+    ['套接字诊断', ['inet_diag', 'tcp_diag', 'udp_diag', 'raw_diag']],
     ['模拟检查', ['demo']],
     ['其他检查', checks.map((c) => c.id)]
   ]
@@ -518,6 +520,30 @@ function renderGuest() {
     missing && guest.reason === 'invalid-or-expired' ? '快照不匹配或已过期' :
     missing && guest.reason === 'standalone' ? '独立模式未采集来宾' : '缺少可信来宾状态')
 }
+function localBackendFacts(backend, expired) {
+  if (backend?.scope !== 'local-preflight-only') return []
+  const evidence = backend.evidence
+  if (expired) return [['本机特权后端', '待刷新']]
+  if (backend.state !== 'observed' || !['lxcInstalled', 'ovsInstalled', 'storageReady']
+    .every((key) => typeof evidence?.[key] === 'boolean')) return [['本机特权后端', '未确认可用']]
+  return [
+    ['本机特权后端', '已响应（只读预检）'],
+    ['LXC / OVS 程序', (evidence.lxcInstalled ? '可见' : '未核实') + ' / ' + (evidence.ovsInstalled ? '可见' : '未核实')],
+    ['本机存储', evidence.storageReady ? '通过本次预检' : '未通过预检']
+  ]
+}
+function overviewHost(expired = false) {
+  const { report, demo, runtime } = info
+  const kvmVisible = currentChecks(report).some((c) => c.id === 'kvm' && c.ok)
+  const backend = isLxc() ? lxcBackend(report) : kvmVisible ? 'KVM 可见' : '未核实'
+  facts('#host', [
+    ['目标运行时', runtime.toUpperCase()],
+    ['宿主后端', demo ? '模拟环境' : backend],
+    ['处理器架构', report?.arch || '未上报'],
+    ['Linux 内核', report?.kernel || '未上报'],
+    ...localBackendFacts(info.localBackend, expired)
+  ])
+}
 function overview() {
   const { report, demo, runtime, observedAt, managerUptimeSeconds } = info
   const { bridgeError, instanceError, dependencyError, cached } = snapshot
@@ -544,18 +570,7 @@ function overview() {
   renderGuest()
   const checks = currentChecks(report)
   readiness(checks, report?.ready)
-  const kvmVisible = checks.some((c) => c.id === 'kvm' && c.ok)
-  const backend = isLxc()
-    ? lxcBackend(report)
-    : kvmVisible
-      ? 'KVM 可见'
-      : '未核实'
-  facts('#host', [
-    ['目标运行时', runtime.toUpperCase()],
-    ['宿主后端', demo ? '模拟环境' : backend],
-    ['处理器架构', report?.arch || '未上报'],
-    ['Linux 内核', report?.kernel || '未上报']
-  ])
+  overviewHost()
   renderAddresses()
   fileState()
   const issues = []
@@ -624,6 +639,7 @@ function overview() {
 function renderMoveChecklist() {
   $('#kvm-migration').hidden = isLxc()
   $('#lxc-migration').hidden = !isLxc()
+  $('#move-recheck').hidden = !isLxc() || !snapshot.review
   if (!isLxc()) return
   const { report, demo } = info
   const { required, passed, missing, pending } = requiredChecks(currentChecks(report))
@@ -759,6 +775,12 @@ function updateDownloadButtons() {
   if (checking) pending.add(checking.id)
   for (const job of jobs.values())
     if (job.kind === 'download' && job.status === 'running') pending.add(job.artifact)
+  if (snapshot.stale || snapshot.outdated)
+    for (const out of $$('#artifacts [data-inventory-output]')) out.replaceChildren()
+  for (const control of $$('#artifacts [data-inventory]')) {
+    control.disabled = !!checking || pending.has(control.dataset.inventory) || snapshot.stale === true || snapshot.outdated === true
+    control.textContent = checking?.id === inventoryID ? '核对中…' : '核对离线清单'
+  }
   const rubyBusy = pending.has(ruby24ID)
   for (const control of $$('#artifacts [data-ruby]')) {
     control.disabled = rubyBusy || !!checking || snapshot.stale === true || snapshot.outdated === true
@@ -778,6 +800,7 @@ function updateDownloadButtons() {
   }
 }
 async function verifyArtifact(a) {
+  if (a.id === 'openclash-ipk' || a.id === 'openclash-apk') clearInventory()
   if (checking || !snapshot || snapshot.outdated || snapshot.stale || snapshotAge() >= 2 * minute)
     throw new Error('请等待校验完成或刷新缓存清单。')
   const scan = { id: a.id, controller: new AbortController() }
@@ -812,6 +835,7 @@ async function verifyArtifact(a) {
 async function downloadArtifact(a) {
   if (!snapshot || snapshot.outdated || snapshot.stale || snapshotAge() >= 2 * minute)
     throw new Error('缓存状态待核实，请刷新后再下载。')
+  if (a.id === 'openclash-ipk' || a.id === 'openclash-apk') clearInventory()
   const current = session
   queued.add(a.id)
   updateDownloadButtons()
@@ -877,7 +901,7 @@ const ruby24ID = 'openwrt-24-ruby'
 const ruby24Path = 'dependency-sets/openwrt-24-ruby/'
 function ruby24Notice(report, members) {
   if (report?.scope !== 'openwrt-24.10.8-ruby-cache-only' ||
-      report.indexSHA256 !== 'd514510e932913770a98ec72d04d20321985ac807e3504daf3cce74dc2d3977a' ||
+      report.indexSHA256 !== 'ed5bd9e01b991092231b411ea8fabb93bdb8ba557890a087bf8296398d97da65' ||
       !Array.isArray(report.files) || report.files.length !== 11 || members.length !== 11)
     throw new Error('整组结果与清单不符，请刷新后复核。')
   const missing = [], bad = []
@@ -967,6 +991,147 @@ function ruby24Row(members, expanded) {
   }
   return detail
 }
+// Inventory is a one-shot observation of two *cache files*, never guest state.
+// A replacement list, import, lock or expiry must invalidate even a late reply.
+const inventoryID = 'openclash-inventory'
+const localRootID = 'local-rootfs-x86-64'
+function clearInventory() {
+  if (checking?.id === inventoryID) {
+    checking.invalid = true
+    checking.controller.abort()
+  }
+  for (const out of $$('#artifacts [data-inventory-output]')) out.replaceChildren()
+}
+function inventoryPair(root, plugin) {
+  const cached = (a) => a?.cached === true && Number.isSafeInteger(a.size) && a.size > 0 &&
+    typeof a.sha256 === 'string' && /^[a-f0-9]{64}$/.test(a.sha256)
+  return cached(root) && root.id === localRootID && root.kind === 'rootfs' &&
+    root.arch === 'x86_64' && root.format === 'tar.gz' && cached(plugin) &&
+    root.inventoryPlugin === plugin.id && plugin.kind === 'package' &&
+    plugin.id === 'openclash-' + plugin.format && plugin.version === '0.48.002' &&
+    ((plugin.format === 'ipk' && plugin.arch === 'all') || (plugin.format === 'apk' && plugin.arch === 'noarch'))
+}
+const inventoryKmods = ['kmod-tun', 'kmod-nft-tproxy', 'kmod-inet-diag']
+// Compare two independent observations. Never infer guest access from host evidence
+// or host capability from guest package names. No extra status request or probe.
+function kernelComparison(records) {
+  const checks = info.report?.checks
+  const current = info.demo === false && info.live === false && info.runtime === 'lxc' &&
+    info.report?.arch === 'amd64' && Number.isFinite(snapshot?.sampled?.server) &&
+    Date.parse(info.observedAt) === snapshot.sampled.server && !snapshot.stale && !snapshot.outdated &&
+    snapshotAge() < 2 * minute && Array.isArray(checks) && checks.length <= 64 &&
+    !checks.some((c) => c?.id === 'probe')
+  function host(id, optional = false) {
+    const matches = current ? checks.filter((c) => c?.id === id) : []
+    const c = matches[0]
+    if (matches.length !== 1 || (c.optional === undefined ? false : c.optional) !== optional ||
+        !['available', 'missing', 'unknown'].includes(c.status) || c.ok !== (c.status === 'available'))
+      return '待核实'
+    if (c.status === 'unknown') return '待核实'
+    if (id === 'tun') return c.ok ? '节点可见，未打开' : '未发现有效节点'
+    return c.ok ? '有启用证据' : '配置明确禁用'
+  }
+  const guest = (name) => name + '：根盘' + (records.includes(name) ? '有记录' : '缺记录') + ' · 宿主 '
+  return [
+    'LXC 共享宿主内核。对照的是上次宿主预检和本次离线清单，不证明容器能使用这些功能。',
+    guest('kmod-tun') + 'TUN ' + host('tun'),
+    guest('kmod-nft-tproxy') + 'nft_tproxy ' + host('nft_tproxy'),
+    guest('kmod-inet-diag') + ['inet', 'tcp', 'udp', 'raw']
+      .map((kind) => kind.toUpperCase() + ' ' + host(kind + '_diag', true)).join('、')
+  ]
+}
+function inventoryText(r, root, plugin) {
+  const apk = plugin.format === 'apk'
+  const m = r?.verifiedArtifact
+  const names = (v) => Array.isArray(v) && v.length <= 32 &&
+    v.every((name) => typeof name === 'string' && /^[a-z0-9][a-z0-9.+_-]{0,63}$/.test(name)) &&
+    new Set(v).size === v.length
+  const key = r?.guestAPKCheck
+  const mismatch = new Error('清单和核对结果不一致，请刷新后重新核对。')
+  if (!inventoryPair(root, plugin) || r?.scope !== 'offline-inventory-only' ||
+      r.rootfsSHA256 !== root.sha256 || r.guestArch !== root.arch ||
+      r.guestRelease !== (apk ? 'iStoreOS 25.12.6-2026112721' : 'iStoreOS 24.10.8-2026073111') ||
+      r.packageManager !== (apk ? 'apk' : 'opkg') || !Number.isSafeInteger(r.packageRecords) ||
+      r.packageRecords < 1 || r.packageRecords > 16384 || m?.name !== 'luci-app-openclash' ||
+      m.version !== plugin.version || m.arch !== plugin.arch || m.format !== plugin.format ||
+      m.sha256 !== plugin.sha256 || !names(m.depends) || m.depends.length !== (apk ? 11 : 10) ||
+      !names(r.missingDeclared) || !names(r.missingFirewall4) || !names(r.kernelPackageRecords) ||
+      !r.kernelPackageRecords.every((name) => inventoryKmods.includes(name)) ||
+      !inventoryKmods.every((name) => r.kernelPackageRecords.includes(name) !== r.missingFirewall4.includes(name)) ||
+      !m.depends.includes('kmod-tun') || r.missingDeclared.includes('kmod-tun') !== r.missingFirewall4.includes('kmod-tun') ||
+      !r.missingDeclared.every((name) => m.depends.includes(name)) ||
+      typeof r.openClashRecord !== 'boolean' || typeof r.mihomoRecord !== 'boolean' ||
+      !Array.isArray(r.notChecked) ||
+      !['publisher-signature', 'service-state', 'mihomo-core', 'host-kernel-capabilities', 'network']
+        .every((x) => r.notChecked.includes(x)))
+    throw mismatch
+  const lines = [
+    r.guestRelease + ' · ' + r.packageManager + ' · 本次读取 ' + r.packageRecords + ' 条软件包记录',
+    '插件声明缺项：' + (r.missingDeclared.join('、') || '未见') +
+      '。Firewall4 清单缺项：' + (r.missingFirewall4.join('、') || '未见') + '。'
+  ]
+  if (apk) {
+    if (key?.keyCount !== 3 || key.signerKeyID !== '6106a7dc78ca3a7f9de126f4b12ecc77' ||
+        key.status !== 'no-matching-guest-key') throw mismatch
+    lines.push('该 APK 与根盘里的 3 把公钥均不匹配。不能据此安装，也不能改用 24 版 IPK。')
+  } else if (key !== undefined) throw mismatch
+  else if (r.missingDeclared.includes('ruby') || r.missingDeclared.includes('ruby-yaml'))
+    lines.push('下方 24 版 Ruby 依赖组可单独核对缓存。缓存文件不会补齐根盘内的缺项。')
+  lines.push('数据库中 OpenClash：' + (r.openClashRecord ? '有记录' : '未见记录') +
+    '；Mihomo：' + (r.mihomoRecord ? '有记录' : '未见记录') + '。仅限本次离线文件，未验证发布者、核心文件或运行状态。')
+  return lines.concat(kernelComparison(r.kernelPackageRecords))
+}
+async function inspectInventory(root, plugin, output) {
+  if (!snapshot || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute ||
+      checking || !key || info.demo || !isLxc() || transfers.uploading || !inventoryPair(root, plugin) ||
+      snapshot.files.get(root.id) !== root || snapshot.files.get(plugin.id) !== plugin ||
+      queued.has(plugin.id) || [...jobs.values()].some((j) => j.artifact === plugin.id && j.status === 'running'))
+    throw new Error('请等待当前操作结束，并刷新清单后再核对。')
+  const current = session, original = snapshot
+  const scan = { id: inventoryID, controller: new AbortController() }
+  checking = scan
+  output.replaceChildren()
+  notice('')
+  updateDownloadButtons()
+  const timer = setTimeout(() => scan.controller.abort(), 125000)
+  try {
+    const data = await api('dependency-sets/openclash/inventory', { method: 'POST', signal: scan.controller.signal })
+    if (checking !== scan || scan.invalid || session !== current || snapshot !== original) return
+    if (scan.controller.signal.aborted || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute ||
+        snapshot.files.get(root.id) !== root || snapshot.files.get(plugin.id) !== plugin)
+      throw new Error('缓存状态已变化，请刷新后重新核对。')
+    output.replaceChildren(...inventoryText(data, root, plugin).map((line) => node('div', line)))
+  } catch (e) {
+    if (current === session && checking === scan && !scan.invalid && original === snapshot)
+      throw scan.controller.signal.aborted ? new Error('核对已中止或超时，未保留旧结果。') : e
+  } finally {
+    clearTimeout(timer)
+    if (checking === scan) {
+      checking = null
+      updateDownloadButtons()
+    }
+  }
+}
+function inventoryRow() {
+  const root = snapshot.files.get(localRootID)
+  const title = 'OpenClash · 离线依赖'
+  if (!root?.cached)
+    return item(title, '需要受支持的 iStoreOS 派生根盘和对应插件。普通 OpenWrt 与整盘镜像不适用。')
+  if (!['openclash-ipk', 'openclash-apk'].includes(root.inventoryPlugin))
+    return item(title, '此根盘不在已核对的 iStoreOS 派生版本内，不能据此判断依赖。')
+  const plugin = snapshot.files.get(root.inventoryPlugin)
+  const label = root.inventoryPlugin === 'openclash-ipk' ? '24 版 · IPK' : '25 版 · APK'
+  if (!inventoryPair(root, plugin))
+    return item(title, label + '：请先核对并缓存下方对应的 OpenClash 插件。')
+  const output = node('div', null, 'caption')
+  output.dataset.inventoryOutput = ''
+  output.setAttribute('role', 'status')
+  const control = button('核对离线清单', () => inspectInventory(root, plugin, output))
+  control.dataset.inventory = plugin.id
+  const row = item(title, label + '。只读本地根盘和插件，查缺包与格式，不下载、不安装。', [control])
+  row.querySelector('.caption').append(output)
+  return row
+}
 function renderArtifacts(all) {
   const pick = all.filter((a) => a.cached === true && (isLxc() ? a.kind === 'rootfs' : a.kind === 'image'))
   if (info.demo)
@@ -984,6 +1149,7 @@ function renderArtifacts(all) {
   const isRuby = (a) => typeof a.id === 'string' && a.id.startsWith('owrt24-')
   const ruby = all.filter(isRuby)
   $('#artifacts').replaceChildren(
+    ...(isLxc() && !info.demo ? [inventoryRow()] : []),
     ...all.filter((a) => !isRuby(a) && a.kind !== (isLxc() ? 'image' : 'rootfs')).map((a) => artifactRow(a, expanded)),
     ...(isLxc() && ruby.length ? [ruby24Row(ruby, expanded)] : [])
   )
@@ -1011,6 +1177,7 @@ function markOutdated() {
     review.render(snapshot.review)
     if (isLxc()) renderGuest()
     if (isLxc() && !info.demo) {
+      if (info.localBackend?.scope === 'local-preflight-only') overviewHost(true)
       metric('#readiness', '待刷新', 'wait')
       $('.gauge').setAttribute('hidden', '')
       metric('#bridge-count', '待刷新', 'wait')
@@ -1062,10 +1229,12 @@ function scheduleDashboard() {
 }
 automatic.addEventListener('change', scheduleDashboard)
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearInventory()
   if (!document.hidden && key && snapshot && isLxc()) renderGuest()
   scheduleDashboard()
 })
 async function load(background = false) {
+  clearInventory()
   clearTimeout(dashboardTimer)
   const ticket = ++generation
   const obsolete = () => ticket !== generation || (background && !canRefreshDashboard())
@@ -1554,6 +1723,7 @@ $('#artifactImport [name=file]').addEventListener('change', ({ target }) => {
     name.endsWith('.img.gz') ? 'local-x86-64' : name.endsWith('.img') ? 'local-raw-x86-64' : ''
 })
 onForm('#artifactImport', async (d) => {
+  clearInventory()
   const kind = d.get('kind'),
     path = isLxc() ? 'local-rootfs-x86-64' : kind
   const result = await transfers.upload($('#artifactImport'), d.get('file'), (signal) =>
@@ -1585,7 +1755,7 @@ onForm('#import', async (d) => {
   notice('已导入副本 ' + copy.id + '。' + holdNote(present.config))
 })
 $$('[data-target]').forEach((el) => el.addEventListener('click', () => go(el.dataset.target)))
-function lock() {
+function lock(event) {
   key = ''
   session++
   generation++
@@ -1602,7 +1772,7 @@ function lock() {
   queued.clear()
   checking?.controller.abort()
   checking = null
-  review.reset()
+  review.reset(event?.type === 'pagehide')
   transfers.lock()
   info = {}
   entries = []

@@ -377,7 +377,7 @@ func TestBoundedCanceledAndNoBindMountAssumption(t *testing.T) {
 	must(t, err)
 	// Simulate a changed mount ID on the same device without mounting anything.
 	walker := scanner{ctx: t.Context(), mount: mount + 1, device: uint64(st.Sys().(*syscall.Stat_t).Dev), mapping: x.mapping, writer: tar.NewWriter(io.Discard)}
-	if err = walker.visit(f, x.src.root, ".", st); !errors.Is(err, ErrTree) {
+	if err = walker.visit(f, x.src.root, ".", st, ""); !errors.Is(err, ErrTree) {
 		t.Fatal("different mount accepted", err)
 	}
 	noFiles(t, x.store.Dir)

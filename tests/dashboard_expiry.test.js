@@ -17,6 +17,7 @@ const source = fs.readFileSync(path.join(dir, 'network.js'), 'utf8') +
   block('function setChoices(', 'function active(') +
   block('function metric(', 'function currentChecks(') +
   block('function visibleLinks(', 'const queued = ') +
+  block('function localBackendFacts(', 'function overview()') +
   block('function markOutdated(', "automatic.addEventListener(")
 
 class Element {
@@ -103,4 +104,27 @@ test('idle expiry at two minutes removes old positive link labels without pollin
   ctx.age = 120000
   ctx.scheduleDashboard()
   checkExpired()
+})
+
+test('root backend status is scoped, invalidated on refresh failure, and never treated as runtime readiness', () => {
+  const { ctx, $ } = fixture()
+  const facts = ctx.localBackendFacts
+  const observed = { scope: 'local-preflight-only', state: 'observed', evidence: {
+    lxcInstalled: true, ovsInstalled: true, storageReady: true
+  } }
+  assert.match(JSON.stringify(facts(observed, false)), /已响应（只读预检）/)
+  assert.doesNotMatch(JSON.stringify(facts(observed, true)), /已响应|通过|可见/)
+  assert.match(JSON.stringify(facts({ ...observed, state: 'unavailable' }, false)), /未确认可用/)
+  assert.match(JSON.stringify(facts({ ...observed, evidence: { lxcInstalled: true } }, false)), /未确认可用/)
+  assert.equal(facts({ ...observed, scope: 'unexpected' }, false).length, 0)
+  ctx.info.localBackend = observed
+  ctx.info.report.checks = []
+  ctx.info.report.arch = 'amd64'
+  ctx.lxcBackend = () => '未确认'
+  ctx.currentChecks = () => []
+  ctx.overviewHost()
+  assert.match($('#host').textContent, /已响应（只读预检）/)
+  ctx.markOutdated()
+  assert.match($('#host').textContent, /待刷新/)
+  assert.doesNotMatch($('#host').textContent, /已响应|可见|通过/)
 })

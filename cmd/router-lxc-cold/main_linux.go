@@ -1,5 +1,5 @@
-// router-lxc-cold is an opt-in, local operator tool. Never package this
-// binary in the FPK or launch it from a service, panel or privileged broker.
+// router-lxc-cold is an opt-in, local operator tool. FPK may transport it
+// only as inert kit data. Never launch from the panel, service or broker.
 package main
 
 import (
@@ -20,12 +20,14 @@ import (
 
 const (
 	ledger = "/var/lib/fnos-router-lxc-cold"
-	help   = "router-lxc-cold review-export | export | review-export-lan | export-lan | verify | restore | preview-lan | review-lan | restore-lan\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，恢复仅生成隔离磁盘。"
+	help   = "router-lxc-cold measure-export | review-export | export | review-export-lan | export-lan | verify | restore | preview-lan | review-lan | restore-lan\n只允许本机管理员在控制终端执行；读取固定私有目录中的操作单，measure-export 只测量停机归档容量，版本 4 操作单另核对应用文件，恢复仅生成隔离磁盘。"
 )
 
 var (
-	denied  = errors.New("未明确核实本机授权、输入、空间或目标状态，操作已拒绝")
-	pending = errors.New("提交结果待核对：请保留私有目录和本机记录，禁止重试")
+	denied        = errors.New("未明确核实本机授权、输入、空间或目标状态，操作已拒绝")
+	limitExceeded = errors.New("冷备超出操作单或格式上限，未提交；请核对 maxTarBytes、单文件大小和条目数")
+	noSpace       = errors.New("无法确认冷备工作空间或可用 inode 充足，未提交；请复核工作卷容量和操作单")
+	pending       = errors.New("提交结果待核对：请保留私有目录和本机记录，禁止重试")
 )
 
 func main() {
@@ -36,7 +38,7 @@ func main() {
 	if err := execute(os.Args[1:]); err != nil {
 		// Never reflect arguments, helper errors, paths, IDs, keys or history.
 		message := denied
-		for _, fixed := range []error{pending, missingLANPin, unsupportedLAN, unavailableLAN, unsupportedSourceLAN} {
+		for _, fixed := range []error{pending, limitExceeded, noSpace, missingLANPin, unsupportedLAN, unavailableLAN, unsupportedSourceLAN, unsupportedApps} {
 			if errors.Is(err, fixed) {
 				message = fixed
 				break
@@ -44,6 +46,9 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, message)
 		os.Exit(1)
+	}
+	if os.Args[1] == "measure-export" {
+		return
 	}
 	if os.Args[1] == "preview-lan" {
 		fmt.Fprintln(os.Stderr, "静态参数和旧网络文件摘要相符。未读取或验证备份、核实映射或写入审查记录。逐行差异请用 review-lan 独立核对。")
@@ -57,7 +62,7 @@ func known(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "review-export", "export", "review-export-lan", "export-lan", "verify", "restore", "preview-lan", "review-lan", "restore-lan":
+	case "measure-export", "review-export", "export", "review-export-lan", "export-lan", "verify", "restore", "preview-lan", "review-lan", "restore-lan":
 		return true
 	}
 	return false
@@ -96,7 +101,7 @@ func execute(args []string) error {
 	defer cancel()
 	return run(ctx, args[0], v, lxclocal.New(), func(limit int64) transfer {
 		return lxcportable.Store{Dir: filepath.Join(ledger, "spool"), MaxTarBytes: limit}
-	}, time.Now)
+	}, time.Now, os.Stdout)
 }
 
 func localOperator() bool {

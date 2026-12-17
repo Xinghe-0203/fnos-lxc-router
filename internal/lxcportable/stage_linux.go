@@ -8,8 +8,11 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
+
+	"fnos-router/internal/lxcattrs"
 )
 
 // The caller holds one exclusive native-LXC lease and supplies a private,
@@ -23,25 +26,30 @@ type stageWriter struct {
 	root    *os.File
 	mapping Mapping
 	stack   []frame
+	mount   uint64
+	files   map[string]stagePin
 }
 
 func populate(ctx context.Context, root string, f *os.File, m Manifest, mapping Mapping) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	d, _, err := diskRoot(root, privateRoot)
+	d, mount, err := diskRoot(root, privateRoot)
 	if err != nil {
 		return err
 	}
 	defer d.Close()
 	st, err := d.Stat()
-	if err != nil || !privateDir(st) {
+	if err != nil || !privateDir(st) || !noAttrs(procfd(d)+"/.") {
 		return ErrStage
 	}
 	if names, err := d.Readdirnames(1); err != io.EOF || len(names) != 0 {
 		return ErrStage
 	}
-	w := stageWriter{root: d, mapping: mapping}
+	w := stageWriter{root: d, mapping: mapping, mount: mount}
+	if m.Hardlinks > 0 {
+		w.files = make(map[string]stagePin)
+	}
 	defer w.close()
 	if err := readTree(ctx, f, m, &w); err != nil {
 		return err
@@ -89,6 +97,13 @@ func mtime(dir *os.File, leaf string, h *tar.Header) error {
 }
 
 func (w *stageWriter) metadata(f, dir *os.File, leaf string, h *tar.Header) error {
+	// Apply only while the new helper-owned inode is private and writable.
+	// We never set attributes on symlinks or through hard-link aliases.
+	if record, present := h.PAXRecords[lxcattrs.PAXKey]; present {
+		if f == nil || h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir || !lxcattrs.Create(f, record) {
+			return ErrStage
+		}
+	}
 	uid, gid := int(w.mapping.UIDBase)+h.Uid, int(w.mapping.GIDBase)+h.Gid
 	if uid != os.Geteuid() || gid != os.Getegid() {
 		if f == nil {
@@ -177,6 +192,9 @@ func (w *stageWriter) put(ctx context.Context, h *tar.Header, src io.Reader, can
 		if err := w.metadata(nil, dir, leaf, h); err != nil {
 			return err
 		}
+	case tar.TypeLink:
+		// An alias never writes data, ownership, mode or time to its target.
+		return w.hardlink(ctx, dir, leaf, h)
 	case tar.TypeReg:
 		fd, err := syscall.Openat(int(dir.Fd()), leaf, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
@@ -186,6 +204,14 @@ func (w *stageWriter) put(ctx context.Context, h *tar.Header, src io.Reader, can
 		_, err = io.CopyN(io.MultiWriter(canonical, file), reader{ctx, src}, h.Size)
 		if err == nil {
 			err = w.metadata(file, dir, leaf, h)
+		}
+		if err == nil && w.files != nil {
+			st, e := file.Stat()
+			if e != nil || !st.Mode().IsRegular() || st.Size() != h.Size || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+				err = ErrStage
+			} else {
+				w.files[strings.Clone(h.Name)] = pinRegular(st)
+			}
 		}
 		if file.Close() != nil || err != nil {
 			return fail(ctx, ErrStage)

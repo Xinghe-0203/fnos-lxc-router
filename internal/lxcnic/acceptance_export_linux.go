@@ -39,7 +39,13 @@ type OVSArchiveIdentity struct {
 }
 
 func canonicalCopy(raw []byte, name string, dst any) bool {
-	if len(raw) == 0 || int64(len(raw)) > recordLimit(name) || json.Unmarshal(raw, dst) != nil {
+	return canonicalWithin(raw, recordLimit(name), dst)
+}
+
+// Re-encoding can fail even after a successful decode (for example an
+// unsupported timestamp offset). Never use digest on unvalidated archives.
+func canonicalWithin(raw []byte, limit int64, dst any) bool {
+	if len(raw) == 0 || int64(len(raw)) > limit || json.Unmarshal(raw, dst) != nil {
 		return false
 	}
 	b, err := json.Marshal(dst)
@@ -51,7 +57,20 @@ func canonicalCopy(raw []byte, name string, dst any) bool {
 // caller's claim that a transaction committed. This cannot authenticate the
 // observer, storage, reply origin, actual link or current forwarding state.
 func InspectOVSArchive(a OVSArchive) (OVSArchiveIdentity, error) {
-	var none OVSArchiveIdentity
+	record, err := a.inspect("")
+	return record.identity, err
+}
+
+type inspectedArchive struct {
+	identity OVSArchiveIdentity
+	cuts     [3]removalPin
+	undo     [32]byte
+}
+
+// A native archive additionally reserves the preflight request ID, which
+// must not be reused by any SELECT, insert or withdrawal in the cycle.
+func (a OVSArchive) inspect(preflight string) (inspectedArchive, error) {
+	var none inspectedArchive
 	var h activationEnvelope
 	var e insertEnvelope
 	var arm supervisorArm
@@ -63,19 +82,15 @@ func InspectOVSArchive(a OVSArchive) (OVSArchiveIdentity, error) {
 	}
 	i, rec := h.Pending.Intent, e.Record
 	sealed, err := sealActivation(i)
-	if err != nil || sealed != h || rec.Schema != insertSchema || rec.Hold != h.Digest ||
-		rec.Watch == [32]byte{} || e.Digest != digest(rec) {
+	if err != nil || sealed != h || !e.matchesIntent(h) {
 		return none, ErrPending
 	}
 	tx, err := i.attach()
-	if err != nil {
+	if err != nil || tx.id == preflight {
 		return none, ErrPending
 	}
-	owned, err := tx.result(rec.Reply)
-	if err != nil || owned != rec.Rows {
-		return none, ErrPending
-	}
-	seen := map[string]bool{tx.id: true}
+	owned := rec.Rows
+	seen := map[string]bool{tx.id: true, preflight: true}
 	var cuts [3]removalPin
 	for n, read := range a.Reads {
 		rows := owned
@@ -83,7 +98,7 @@ func InspectOVSArchive(a OVSArchive) (OVSArchiveIdentity, error) {
 			rows = ownedRows{}
 		}
 		cut := cycleCut(n)
-		query, err := (cycleSelection{i, cut, rows, read.ID}).encode()
+		query, err := (cycleSelection{i, cut, rows, read.ID, nil}).encode()
 		if err != nil || seen[read.ID] || read.RequestSHA256 != fmt.Sprintf("%x", sha256.Sum256(query)) {
 			return none, ErrPending
 		}
@@ -99,7 +114,8 @@ func InspectOVSArchive(a OVSArchive) (OVSArchiveIdentity, error) {
 	}
 	after, restored := cuts[cutInserted], cuts[cutRemoved]
 	undo, err := i.rollback(after)
-	if err != nil || seen[undo.id] || a.UndoSHA256 != fmt.Sprintf("%x", sha256.Sum256(undo.request)) ||
+	request := sha256.Sum256(undo.request)
+	if err != nil || seen[undo.id] || a.UndoSHA256 != fmt.Sprintf("%x", request) ||
 		!uniqueOVSIDs(after.Current.Versions[0], after.Current.Versions[1], after.PortVersion, after.IntfVersion,
 			restored.Current.Versions[0], restored.Current.Versions[1]) {
 		return none, ErrPending
@@ -107,7 +123,8 @@ func InspectOVSArchive(a OVSArchive) (OVSArchiveIdentity, error) {
 	if _, err := undo.result(a.UndoReply); err != nil {
 		return none, ErrPending
 	}
-	return OVSArchiveIdentity{Request: i.Saved.Profile.Request, Revision: i.Approved.Revision,
+	id := OVSArchiveIdentity{Request: i.Saved.Profile.Request, Revision: i.Approved.Revision,
 		Identity: i.Saved.Profile.Identity, ProfileDigest: i.Approved.Digest, PortUUID: owned.Port, InterfaceUUID: owned.Intf,
-		HostName: i.name(), HostMAC: i.HostMAC, HostIndex: i.HostIndex, UplinkOFPort: i.Pin.Uplink.OFPort}, nil
+		HostName: i.name(), HostMAC: i.HostMAC, HostIndex: i.HostIndex, UplinkOFPort: i.Pin.Uplink.OFPort}
+	return inspectedArchive{id, cuts, request}, nil
 }

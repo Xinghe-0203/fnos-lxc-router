@@ -44,7 +44,7 @@ func (j *job) ready(ctx context.Context) bool {
 	return n >= j.plan.Created && n < j.plan.Expires
 }
 
-func run(ctx context.Context, verb string, v *vault, c native, codec func(int64) transfer, now func() time.Time) error {
+func run(ctx context.Context, verb string, v *vault, c native, codec func(int64) transfer, now func() time.Time, output io.Writer) error {
 	if ctx.Err() != nil || !known([]string{verb}) || !v.stable() || !v.absent(".pending") {
 		return denied
 	}
@@ -63,7 +63,7 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 	if !commit && (!v.absent(t+".review") || !v.absent(t+".allow")) {
 		return denied
 	}
-	if (verb == "restore-lan" || verb == "export-lan") && (v.absent(t+".review") || v.absent(t+".allow")) {
+	if commit && (v.absent(t+".review") || v.absent(t+".allow")) {
 		return denied
 	}
 	if r.Action == "export-lan" {
@@ -94,19 +94,24 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 	}
 	j := job{v: v, client: c, codec: codec(r.Limit), now: now, pin: pub, plan: review{Request: r}, change: change}
 	if r.exporting() {
-		j.signer, err = secret(v, pub)
-		if err != nil {
-			return denied
+		if verb != "measure-export" {
+			j.signer, err = secret(v, pub)
+			if err != nil {
+				return denied
+			}
+			defer clear(j.signer)
 		}
-		defer clear(j.signer)
 		j.evidence, err = c.Inspect(ctx, r.SourceID)
 		e := j.evidence
 		if err != nil || e.ID != r.SourceID || e.Identity == [32]byte{} || e.State != "stopped" || !e.NoNIC || e.PID != 0 || e.Revision < 2 || e.Revision%2 != 0 {
 			return denied
 		}
+		if verb == "measure-export" {
+			return j.measure(ctx, output)
+		}
 		j.plan.Source = sum(e.Identity[:])
-		if !v.room(2*r.Limit+maxFrame, 0) {
-			return denied
+		if !v.room(exportSpace(r.Limit), 0) {
+			return noSpace
 		}
 	} else {
 		j.src, err = v.open(r.Artifact+".incoming", 0400, r.Limit+maxFrame)
@@ -117,10 +122,14 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 			if r.Action == "restore-lan" {
 				return unavailableLAN
 			}
-			return denied
+			return noSpace
 		}
 		wire := newWire(j.src.f, j.src.before.Size(), r.Artifact)
-		m, err := j.codec.Verify(ctx, wire, j.pin)
+		m, apps, err := j.verifyArchive(ctx, wire)
+		if errors.Is(err, unsupportedApps) {
+			return unsupportedApps
+		}
+		j.plan.Apps = apps
 		if r.Action == "restore-lan" && errors.Is(err, lxcportable.ErrStage) {
 			return unavailableLAN
 		}
@@ -137,7 +146,7 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 		}
 		if r.Action == "restore" || r.Action == "restore-lan" {
 			if r.Action == "restore" && !v.room(j.plan.Size+m.DataBytes, m.Entries) {
-				return denied
+				return noSpace
 			}
 			j.receiver, err = c.FreshReceiver(ctx, j.destination(), r.UID, r.GID)
 			if err != nil || j.receiver == [32]byte{} {
@@ -179,6 +188,37 @@ func run(ctx context.Context, verb string, v *vault, c native, codec func(int64)
 	return v.record(t+".review", encode(j.plan))
 }
 
+// Aggregate sizes only, not an archive manifest or an approval. The workspace
+// threshold assumes maxTarBytes is subsequently set to the measured size.
+// room() requires strictly more than this number (whole filesystem blocks).
+type capacity struct {
+	Scope          string `json:"scope"`
+	TarBytes       int64  `json:"tarBytes"`
+	FreeBytesAbove int64  `json:"freeBytesAbove"`
+}
+
+func exportSpace(limit int64) int64 { return 2*limit + maxFrame }
+
+func (j *job) measure(ctx context.Context, output io.Writer) error {
+	if output == nil || !j.ready(ctx) {
+		return denied
+	}
+	s := &pinnedSource{native: j.client, observed: j.evidence, ready: func() bool { return j.ready(ctx) }}
+	r := j.plan.Request
+	n, err := j.codec.MeasureStopped(ctx, s, r.SourceID)
+	if errors.Is(err, lxcportable.ErrLimit) {
+		return limitExceeded
+	}
+	if err != nil || !s.used || n < 1024 || n > r.Limit || n%512 != 0 || !j.ready(ctx) || !j.v.absent(".pending") {
+		return denied
+	}
+	body := encode(capacity{"size-only", n, exportSpace(n) + workspaceReserve})
+	if sent, err := output.Write(body); err != nil || sent != len(body) {
+		return denied
+	}
+	return nil
+}
+
 // The approval is a second, separately written, root-only file. It cannot
 // be supplied in a process argument or inferred from a stale receipt.
 func (j *job) confirm(ctx context.Context) error {
@@ -195,7 +235,7 @@ func (j *job) confirm(ctx context.Context) error {
 	}
 	j.plan.Nonce, j.plan.Created, j.plan.Expires = prior.Nonce, prior.Created, prior.Expires
 	if r.exporting() {
-		if !r.matchesSourceFiles(prior.SourceFiles) || prior.Manifest.SourceID != r.SourceID || prior.Manifest.Revision != j.evidence.Revision ||
+		if !r.matchesSourceFiles(prior.SourceFiles) || !r.matchesApps(prior.Apps, prior.Manifest) || prior.Manifest.SourceID != r.SourceID || prior.Manifest.Revision != j.evidence.Revision ||
 			!hexValue(prior.Artifact, 64) || prior.Size <= 0 || prior.Size > r.Limit+maxFrame {
 			return denied
 		}
@@ -275,7 +315,17 @@ func (j *job) capture(ctx context.Context, dst io.Writer) (archiveRecord, error)
 	r := j.plan.Request
 	var a archiveRecord
 	var err error
-	if r.Action == "export-lan" {
+	if r.Version == 4 {
+		var apps lxcportable.AppData
+		a.Manifest, apps, a.SourceFiles, err = j.codec.ExportApps(ctx, s, r.SourceID, j.signer, out, r.OperatorSourceLAN)
+		if errors.Is(err, lxcportable.ErrAppData) {
+			return archiveRecord{}, unsupportedApps
+		}
+		if errors.Is(err, coldlan.ErrSource) || errors.Is(err, coldlan.ErrLayout) {
+			return archiveRecord{}, unsupportedSourceLAN
+		}
+		a.Apps = &apps
+	} else if r.Action == "export-lan" {
 		var files lxcportable.LANFileDigests
 		a.Manifest, files, err = j.codec.ExportLAN(ctx, s, r.SourceID, j.signer, out, *r.OperatorSourceLAN)
 		if errors.Is(err, coldlan.ErrSource) || errors.Is(err, coldlan.ErrLayout) {
@@ -285,8 +335,11 @@ func (j *job) capture(ctx context.Context, dst io.Writer) (archiveRecord, error)
 	} else {
 		a.Manifest, err = j.codec.Export(ctx, s, r.SourceID, j.signer, out)
 	}
+	if errors.Is(err, lxcportable.ErrLimit) {
+		return archiveRecord{}, limitExceeded
+	}
 	m := a.Manifest
-	if err != nil || !r.matchesSourceFiles(a.SourceFiles) || !s.used || !j.ready(ctx) || m.SourceID != j.evidence.ID || m.Revision != j.evidence.Revision ||
+	if err != nil || !r.matchesSourceFiles(a.SourceFiles) || !r.matchesApps(a.Apps, a.Manifest) || !s.used || !j.ready(ctx) || m.SourceID != j.evidence.ID || m.Revision != j.evidence.Revision ||
 		!hexValue(m.SourceBinding, 64) || !hexValue(m.SHA256, 64) || out.size <= m.TarBytes || out.size > j.plan.Request.Limit+maxFrame {
 		return archiveRecord{}, denied
 	}
@@ -345,8 +398,8 @@ func (j *job) publish(ctx context.Context) error {
 		return denied
 	}
 	wire := newWire(out, n, h)
-	got, err := j.codec.Verify(ctx, wire, j.pin)
-	if err != nil || !wire.done || got != m || !j.ready(ctx) {
+	got, apps, err := j.verifyArchive(ctx, wire)
+	if err != nil || !wire.done || got != m || !bytes.Equal(encode(apps), encode(gotArchive.Apps)) || !j.ready(ctx) {
 		return denied
 	}
 	staged, err := os.Lstat(j.v.name(tmp))

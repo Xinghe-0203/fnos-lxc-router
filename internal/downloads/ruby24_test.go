@@ -3,6 +3,8 @@ package downloads
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -36,7 +38,7 @@ func TestRuby24Pins(t *testing.T) {
 		}
 		total += a.Size
 	}
-	if total != 1642649 || !validPin(Ruby24IndexSHA) {
+	if total != 1642580 || !validPin(Ruby24IndexSHA) {
 		t.Fatal("pin set changed")
 	}
 	// No caller-provided digest can override an official data pin.
@@ -52,8 +54,29 @@ func TestRuby24Pins(t *testing.T) {
 	}
 }
 
-// Optional, offline test of the exact detached-signature-checked snapshot.
-// Do not infer binary compatibility or signature verification from this test.
+// OpenWrt 24.10 release key from openwrt/keyring@fbae29d, usign/d310c6f2833e97f7.
+// Never use a key from the candidate release or trust a key ID on its own.
+// This is a maintenance check, not an online trust refresh in the FPK.
+func validRuby24IndexSignature(index, sigFile []byte) bool {
+	const public = "RWTTEMbygz6X95lKDAulctZy3aj15823THXfyrfXgwGbxZlXBd2brNcw"
+	key, err := base64.StdEncoding.Strict().DecodeString(public)
+	if err != nil || len(key) != 10+ed25519.PublicKeySize || string(key[:2]) != "Ed" {
+		return false
+	}
+	// usign's comment is unsigned. Require the known framing but use the
+	// ten-byte binary header and the Ed25519 signature for verification.
+	lines := bytes.Split(sigFile, []byte("\n"))
+	if len(lines) != 3 || !bytes.HasPrefix(lines[0], []byte("untrusted comment: ")) || len(lines[2]) != 0 {
+		return false
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(string(lines[1]))
+	return err == nil && len(sig) == 10+ed25519.SignatureSize && bytes.Equal(sig[:10], key[:10]) &&
+		ed25519.Verify(ed25519.PublicKey(key[10:]), index, sig[10:])
+}
+
+// Verify the reviewed raw Packages bytes AND their usign signature. Look up
+// every individual IPK by exact filename, architecture, version, size and hash.
+// Guest compatibility and publisher authentication of other assets are separate.
 func TestRuby24IndexSnapshot(t *testing.T) {
 	dir := os.Getenv("FNOS_OPENCLASH_INDEXES")
 	if dir == "" {
@@ -70,6 +93,25 @@ func TestRuby24IndexSnapshot(t *testing.T) {
 	data, err := io.ReadAll(io.LimitReader(f, 3<<20))
 	if err != nil || digest(data) != Ruby24IndexSHA {
 		t.Fatal("snapshot mismatch")
+	}
+	signature, err := regular(filepath.Join(dir, "24-packages-Packages.sig"))
+	if err != nil {
+		t.Fatal("missing offline usign signature")
+	}
+	defer signature.Close()
+	signed, err := io.ReadAll(io.LimitReader(signature, 513))
+	if err != nil || len(signed) > 512 || !validRuby24IndexSignature(data, signed) {
+		t.Fatal("invalid OpenWrt release signature")
+	}
+	data[0] ^= 1
+	if validRuby24IndexSignature(data, signed) {
+		t.Fatal("signature accepted changed index")
+	}
+	data[0] ^= 1
+	corrupt := bytes.Clone(signed)
+	corrupt[len(corrupt)-10] ^= 1
+	if validRuby24IndexSignature(data, corrupt) {
+		t.Fatal("accepted altered signature")
 	}
 	rows := map[string]map[string]string{}
 	need := map[string]bool{}
@@ -101,7 +143,7 @@ func TestRuby24IndexSnapshot(t *testing.T) {
 	satisfied := map[string]bool{"libc": true, "libgmp10": true, "libpthread": true, "librt": true, "zlib": true}
 	for _, p := range Ruby24Packages() {
 		row := rows[p.Name]
-		if row["Version"] != p.Version || row["Size"] != strconv.FormatInt(p.Size, 10) || row["Architecture"] != p.Arch || row["SHA256sum"] != p.SHA256 || row["Filename"] != filepath.Base(p.URL) {
+		if row["Package"] != p.Name || row["Version"] != p.Version || row["Size"] != strconv.FormatInt(p.Size, 10) || row["Architecture"] != p.Arch || row["SHA256sum"] != p.SHA256 || row["Filename"] != filepath.Base(p.URL) {
 			t.Fatalf("pin differs from signed snapshot: %s", p.Name)
 		}
 		for dep := range strings.SplitSeq(row["Depends"], ", ") {
@@ -110,6 +152,30 @@ func TestRuby24IndexSnapshot(t *testing.T) {
 			}
 		}
 		satisfied[p.Name] = true
+	}
+}
+
+func TestRuby24StaleRebuildCannotSatisfyNewPin(t *testing.T) {
+	// The same upstream filename was rebuilt with the same version and byte
+	// length on Dec 14. Never accept the old cache slot or an override header.
+	const stale = "9b873245d9d5b3f5138c773d7979e4a772774301304ac064636fe4ae7c1fc2e5"
+	a := Ruby24Packages()[2]
+	if a.Name != "ruby" || a.Size != 2549 || a.SHA256 == stale {
+		t.Fatal("update the same-name rebuild regression")
+	}
+	m := New(t.TempDir())
+	oldPath := m.path(a, stale)
+	if err := os.WriteFile(oldPath, bytes.Repeat([]byte{1}, int(a.Size)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ReadPinnedIPK(t.Context(), a.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("used the old cache slot", err)
+	}
+	if _, err := m.Import(t.Context(), a.ID, stale, bytes.NewReader(nil)); !errors.Is(err, ErrChecksum) {
+		t.Fatal("accepted retired digest override", err)
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		t.Fatal("deleted retained old file")
 	}
 }
 
@@ -149,7 +215,7 @@ func TestRuby24GroupCacheAndReadback(t *testing.T) {
 	bad = ""
 	last := int64(0)
 	if err := m.CacheRuby24(ctx, func(n, total int64) {
-		if total != 1642649 || n <= last || n > total {
+		if total != 1642580 || n <= last || n > total {
 			t.Fatal("invalid progress", n, last, total)
 		}
 		last = n
@@ -159,7 +225,7 @@ func TestRuby24GroupCacheAndReadback(t *testing.T) {
 		if err := m.CacheRuby24(ctx, nil); !errors.Is(err, ErrBusy) {
 			t.Fatal("overlapping group allowed", err)
 		}
-	}); err != nil || last != 1642649 || len(calls) != 12 {
+	}); err != nil || last != 1642580 || len(calls) != 12 {
 		t.Fatal("did not reuse valid entries", err, len(calls))
 	}
 	entryCount(t, m.dir, 11)

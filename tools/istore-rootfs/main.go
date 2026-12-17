@@ -52,13 +52,17 @@ var profiles = map[string]profile{
 
 func main() {
 	id := flag.String("id", "", "清单 ID：istoreos-x86-64 或 istoreos-24-x86-64")
-	stage := flag.String("stage", "", "squashfs（固定版整盘）或 rootfs（固定版 sqfs2tar 输出）")
+	stage := flag.String("stage", "", "audit-source（只读来源复核）、squashfs（固定版整盘）或 rootfs（固定版 sqfs2tar 输出）")
 	input := flag.String("in", "", "本地普通文件；rootfs 阶段也接受 - 表示标准输入")
-	out := flag.String("out", "", "新文件名，不覆盖已有文件")
+	out := flag.String("out", "", "转换目标新文件名；audit-source 不接受输出路径")
 	flag.Parse()
-	if flag.NArg() != 0 || *input == "" || *out == "" {
+	audit := *stage == "audit-source"
+	if flag.NArg() != 0 || *input == "" || (audit && *out != "") || (!audit && *out == "") {
 		flag.Usage()
 		os.Exit(2)
+	}
+	if audit {
+		os.Exit(auditSource(*id, *input, os.Stdout, os.Stderr))
 	}
 	digest, err := prepare(context.Background(), *id, *stage, *input, *out)
 	if err != nil {
@@ -157,14 +161,8 @@ func prepare(ctx context.Context, id, stage, input, out string) (string, error) 
 }
 
 func readPartition(ctx context.Context, cache *downloads.Manager, id string, p profile, src io.Reader, dst io.Writer) error {
-	var pinned bool
-	for _, a := range cache.Catalog() {
-		if a.ID == id && a.Version == p.version && a.Kind == "image" && a.URL != "" && a.Format == "img.gz" {
-			pinned = true
-			break
-		}
-	}
-	if !pinned || p.sqSize <= 96 || p.sqSize > 524288*512 {
+	a, err := downloads.PinnedFirmware(id)
+	if err != nil || a.Version != p.version || p.sqSize <= 96 || p.sqSize > 524288*512 {
 		return errors.New("发布清单发生变化，请先重新审查分区和摘要")
 	}
 	if _, err := cache.Import(ctx, id, "", src); err != nil {

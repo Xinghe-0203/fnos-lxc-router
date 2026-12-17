@@ -264,7 +264,7 @@ func TestOperatorSessionAndReadback(t *testing.T) {
 	}
 }
 
-func TestPreparedDiskInputIsLocalAndCreateOnly(t *testing.T) {
+func TestPreparedDiskInputDoesNotApplyToBoundInstances(t *testing.T) {
 	op := lxclocal.Request{Action: "create", ID: fixtureID, RootfsSHA256: fixtureSHA}
 	correct := strings.Repeat("4f", 32)
 	for _, value := range []string{correct, "", " ", fixtureID, fixtureSHA, strings.ToUpper(correct), correct + " ", correct + "\nmore", strings.Repeat("0", 64), strings.Repeat("a", 129)} {
@@ -320,5 +320,125 @@ func TestInteractivePromptBindsActionTargetAndChallenge(t *testing.T) {
 		if (err == nil) != (answer == "expected") || !strings.Contains(tty.String(), fmt.Sprintf("stop %s ", op.ID)) {
 			t.Fatal("exact interaction required")
 		}
+	}
+}
+
+// Uses the actual CLI parser, ticket, approval, durable burn and encoder.
+// Only the root-owned filesystem reader and terminal transport are fakes.
+func TestPreparedDiskReviewHasNoInstanceAndCannotDispatch(t *testing.T) {
+	args := []string{"123", "1001", "1001", fixtureSHA, "prepared", fixtureSHA, "100000", "200000"}
+	_, op, capture, err := reviewArgs(args)
+	if err != nil || capture || op.ID != "" || op.RootfsSHA256 != fixtureSHA || op.Mapping != (lxclocal.Mapping{UIDBase: 100000, GIDBase: 200000}) {
+		t.Fatal("unbound disk selection", err)
+	}
+	for _, bad := range [][]string{append([]string{"--acceptance-input"}, args...), append(args, "extra"), args[:7],
+		append(append([]string{}, args[:5]...), fixtureID, fixtureSHA, "100000", "200000"),
+		append(append([]string{}, args[:5]...), "/tmp/archive", "100000", "200000"),
+		append(append([]string{}, args[:6]...), "100", "200000")} {
+		if _, _, _, err := reviewArgs(bad); err == nil {
+			t.Fatal("unexpected prepared input accepted")
+		}
+	}
+	secret := strings.Repeat("3c", 32)
+	id, err := preparedInput(t.Context(), &fixtureTTY{answer: secret}, op)
+	if err != nil || fmt.Sprintf("%x", id) != secret {
+		t.Fatal("independent local disk input lost")
+	}
+	for _, mode := range []string{"ok", "no-id", "mismatch", "changed-before", "changed-after", "wrong-mapping", "wrong-source", "no-receiver", "wrong-action", "declined", "lost-manager", "uncertain", "with-dispatcher", "capture"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			var wire []byte
+			reads, asks, burns := 0, 0, 0
+			term := terminal{operation: op, prepared: id,
+				stillSame: func() bool { return mode != "lost-manager" || reads < 3 },
+				checkDisk: func(ctx context.Context, digest string, uid, gid uint32) (lxclocal.Prepared, error) {
+					reads++
+					if digest != fixtureSHA || uid != 100000 || gid != 200000 || ctx.Err() != nil {
+						t.Fatal("local selection changed")
+					}
+					p := lxclocal.Prepared{RootfsSHA256: digest, Mapping: op.Mapping, Identity: id, Receiver: [32]byte{42}}
+					switch {
+					case mode == "mismatch":
+						p.Identity[0]++
+					case mode == "changed-before" && reads == 2:
+						p.Receiver[0]++
+					case mode == "changed-after" && reads == 3:
+						p.Identity[1]++
+					case mode == "wrong-mapping" && reads == 3:
+						p.Mapping.GIDBase++
+					case mode == "wrong-source" && reads == 3:
+						p.RootfsSHA256 = strings.Repeat("a", 64)
+					case mode == "no-receiver":
+						p.Receiver = [32]byte{}
+					case mode == "uncertain" && reads == 3:
+						return p, lxclocal.ErrPending
+					}
+					return p, nil
+				},
+				rendezvous: func(ctx context.Context, _ time.Time, ticket string, process handler) error {
+					action := offlinerequest.Prepared
+					if mode == "wrong-action" {
+						action = offlinerequest.Create
+					}
+					proposal, err := offlinerequest.Proposal(ticket, action)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wire, err = process(ctx, proposal)
+					if _, again := process(ctx, proposal); again == nil {
+						t.Fatal("resubmitted disk receipt")
+					}
+					return err
+				},
+				consume: func(ticket string) error { burns++; return burn(dir, ticket) },
+				confirm: func(ctx context.Context, item offlinerequest.Review) error {
+					asks++
+					if reads != 2 || burns != 1 || item.Target.Identity != id || item.Target.Revision != 0 || item.Action != offlinerequest.Prepared {
+						t.Fatal("unbound confirmation")
+					}
+					tty := &fixtureTTY{answer: "expected"}
+					if mode == "declined" {
+						tty.answer = "yes"
+					}
+					err := prompt(ctx, tty, op, item)
+					if strings.Contains(tty.String(), secret) || !strings.Contains(tty.String(), "prepared "+fixtureSHA+" ") {
+						t.Fatal("wrong local challenge")
+					}
+					return err
+				},
+			}
+			switch mode {
+			case "no-id":
+				term.prepared = [32]byte{}
+			case "with-dispatcher":
+				term.backend = &fixtureBackend{}
+			case "capture":
+				term.handoff = &runtimeInput{}
+			}
+			got, err := term.run(t.Context())
+			if asks > 1 || burns > 1 {
+				t.Fatal("ticket reused")
+			}
+			if mode != "ok" {
+				if err == nil || got != (proof{}) || len(wire) != 0 {
+					t.Fatal("invalid receipt")
+				}
+				if (mode == "no-id" || mode == "mismatch" || mode == "no-receiver" || mode == "wrong-action" || mode == "with-dispatcher" || mode == "capture") && burns != 0 {
+					t.Fatal("opened review without valid disk scope")
+				}
+				return
+			}
+			var out bytes.Buffer
+			var receipt lxcreview.Receipt
+			if err != nil || reads != 3 || asks != 1 || burns != 1 || writeReceipt(&out, got) != nil ||
+				json.Unmarshal(wire, &receipt) != nil || receipt.Action != "prepared" || receipt.State != "disk-verified" || receipt.ObservedAtMS <= 0 || receipt.ObservedAtMS != got.ObservedAtMS {
+				t.Fatal("disk receipt not observed", err)
+			}
+			for _, private := range []string{secret, fixtureSHA, "identity", "revision", "receiver", "mapping", "uidBase", "gidBase"} {
+				if bytes.Contains(wire, []byte(private)) || strings.Contains(out.String(), private) {
+					t.Fatal("private disk details escaped")
+				}
+			}
+		})
 	}
 }

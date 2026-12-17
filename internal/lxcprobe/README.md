@@ -11,7 +11,7 @@
 | `available` | 有正向证据，具体范围见 `detail` | 继续核对权限、资源和版本 |
 | `missing` | 当前环境有明确缺项，例如标准路径没有客户端，或运行内核明确禁用该特性 | 先核实实际安装路径或内核版本，不自动修复 |
 | `unknown` | 被权限、缺少证据、操作取消或探测策略限制 | 不视为成功，也不直接判定宿主不支持 |
-| `optional: true` | 备选后端的检查 | 不阻断已核实后端的汇总结果 |
+| `optional: true` | 备选后端或补充诊断的检查 | 不阻断已核实后端的汇总结果 |
 
 **飞牛安装包**在状态页和网络规划（含重复预检）中只检查 Incus 客户端文件，不执行客户端，也不连接 Incus 管理套接字。`incus-api` 始终为 `unknown`，不表示服务缺失或停机。仍可核实原生 LXC 工具并只读列出现有 OVS 网桥。
 
@@ -38,6 +38,8 @@
 | `nft_fib_inet` | [inet 表路由查询](https://github.com/torvalds/linux/blob/v6.18/net/netfilter/Kconfig#L620-L628)，用于[路由器 DNS 处理](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L1017-L1018)。 |
 
 每个新增项要求运行内核的 `/proc/config.gz` 有唯一、可解释的配置。明确禁用记为缺项；配置缺失、不可读、重复或相互矛盾时记为待核实。可加载项编译为模块时，还要有同名模块的 `Live` 或 sysfs `initstate=live` 证据。只要有一项缺失或待核实，汇总都不会变成就绪。旧版本的 13 项实测仍是历史结果，不能按新标准补算。
+
+另列四项可选的套接字诊断。[iStoreOS 的 `kmod-inet-diag`](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/package/kernel/linux/modules/netsupport.mk#L1385-L1400) 覆盖 `inet_diag`、`tcp_diag`、`udp_diag` 和 `raw_diag`，对应[四个不同的内核配置项](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/Makefile#L40-L43)。逐项沿用上面的配置和加载证据规则，不影响 `ready`。例如，只看到 `inet_diag` 不能推断 UDP 诊断已启用；未观察到模块也不等于内核明确禁用。预检不读取套接字列表。
 
 [iStoreOS 的 Firewall4](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/package/network/config/firewall4/Makefile#L21-L30) 会依赖多个来宾包，[nft-tproxy 与 nft-socket 分开打包](https://github.com/istoreos/istoreos/blob/d981564d7e2fd77612a948f983dc4815c374f888/package/kernel/linux/modules/netfilter.mk#L1431-L1451)。[OpenClash 0.48.002](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L714-L745) 识别到容器会跳过模块检查，未识别时可能请求加载模块。来宾包清单和插件无报错都不能证明宿主就绪。预检不执行插件、不加载模块、不更改转发；不得从来宾向宿主装载模块。即使全部通过，还要在获准的隔离环境中验证[实际规则、策略路由](https://github.com/vernesong/OpenClash/blob/v0.48.002/luci-app-openclash/root/etc/init.d/openclash#L1532-L1555)和端到端流量。
 

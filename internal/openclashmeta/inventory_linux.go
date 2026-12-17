@@ -33,7 +33,7 @@ func (r cancellable) Read(b []byte) (int, error) {
 	return r.Reader.Read(b)
 }
 
-// Manager.OpenRootFS already checked the tar layout. This second pass keeps
+// The cache reader already checked the tar layout. This second pass keeps
 // only the metadata below, never follows links or writes extracted files.
 func readInventory(ctx context.Context, src io.Reader, p profile, keyFiles map[string][]byte) (map[string]string, error) {
 	hash := sha256.New()
@@ -65,7 +65,16 @@ func readInventory(ctx context.Context, src io.Reader, p profile, keyFiles map[s
 			limit = 4 << 20
 		case releasePath, apkArch:
 			limit = 16 << 10
+		case opkgKeyDir + "a56f16274c6d486b", opkgKeyDir + "e767f93a0951ff45", opkgKeyDir + rubyKeyID:
+			if p.manager != "opkg" {
+				return nil, errNativeFeed
+			}
+			dest = keyFiles
+			limit = 512
 		default:
+			if p.manager == "opkg" && strings.HasPrefix(name, opkgKeyDir) && name != opkgKeyDir {
+				return nil, errNativeFeed
+			}
 			if p.manager != "apk" || !strings.HasPrefix(name, guestKeyDir) || name == guestKeyDir {
 				continue
 			}
@@ -96,6 +105,10 @@ func readInventory(ctx context.Context, src io.Reader, p profile, keyFiles map[s
 }
 
 func parseFiles(files map[string][]byte, p profile) (map[string]string, error) {
+	return parseReceiptFiles(files, p, nil)
+}
+
+func parseReceiptFiles(files map[string][]byte, p profile, requested map[string]IPK) (map[string]string, error) {
 	release, revision, _ := strings.Cut(p.version, "-")
 	expected := map[string]string{
 		"DISTRIB_ID": "'iStoreOS'", "DISTRIB_TARGET": "'x86/64'", "DISTRIB_ARCH": "'x86_64'",
@@ -120,10 +133,10 @@ func parseFiles(files map[string][]byte, p profile) (map[string]string, error) {
 		}
 	}
 	if p.manager == "opkg" && files[opkgDB] != nil && files[apkDB] == nil && files[apkArch] == nil {
-		return parseInstalled(files[opkgDB], false)
+		return parseInstalled(files[opkgDB], false, requested)
 	}
 	if p.manager == "apk" && files[apkDB] != nil && files[opkgDB] == nil && string(files[apkArch]) == "x86_64\n" {
-		return parseInstalled(files[apkDB], true)
+		return parseInstalled(files[apkDB], true, nil)
 	}
 	return nil, errDB
 }
@@ -132,7 +145,7 @@ var fieldValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+_~-]{0,127}$`)
 
 // Only literal package names with complete records count. A dependency,
 // provider, filename, broken record or residual config is never proof.
-func parseInstalled(b []byte, isAPK bool) (map[string]string, error) {
+func parseInstalled(b []byte, isAPK bool, requested map[string]IPK) (map[string]string, error) {
 	if len(b) == 0 || bytes.ContainsAny(b, "\x00\r") || !bytes.HasSuffix(b, []byte("\n\n")) {
 		return nil, errDB
 	}
@@ -166,7 +179,12 @@ func parseInstalled(b []byte, isAPK bool) (map[string]string, error) {
 		}
 		// In the pinned APK database, uppercase S marks sha256-160.
 		// Lowercase s/f/x mark broken scripts, files or xattrs.
-		if isAPK && status != "S" || !isAPK && status != "install ok installed" && status != "install hold installed" {
+		// opkg-lede 38eccbb1 marks explicitly requested packages SF_USER.
+		// Only the pending, exact post-install set may carry this flag.
+		// Inventory, prior records and APK verification stay unchanged.
+		pkg, approved := requested[name]
+		explicit := approved && pkg.Version == version && pkg.Arch == arch && status == "install user installed"
+		if isAPK && status != "S" || !isAPK && status != "install ok installed" && status != "install hold installed" && !explicit {
 			return nil, errDB
 		}
 		records[name] = version

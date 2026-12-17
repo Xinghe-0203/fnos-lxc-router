@@ -33,8 +33,9 @@ type envelope struct {
 }
 
 type storage struct {
-	dir   string
-	owner uint32
+	dir      string
+	owner    uint32
+	transfer *vethOVSScope // only a separately authenticated operator round
 }
 
 type lockedDir struct {
@@ -83,23 +84,16 @@ func (s storage) lockOrReport() (*lockedDir, [32]byte, error) {
 // decoder and offline OVS transaction generator out of native start admission.
 func (s storage) lockWithReport(report func(*lockedDir) [32]byte) (*lockedDir, [32]byte, error) {
 	var none [32]byte
-	if !filepath.IsAbs(s.dir) || s.dir == "/" || uint32(os.Geteuid()) != s.owner {
-		return nil, none, ErrPrivate
+	// The authority check precedes the lock. An independent provider may
+	// inspect the catalog and cannot be called under its exclusive lock.
+	if s.transfer != nil && !s.transfer.admit() {
+		return nil, none, ErrPending
 	}
-	path, err := filepath.EvalSymlinks(s.dir)
-	if err != nil || path != s.dir {
-		return nil, none, ErrPrivate
-	}
-	parent, err := os.Lstat(filepath.Dir(path))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0022 != 0 || parent.Sys().(*syscall.Stat_t).Uid != s.owner {
-		return nil, none, ErrPrivate
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	d, err := s.lockDirectory()
 	if err != nil {
-		return nil, none, ErrPrivate
+		return nil, none, err
 	}
-	d := &lockedDir{storage: s, f: f, records: map[string]record{}}
-	if err = d.load(); err != nil {
+	if err = d.scanCatalog(); err != nil {
 		d.close()
 		return nil, none, d.outcome(err)
 	}
@@ -113,30 +107,58 @@ func (s storage) lockWithReport(report func(*lockedDir) [32]byte) (*lockedDir, [
 	return d, none, nil
 }
 
-func (d *lockedDir) load() error {
+// Open and lock the same private directory without assuming a profile layout.
+// The ownership ledger uses this primitive with its own exact single record.
+func (s storage) lockDirectory() (*lockedDir, error) {
+	if !filepath.IsAbs(s.dir) || s.dir == "/" || uint32(os.Geteuid()) != s.owner {
+		return nil, ErrPrivate
+	}
+	path, err := filepath.EvalSymlinks(s.dir)
+	if err != nil || path != s.dir {
+		return nil, ErrPrivate
+	}
+	parent, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0022 != 0 || parent.Sys().(*syscall.Stat_t).Uid != s.owner {
+		return nil, ErrPrivate
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, ErrPrivate
+	}
+	d := &lockedDir{storage: s, f: f, records: map[string]record{}}
 	if err := syscall.Flock(d.fd(), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		d.close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return ErrBusy
+			return nil, ErrBusy
 		}
-		return ErrPrivate
+		return nil, ErrPrivate
 	}
 	if !d.pinned() {
-		return ErrPrivate
+		d.close()
+		return nil, ErrPrivate
 	}
-	return d.scanCatalog()
+	return d, nil
 }
 
 // Read the full bounded set under the existing exclusive lock. Never acquire
 // or release the lock as part of a post-write rescan.
 func (d *lockedDir) scanCatalog() error {
-	names, err := d.f.Readdirnames(maxEntries + 3)
+	names, err := d.f.Readdirnames(maxEntries + 4)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return ErrPrivate
 	}
 	for _, name := range names {
-		if name == ".pending" || name == ".publish" || name == vethCreatePendingName {
+		if name == ".pending" || name == ".publish" {
 			return ErrPending
 		}
+	}
+	birth := slices.Index(names, vethCreatePendingName)
+	if birth >= 0 || d.transfer != nil {
+		if birth < 0 || d.transfer == nil ||
+			!d.transfer.matchesCatalog(d, slices.Contains(names, activationPendingName)) {
+			return ErrPending
+		}
+		names = slices.Delete(names, birth, birth+1)
 	}
 	if i := slices.Index(names, activationPendingName); i >= 0 {
 		d.hold = activationPendingName
@@ -150,6 +172,12 @@ func (d *lockedDir) scanCatalog() error {
 		d.inserted = true
 		names = slices.Delete(names, i, i+1)
 	}
+	return d.scanProfiles(names)
+}
+
+// Only the caller can account for non-profile entries. In particular, the
+// diagnostic reader checks the journals in their own closed, read-only scope.
+func (d *lockedDir) scanProfiles(names []string) error {
 	if len(names) > maxEntries {
 		return ErrPrivate
 	}
@@ -168,6 +196,9 @@ func (d *lockedDir) scanCatalog() error {
 			}
 		}
 		d.records[id] = r
+	}
+	if d.transfer != nil && digest(d.records) != d.transfer.state.Seal.Records {
+		return ErrPending
 	}
 	return nil
 }
@@ -212,6 +243,10 @@ func recordLimit(name string) int64 {
 }
 
 func (d *lockedDir) readJSON(name string, out any) error {
+	return d.readPinnedJSON(name, out, switchFile{})
+}
+
+func (d *lockedDir) readPinnedJSON(name string, out any, pin switchFile) error {
 	fd, err := syscall.Openat(d.fd(), name, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return ErrPrivate
@@ -219,7 +254,8 @@ func (d *lockedDir) readJSON(name string, out any) error {
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || st.Mode() != 0600 || st.Size() <= 0 || st.Size() > recordLimit(name) {
+	if err != nil || st.Mode() != 0600 || st.Size() <= 0 || st.Size() > recordLimit(name) ||
+		(pin != (switchFile{}) && switchIdentity(st) != pin) {
 		return ErrPrivate
 	}
 	raw := st.Sys().(*syscall.Stat_t)
@@ -233,6 +269,13 @@ func (d *lockedDir) readJSON(name string, out any) error {
 	canonical, err := json.Marshal(out)
 	if err != nil || !bytes.Equal(canonical, b) {
 		return ErrPrivate
+	}
+	if pin != (switchFile{}) {
+		opened, err := f.Stat()
+		named, lookup := os.Lstat(filepath.Join(d.dir, name))
+		if err != nil || lookup != nil || switchIdentity(opened) != pin || switchIdentity(named) != pin {
+			return ErrPrivate
+		}
 	}
 	return nil
 }

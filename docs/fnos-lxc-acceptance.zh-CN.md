@@ -12,7 +12,7 @@
 | 本机 root 管理员 | 在受控终端用 `router-lxc-review` 选择目标，独立确认一次操作；另用 `runtime` 采集原生回读 | 不提供常驻 root Web、免确认、任意命令或系统网络操作。验收工具自身不发送控制请求 |
 | 独立验收人 | 持有预先固定的三份摘要和原始凭证，离线运行 `verify`，核查来源与缺口 | 不能仅凭 JSON、截图、返回码或摘要宣告通过 |
 
-[验收程序](../cmd/router-lxc-acceptance/)是单独构建的 Linux 工具，**不在 FPK 内**。可在源码树离线进行以下检查，不读取已装应用或真实来宾：
+[验收程序](../cmd/router-lxc-acceptance/)是独立运行的 Linux 工具。FPK 的[本机工具归档](helper-pair.zh-CN.md#随包工具与独立授权)含其文件，但不负责安装、启动或授权。可在源码树离线进行以下检查，不读取已装应用或真实来宾：
 
 ```sh
 go test -race ./cmd/router-lxc-acceptance

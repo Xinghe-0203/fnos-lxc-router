@@ -180,18 +180,21 @@ type vethCleanupProposal struct {
 // receives readbacks, not the owner's file handles or switching authority.
 type readHeldVethBirth func() (vethBirth, error)
 
-// There is no live mutator, watchdog or privileged promotion path.
+// The native provider arms an independent capture before final vacancy.
 // Implementations must honor cancellation and never resubmit a request.
 type vethCreator struct {
+	armBirth       func(context.Context, vethVacant, []byte, *vethCreateFence) error
 	review         func(context.Context, vethCreateReview) (vethCreateConsent, error)
 	vacant         func(context.Context, vethCreateReview) (vethVacant, error)
 	exchange       func(context.Context, vethVacant, []byte) (int, vethAnswer, error)
 	withBirth      func(context.Context, *vethCreateFence, vethCreateReceipt, func(readHeldVethBirth) bool) bool
 	recordProposal func(context.Context, vethCleanupProposal) error
-	contain        func(context.Context, vethCreateReview) error
+	// Only an independently provisioned native owner sets this continuation.
+	transfer func(context.Context, *vethCreateFence, vethTransferOffer)
+	contain  func(context.Context, vethCreateReview) error
 }
 
-// run permits one mock allocation in the exact pre-reviewed generation.
+// run permits one allocation in the exact pre-reviewed generation.
 // All responses after the first possible side effect are ErrPending, even
 // with matching ACK and independently verified, archived cleanup proposal.
 func (c vethCreator) run(ctx context.Context, s storage, p vethCreatePlan) (proof [32]byte, result error) {
@@ -266,6 +269,11 @@ func (c vethCreator) run(ctx context.Context, s storage, p vethCreatePlan) (proo
 		return none, ErrPending
 	}
 	stable := fence.stable
+	// Never ask an external party to arm between the last vacancy
+	// observation and the send. It receives no dispatch permission.
+	if c.armBirth != nil && (c.armBirth(ctx, first, bytes.Clone(wire), fence) != nil || !stable()) {
+		return none, ErrPending
+	}
 	current, err := c.vacant(ctx, r)
 	if err != nil || current != first || !stable() {
 		return none, ErrPending
@@ -301,6 +309,17 @@ func (c vethCreator) run(ctx context.Context, s storage, p vethCreatePlan) (proo
 		got, err = read()
 		return err == nil && got == b && stable()
 	}) || proposal.Plan != p || !proposal.Birth.valid(p, receipt) {
+		return none, ErrPending
+	}
+	if c.transfer != nil {
+		offer, err := writeVethOVSTransfer(ctx, d, fence, proposal)
+		if err != nil || ctx.Err() != nil || !stable() || d.f.Close() != nil {
+			return none, ErrPending
+		}
+		// Keep the original marker descriptor and native ownership through
+		// this continuation; release the catalog lock for the two workers.
+		// Both journals and the physical containment remain on every exit.
+		c.transfer(ctx, fence, offer)
 		return none, ErrPending
 	}
 	return digest(struct {

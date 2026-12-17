@@ -23,6 +23,8 @@ type reviewGate struct {
 	mu     sync.Mutex
 	last   time.Time
 	client reviewClient
+	active *reviewAttempt
+	recent []*reviewAttempt
 }
 
 func (s *Server) reviewAllowed() bool {
@@ -45,11 +47,13 @@ func (s *Server) lxcReview(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		reason := "busy"
 		if g.mu.TryLock() {
-			reason = g.client.Check()
-			g.mu.Unlock()
-			if reason != lxcreview.Candidate && reason != lxcreview.Absent {
-				reason = lxcreview.Untrusted
+			if g.active == nil {
+				reason = g.client.Check()
+				if reason != lxcreview.Candidate && reason != lxcreview.Absent {
+					reason = lxcreview.Untrusted
+				}
 			}
+			g.mu.Unlock()
 		}
 		jsonOut(w, 200, map[string]any{"available": reason == lxcreview.Candidate, "reason": reason})
 		return
@@ -74,39 +78,10 @@ func (s *Server) lxcReview(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, offlinerequest.MaxBytes))
 	_ = rc.SetReadDeadline(time.Time{})
-	action, parseErr := lxcreview.Parse(raw)
+	action, ticket, parseErr := lxcreview.ParseBinding(raw)
 	if err != nil || parseErr != nil || r.Context().Err() != nil {
 		failure(w, 400, "请核对本机票号和离线动作")
 		return
 	}
-	if !g.mu.TryLock() {
-		failure(w, 429, "已有核对正在进行，不要重复提交")
-		return
-	}
-	defer g.mu.Unlock()
-	start := time.Now()
-	if !g.last.IsZero() && start.Sub(g.last) < time.Second {
-		failure(w, 429, "提交过快，请先核实上一次结果")
-		return
-	}
-	g.last = start
-	if g.client.Check() != lxcreview.Candidate {
-		failure(w, 409, "没有可核实的本机窗口，请先由管理员发起核对")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), lxcreview.MaxWait)
-	defer cancel()
-	result, err := g.client.Submit(ctx, raw)
-	if errors.Is(err, offlinerequest.ErrUnavailable) {
-		failure(w, 409, "未能向本机管理员提交，请核实窗口和身份")
-		return
-	}
-	if err != nil || ctx.Err() != nil || !result.Valid(action, start, time.Now()) {
-		failure(w, 502, lxcreview.ErrUnknown.Error())
-		return
-	}
-	jsonOut(w, 200, struct {
-		Source string `json:"source"`
-		lxcreview.Receipt
-	}{"local-terminal", result})
+	s.dispatchReview(w, r, raw, action, ticket)
 }

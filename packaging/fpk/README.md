@@ -1,14 +1,39 @@
 # 飞牛旁路由管理器 · FPK 构建与安装
 
-仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**当前仅可构建未签名调试包，不能用于生产网络。** 本包固定 `--runtime lxc`，不传 `--enable-live`。可检查环境、管理镜像、预览网络方案并提交本机复核请求。Web 进程不能直接启动容器或虚拟机。没有独立 TCP 端口，也没有将虚拟机、OpenClash、固件、虚拟化运行时或安装工具打包。
+> 这页默认说明 **普通包**（包账户）。若仅供自己手动安装，需要受限 root 本机检查，请看[手动管理员包](manual.zh-CN.md)。两种包拥有相同应用 ID，不可同时安装，也不能把普通包原地提权。普通包的复核命令会拒绝手动包，不能混用送签材料。
+
+仅面向隔离的 Linux x86_64 / fnOS 测试环境，统一网关要求 fnOS 1.1.3100 或更高。**当前仅可构建未签名调试包，不能用于生产网络。** 本包固定 `--runtime lxc`，不传 `--enable-live`。可检查环境、管理镜像、预览网络方案并提交本机复核请求。Web 进程不能直接启动容器或虚拟机。没有独立 TCP 端口，不内置固件、根盘、OpenClash 插件或内核、LXC、OVS 等第三方依赖。
 
 应用中心和桌面入口使用「飞牛旁路由管理器」。应用 ID、桌面启动键和统一网关路径不变。名称不表示通过生产验收；调试包仍按下文处理。
 
 **管理器可复现，不等于整包可复现。** 2026-12-14 从[同一源码提交](https://github.com/Xinghe-0203/fnos-lxc-router/commit/e195d585cf60522bd72813fa069f4d914e07bac4)在两个本地目录用固定版本的 Go 和 fnpack 各构建一次。管理器及包内业务文件一致，但 fnpack 写入了不同的归档成员时间，连带改变内层归档和外层校验字段，导致两份 FPK 的 SHA-256 不同。每个包单独校验，不能互用摘要或将旧包的安装结果套到新包。这两份都是未签名、未发布的调试产物，不代表生产版签名或安装验收。
 
+## 一个 FPK 里有什么
+
+应用中心只直接启动 `app/server/router-manager`，以普通包用户运行。管理面板内嵌在管理器中。另有一个不可执行的 `app/server/operator-kit.tar`（0644），用于把**同一次构建**的本机工具一并交接，不必再逐个寻找匹配版本。它不在网页目录，不会由安装脚本解开或启动。
+
+| 工具 | 用途 |
+| --- | --- |
+| `router-lxc-seed`、`router-lxc-review`、`router-lxc-acceptance` | 首盘准备、本机操作复核、独立观察核对 |
+| `router-lxc-cold`、`router-lxc-pending` | 冷备迁移、未决记录检查 |
+| `router-lxc-ovs-lab`、`router-lxc-ovs-worker` | 隔离桥接检查、未登记信任根的参考工作进程 |
+| `openclash-check` | 检查 OpenClash 配套材料，不是插件或内核 |
+
+工具包固定为 USTAR，只有 `operator-kit.json` 和上表八个 0600 普通文件。清单 `fnos-operator-kit/v1` 绑定管理器与每个工具的 SHA-256。**包内清单不是独立授权。** 不能从可被包用户写入的目录直接提权运行工具。工具的可信来源、独立安装、本机确认、监督与故障撤回仍需单独核准；随包携带不表示能直接接入网桥。
+
+### 只读核对未签名包
+
+在[独立复核环境](../../docs/helper-pair.zh-CN.md)用普通用户执行。先从独立可信记录取得 40 位 Git 根树 `TREE`（不是分支或提交 ID）、目标版本 `TARGET`、包的绝对路径 `FPK` 和整包 SHA-256 `FPK_SHA`。只使用可信源码和本地工具链，不运行待检包中的文件。
+
+```sh
+python3 -IB packaging/fpk/helper_pair.py inspect-kit "$TREE" "$TARGET" "$FPK" "$FPK_SHA"
+```
+
+程序离线重编管理器及八个工具，逐字节比较后输出 `debug_kit_bytes_only`。记录 `operatorKitSha256` 和 `bundledToolSha256`。重打包并重写自带清单也不能替代可信重编。此命令不生成安装目录，不验签，不确认设备兼容性。正式送签材料另走[两阶段复核](#复核送签前后对应的本机工具)。
+
 ## 本地构建
 
-在仓库根目录，用 Go 1.24+、Linux、Bash、binutils、Python 3、GNU coreutils、cmp 和[官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)：
+在仓库根目录，用 Go 1.24+、Linux、Bash、binutils、Python 3.9+、GNU coreutils、cmp 和[官方 fnpack](https://developer.fnnas.com/docs/cli/fnpack/)：
 
 ```sh
 mkdir -p packaging/fpk/.work
@@ -29,7 +54,7 @@ packaging/fpk/build.sh packaging/fpk/.work/router-manager
 
 `fnpack build --nosign` 只供开发者本地调试，不能当正式发行包分发或上架。正式提交前需完成真机验收，再按[官方签名说明](https://developer.fnnas.com/docs/quick-started/app-signing/)使用开发者证书重建；私钥留在仓库外。
 
-打包与暂存检查都会用当前源码及本地 Go 工具链离线重建管理器，并与传入的已测试文件逐字节比较。即使面板相同，后端或构建参数不同也可能导致检查失败。请用上面的命令在同一源码树、同一工具链下重新构建并复测，不要跳过检查。比对只证明本次构建一致，不验证代码来源、签名或运行能力。
+打包与暂存检查都会用当前源码及本地 Go 工具链离线重建管理器和八个工具，将管理器与传入的已测试文件逐字节比较，并在打包后再次核对工具包摘要。即使面板相同，后端或构建参数不同也可能导致检查失败。请用上面的命令在同一源码树、同一工具链下重新构建并复测，不要跳过检查。比对只证明本次构建一致，不验证代码来源、签名或运行能力。
 
 开发构建不写入本机源码路径或 Git 提交戳。复核时仍应分别记录源码树、Go 和 fnpack 版本、管理器与整包的 SHA-256。相同管理器字节不意味着整个 FPK 可逐字节复现。
 
@@ -46,9 +71,9 @@ python3 -IB packaging/fpk/helper_pair.py audit-fresh "$TREE" "$TARGET" "$FPK" "$
   "$BUNDLE" "$APPROVED_PAIR_SHA" "$EVIDENCE" "$LAUNCH_SHA" "$WITNESS_SHA" "$RECIPE_SHA"
 ```
 
-- `fnos-helper-pair/fresh-v1` 从同一 Git 树重建四个程序，核对配对脚本本身，外部目录多一个不可直接执行的 0600 文件 `router-lxc-seed`。原三个命令和 v1 文件集不变，不能混用或降级核验。
+- 所有配对模式都先用同一 Git 树重建并核对全部九个程序。`fnos-helper-pair/fresh-v1` 只登记管理器、复核、观察和首盘四个角色，外部目录多一个不可直接执行的 0600 文件 `router-lxc-seed`。原三个命令和 v1 文件集不变，不能混用或降级核验。
 - `fnos-helper-witness/fresh-v1` 在原见证字段上增加 `seed`（与 `helper` 相同的单独安装、属主和权限要求，摘要改为 seed 的摘要）。`proofs` 另需五份不同的原件索引：`approvedSeedSource`、`separateSeedInstall`、`seedInspect`、`seedPrepare`、`seedVerify`。准备工作先于 `create`，原九行观察记录不变。配方摘要与准备盘身份须按根盘说明分别核验，不要上传私密资料。
-- 配对工具不安装、授权或执行 seed 和 root 复核工具；二者均不得放入 FPK 或配成服务。离线核对不能证明系统支持、安装成功或已放行。只适用于未签名的隔离调试包，不能替代正式签名和真机验收。
+- 配对工具不安装、授权或执行 seed 和 root 复核工具；二者只以非执行数据随包携带，不注册服务。离线核对不能证明系统支持、安装成功或已放行。只适用于未签名的隔离调试包，不能替代正式签名和真机验收。
 
 ## 签名前交接（不生成安装包）
 
@@ -76,7 +101,7 @@ python3 -OB packaging/fpk/compare_return.py "$HANDOFF_TAR" "$RETURNED_FPK" \
   --certificate-sha256 "$APPROVED_CERTIFICATE_FILE_SHA256"
 ```
 
-工具不联网、不解包到磁盘、不执行包内脚本。它核对交接和回传两份归档、管理器与证书文件的摘要，比较生命周期脚本、配置、向导、图标、界面和管理器，清单只允许 fnpack 的空格对齐和 `checksum`。只接受当前交接格式与 fnpack 1.3.4 使用的短名 USTAR 子集，限制每份输入和各层解压后大小为 32 MiB；拒绝未知成员、链接、冲突配置及隐藏尾部内容。只按[官方文档](https://developer.fnnas.com/docs/quick-started/app-signing/)检查三项 `META-INF` 文件的存在性、范围及 JSON 语法，**不解释签名算法，也不核验平台信任关系**。工具、格式或证书字节变化时需重新确认，不手工修改包。
+工具不联网、不解包到磁盘、不执行包内脚本。它核对交接和回传两份归档、管理器与证书文件的摘要，比较生命周期脚本、配置、向导、图标、界面、管理器和完整的工具包，清单只允许 fnpack 的空格对齐和 `checksum`。只接受当前交接格式与 fnpack 1.3.4 使用的短名 USTAR 子集，FPK 输入、外层解压内容、管理器各限 32 MiB；未压缩的交接 tar 和解压后的应用层各限 80 MiB，工具包限 64 MiB，单个工具限 16 MiB；拒绝未知成员、链接、冲突配置及隐藏尾部内容。只按[官方文档](https://developer.fnnas.com/docs/quick-started/app-signing/)检查三项 `META-INF` 文件的存在性、范围及 JSON 语法，**不解释签名算法，也不核验平台信任关系**。工具、格式或证书字节变化时需重新确认，不手工修改包。
 
 退出码 0 和 JSON 的 `payload_match_only` 仅表示文件内容比对通过；`signature_verified`、`platform_accepted`、`release_authorized` 恒为 `false`。非零时停止交接。回归覆盖无安装能力的合成数据，尚未取得官方签名实包用于兼容性验证。必须另行由飞牛平台验证证书、签名及归属，对具有同一最终摘要的包执行隔离安装、升级、卸载、数据和网络验收。不要用本命令的成功退出码触发发布。
 
@@ -142,3 +167,32 @@ bash packaging/fpk/smoke.sh "$pkg" --socket
 | 启动失败、403 或 401 | 查看专用用户权限、套接字和应用日志。403 通常表示未通过网关管理员校验，401 表示独立密钥未通过。不要改成裸 TCP 服务或放宽套接字权限。 |
 | 运行路径、锁文件或进程归属异常 | 先在应用中心停止服务，确认安装与数据目录属于本应用，核实是否遗留进程或异常链接。不要手工按 PID 杀进程或删除磁盘。 |
 | 检测缺项或显示待确认 | 可能是专用用户无法读取宿主状态，并不一定缺少组件。当前包不会自动安装依赖或申请额外系统组。 |
+
+## 复核送签前后对应的本机工具
+
+签名会改变整包字节。不要把调试包的配对记录移到另一份 FPK 上，也不要删除签名文件来套用调试流程。[两阶段复核](return_inventory.py)按同一份源码树重建管理器和八个程序，核对工具包内容及各自的 SHA-256。它不导出可执行文件、不运行助手、不签名，也不接收任何人声明“已通过”的验收文件。
+
+在可信、只读的完整 Git 检出中，以普通用户运行。使用[独立复核环境](../../docs/helper-pair.zh-CN.md)规定的工具链，选择对应的完整 Git 根树和目标 fnOS 版本。所有文件输入均为绝对路径、本地单链接普通文件；使用私有目录。核准值来自独立渠道，不从待检文件自行反推。
+
+1. **送签前。** 确认构建机交接的 tar、测试过的管理器和批准源码树。审核人在独立环境重建，核对下面输出的清单。用单独保存的原始输出文件（含末尾换行）的 SHA-256 作为第二步的 BEFORE_SHA；不要从接收的回传材料中读取这一值。
+
+~~~sh
+python3 -IB packaging/fpk/return_inventory.py before "$TREE" "$TARGET" \
+  "$HANDOFF_TAR" "$APPROVED_HANDOFF_SHA256" "$TESTED_MANAGER_SHA256"
+~~~
+
+2. **持证人回传后。** 分别取得回传整包的摘要和经独立确认的包内公开证书文件摘要。第二步重新构建、重算第一步的完整清单，核对后才比较最终 FPK 载荷。不读取私钥。使用与送签前相同的构建环境和相同的 tar。
+
+~~~sh
+python3 -IB packaging/fpk/return_inventory.py after "$TREE" "$TARGET" \
+  "$HANDOFF_TAR" "$APPROVED_HANDOFF_SHA256" "$TESTED_MANAGER_SHA256" \
+  "$BEFORE_SHA" "$RETURNED_FPK" "$RETURNED_PACKAGE_SHA256" "$APPROVED_CERTIFICATE_FILE_SHA256"
+~~~
+
+`source_bytes_only`、`returned_payload_only` 分别表示源文件与交接内容匹配、回传内容与前次重建匹配。`bundledToolSha256` 列出本机核对、采样、首盘、冷备、OVS 检查、[隔离接入工作进程](../../cmd/router-lxc-ovs-worker/README.md)、未决记录检查和插件检查的参考摘要，未授权安装任何一个。
+
+清单 v3 用 `operatorKitSha256` 绑定整份工具包，`bundledToolSha256` 替代旧的外置摘要字段。标准 OVS 工作进程只是未登记的参考字节，调试配对目录不导出它。摘要不能代替受控构建身份和独立部署复核。旧 v1/v2 清单不能用于 v3 回传检查，请重新执行第一步。
+
+`verify.py` 的 `package_structure_only` 只核对内容和文件属性，不执行安装、服务启停或接桥。树、工具链、目标、交接文件或助手变化都须重新审核。
+
+`return_inventory.py` 退出码 2 为用法错误，3 为拒绝；异常或无输出时停止。即使退出码是 0，平台验签、实际安装、运行和放行也都没有得到证明。仍须独立核实开发者归属、证书与[同包验收](../../docs/production-acceptance.zh-CN.md)，不得自动发布。

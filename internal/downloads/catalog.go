@@ -93,6 +93,19 @@ func releases() []Artifact {
 	return append(base, ruby[:]...)
 }
 
+// PinnedFirmware returns an immutable release snapshot, never local metadata.
+// Unlike Catalog it does not inspect the caller's cache or touch the disk.
+// A pin binds the bytes; it does not authenticate the publisher.
+func PinnedFirmware(id string) (Artifact, error) {
+	for _, a := range releases() {
+		if a.ID == id && a.Kind == "image" && a.Format == "img.gz" && a.Arch == "x86_64" &&
+			a.URL != "" && a.Size > 0 && a.Size <= a.limit() && validPin(a.SHA256) {
+			return a, nil
+		}
+	}
+	return Artifact{}, ErrUnknown
+}
+
 type Manager struct {
 	dir    string
 	items  []Artifact

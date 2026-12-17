@@ -4,6 +4,7 @@ package lxcnic
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -16,7 +17,7 @@ import (
 // different stream accepting SELECT only. UUIDs, versions and replies come
 // from upstream OVS; endpoint, daemon acknowledgements and links are fake.
 func TestOVSDBSupervisorCapture(t *testing.T) {
-	for _, fault := range []string{"complete", "no-ack", "stale-cas", "missing-final-ack"} {
+	for _, fault := range []string{"complete", "delayed", "no-ack", "stale-cas", "missing-final-ack"} {
 		t.Run(fault, func(t *testing.T) {
 			db, transact, p := engineLab(t)
 			ctx := t.Context()
@@ -27,6 +28,14 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 			target.Link.Switch = baseline.Endpoint
 			target.Link.HostNS, target.Link.PeerLinkNS = baseline.Endpoint.NetNS, baseline.Endpoint.NetNS
 			var transcript []OVSRead
+			var rows ownedRows
+			delayed := fault == "delayed"
+			sizes := []int{7, 7, 9, 9}
+			if delayed {
+				sizes = append(sizes, 9, 9)
+			}
+			guards := 0
+			guard := func(context.Context) bool { guards++; return true }
 			reader := engineWire(t, func(wire []byte) []byte {
 				var q struct {
 					Method, ID string
@@ -34,7 +43,7 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 				}
 				check(t, json.Unmarshal(wire, &q))
 				n := len(transcript)
-				if n >= 4 || q.Method != "transact" || len(q.Params) != [4]int{7, 7, 9, 9}[n] || string(q.Params[0]) != `"Open_vSwitch"` {
+				if n >= len(sizes) || q.Method != "transact" || len(q.Params) != sizes[n] || string(q.Params[0]) != `"Open_vSwitch"` {
 					t.Fatal("unexpected request")
 				}
 				for _, op := range q.Params[1:] {
@@ -44,7 +53,23 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 						t.Fatal("non-select or unbounded operation on capture channel")
 					}
 				}
+				for _, prior := range transcript {
+					if q.ID == prior.ID {
+						t.Fatal("reused SELECT nonce")
+					}
+				}
 				raw := db(wire)
+				if delayed {
+					// Status changes only after the SELECT has already
+					// sampled the committed but unacknowledged version.
+					switch n {
+					case 2:
+						transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": i.Before.Sequence + 1}),
+							engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
+					case 4:
+						transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": i.Before.Sequence + 2}))
+					}
+				}
 				transcript = append(transcript, OVSRead{q.ID, fmt.Sprintf("%x", sha256.Sum256(wire)), bytes.Clone(raw)})
 				return raw
 			})
@@ -65,14 +90,19 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 			attach, err := i.attach()
 			check(t, err)
 			insert := db(attach.request)
-			rows, err := attach.result(insert)
+			rows, err = attach.result(insert)
 			check(t, err)
 			bound := guardedRows{watch, rows, sha256.Sum256(insert)}
-			if fault != "no-ack" {
+			if fault != "no-ack" && !delayed {
 				transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": i.Before.Sequence + 1}),
 					engineUpdate("Interface", rows.Intf, ovsOp{"ifindex": i.HostIndex, "mac_in_use": i.HostMAC, "mtu": p.MTU}))
 			}
-			after, err := read.observe(ctx, i, cutInserted, rows)
+			var after removalPin
+			if delayed {
+				after, err = read.observeReady(ctx, i, cutInserted, rows, guard)
+			} else {
+				after, err = read.observe(ctx, i, cutInserted, rows)
+			}
 			if fault == "no-ack" {
 				if err == nil || len(transcript) != 3 || c.stage != captureSpent {
 					t.Fatal("unacknowledged insert")
@@ -97,10 +127,15 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 				return
 			}
 			check(t, err)
-			if fault != "missing-final-ack" {
+			if fault != "missing-final-ack" && !delayed {
 				transact(engineUpdate("Open_vSwitch", p.DatabaseUUID, ovsOp{"cur_cfg": i.Before.Sequence + 2}))
 			}
-			restored, err := read.observe(ctx, i, cutRemoved, rows)
+			var restored removalPin
+			if delayed {
+				restored, err = read.observeReady(ctx, i, cutRemoved, rows, guard)
+			} else {
+				restored, err = read.observe(ctx, i, cutRemoved, rows)
+			}
 			if fault == "missing-final-ack" {
 				if err == nil || len(transcript) != 4 || c.stage != captureSpent {
 					t.Fatal("unacknowledged withdrawal")
@@ -110,6 +145,14 @@ func TestOVSDBSupervisorCapture(t *testing.T) {
 			check(t, err)
 			r, err := c.finish(operatorEvidence{Ordinary: isolatedRemovalDigest(bound, after, restored)})
 			check(t, err)
+			if delayed {
+				if len(transcript) != 6 || guards != 2 || !reflect.DeepEqual(c.waitIDs, []string{transcript[2].ID, transcript[4].ID}) {
+					t.Fatal("unexpected reload transcript")
+				}
+				// Exactly three final reads; no intermediate sample and no
+				// re-encoding of the final query or original reply frame.
+				transcript = []OVSRead{transcript[0], transcript[1], transcript[3], transcript[5]}
+			}
 			if !reflect.DeepEqual(transcript, append([]OVSRead{r.Preflight}, r.Reads[:]...)) ||
 				r.Bound != bound || !bytes.Equal(r.UndoReply, reply) || r.UndoSHA256 != fmt.Sprintf("%x", sha256.Sum256(undo.request)) {
 				t.Fatal("capture differs from upstream transaction transcript")

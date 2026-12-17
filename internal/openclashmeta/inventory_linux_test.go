@@ -53,6 +53,9 @@ func TestGuestInventory(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := summarize(q, example(q), records)
+			if !slices.Equal(r.KmodRecords, []string{"kmod-inet-diag", "kmod-nft-tproxy", "kmod-tun"}) || !slices.Contains(r.NotChecked, "host-kernel-capabilities") {
+				t.Fatalf("package records are not host evidence: %+v", r)
+			}
 			want := []string{"ruby", "ruby-yaml"}
 			if !slices.Equal(r.MissingDeclared, want) || !slices.Equal(r.MissingFirewall4, want) || r.OpenClashRecord || r.MihomoRecord {
 				t.Fatalf("inventory: %+v", r)
@@ -120,5 +123,43 @@ func TestAmbiguousDatabase(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestReadOnlyCompressionPins(t *testing.T) {
+	before := pinned24()
+	for i, alt := range []string{audit24Go1269, audit25Go1269} {
+		want := profiles[i]
+		for _, pin := range []string{want.rootSHA, alt} {
+			p, ok := auditProfile(pin)
+			if !ok || p.rootSHA != pin {
+				t.Fatal("lost exact compressed identity")
+			}
+			p.rootSHA = want.rootSHA
+			if p != want {
+				t.Fatal("wrong plugin or profile selected")
+			}
+		}
+		for _, bad := range []string{alt[:63], strings.ToUpper(alt), alt + " ", alt[:32] + want.rootSHA[32:]} {
+			if _, ok := auditProfile(bad); ok {
+				t.Fatal("accepted unknown compression")
+			}
+		}
+	}
+	after := pinned24()
+	if before != after || after.release.RootSHA256 != root24 || after.guest.rootSHA != root24 || after.trusted(Approvals{}) {
+		t.Fatal("audit digest leaked into installation policy")
+	}
+}
+
+func TestKernelPackageRecordsAreBounded(t *testing.T) {
+	records := map[string]string{"kmod-tun-extra": "1", "kmod-nft-tproxy": "1", "unrelated": "1", "kernel": "6.18"}
+	r := summarize(profiles[0], Manifest{}, records)
+	if !slices.Equal(r.KmodRecords, []string{"kmod-nft-tproxy"}) || !slices.Contains(r.MissingFirewall4, "kmod-tun") || !slices.Contains(r.MissingFirewall4, "kmod-inet-diag") {
+		t.Fatal(r)
+	}
+	delete(records, "kmod-nft-tproxy")
+	if got := summarize(profiles[0], Manifest{}, records).KmodRecords; got == nil || len(got) != 0 {
+		t.Fatal(got)
 	}
 }

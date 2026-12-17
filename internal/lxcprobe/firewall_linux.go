@@ -7,17 +7,23 @@ import "strings"
 // alone is not evidence that nat base chains can be registered.
 func (s source) firewall4(r *Report, active, loaded string) {
 	checks := [...]struct {
-		id, symbol, purpose string
-		configOnly          bool
+		id, symbol, purpose  string
+		configOnly, optional bool
 	}{
-		{"nf_tables_inet", "CONFIG_NF_TABLES_INET", "Firewall4 的 inet 表", true},
-		{"ip_multiple_tables", "CONFIG_IP_MULTIPLE_TABLES", "IPv4 策略路由", true},
-		{"nf_conntrack", "CONFIG_NF_CONNTRACK", "连接跟踪", false},
-		{"nft_ct", "CONFIG_NFT_CT", "连接状态匹配", false},
-		{"nf_nat", "CONFIG_NF_NAT", "地址转换", false},
-		{"nft_chain_nat", "CONFIG_NFT_NAT", "NAT 基础链", false},
-		{"nft_redir", "CONFIG_NFT_REDIR", "TCP 与 DNS 重定向", false},
-		{"nft_fib_inet", "CONFIG_NFT_FIB_INET", "inet 表路由查询", false},
+		{"nf_tables_inet", "CONFIG_NF_TABLES_INET", "Firewall4 的 inet 表", true, false},
+		{"ip_multiple_tables", "CONFIG_IP_MULTIPLE_TABLES", "IPv4 策略路由", true, false},
+		{"nf_conntrack", "CONFIG_NF_CONNTRACK", "连接跟踪", false, false},
+		{"nft_ct", "CONFIG_NFT_CT", "连接状态匹配", false, false},
+		{"nf_nat", "CONFIG_NF_NAT", "地址转换", false, false},
+		{"nft_chain_nat", "CONFIG_NFT_NAT", "NAT 基础链", false, false},
+		{"nft_redir", "CONFIG_NFT_REDIR", "TCP 与 DNS 重定向", false, false},
+		{"nft_fib_inet", "CONFIG_NFT_FIB_INET", "inet 表路由查询", false, false},
+		// The guest's kmod-inet-diag package covers four distinct capabilities.
+		// Never promote their presence or absence to a readiness decision.
+		{"inet_diag", "CONFIG_INET_DIAG", "INET 套接字诊断", false, true},
+		{"tcp_diag", "CONFIG_INET_TCP_DIAG", "TCP 套接字诊断", false, true},
+		{"udp_diag", "CONFIG_INET_UDP_DIAG", "UDP 套接字诊断", false, true},
+		{"raw_diag", "CONFIG_INET_RAW_DIAG", "RAW 套接字诊断", false, true},
 	}
 
 	// Index only these symbols, not arbitrary lines from the running kernel.
@@ -63,6 +69,11 @@ func (s source) firewall4(r *Report, active, loaded string) {
 				}
 			}
 		}
-		r.add(c.id, state, c.purpose+"："+detail)
+		detail = c.purpose + "：" + detail
+		if c.optional {
+			r.Checks = append(r.Checks, Check{ID: c.id, Optional: true, OK: state == available, Status: state, Detail: detail})
+		} else {
+			r.add(c.id, state, detail)
+		}
 	}
 }
