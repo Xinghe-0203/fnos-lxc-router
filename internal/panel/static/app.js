@@ -198,7 +198,13 @@ async function query(path, timeout = 20000) {
     clearTimeout(timer)
   }
 }
+function requireFreshLxc() {
+  if (!snapshot?.lxcControl || snapshot.instanceError || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute)
+    throw new Error('本机容器状态待核实，请关闭弹窗并刷新后再操作。')
+}
 function post(path, value = {}) {
+  if (isLxc() && (path === 'instances' || path.startsWith('instances/') || path === 'lxc/snapshots/delete'))
+    requireFreshLxc()
   return api(path, {
     method: 'POST',
     body: JSON.stringify(value),
@@ -468,7 +474,7 @@ function fileState() {
   if (!snapshot) return
   const issue = cacheIssue()
   const rows = [
-    [isLxc() ? 'rootfs 缓存' : '磁盘镜像缓存',
+    [isLxc() ? 'rootfs 与系统盘' : '磁盘镜像缓存',
       issue || (snapshot.cached == null ? '未上报' : snapshot.cached + ' 个')],
     ['OpenClash 缓存', issue || openClashCache()],
     ['插件安装与运行', isLxc() && snapshot.lxcControl ? '面板可安装' : '未探测']
@@ -483,7 +489,7 @@ function fileState() {
       ? (a.exports.length || a.snapshots.length
         ? '备份 ' + a.exports.length + ' · 快照 ' + a.snapshots.length
         : '可用（导出/快照/导入）')
-      : '读取中'])
+      : '读取失败，请刷新'])
   } else rows.push(['整机迁移', isLxc() ? '未接入' : '只读预览未开放'])
   facts('#file-state', rows)
 }
@@ -530,9 +536,15 @@ function renderGuest() {
     metric('#guest-note', '快照已过期，请重新采集')
     return
   }
-  if (guest?.source === 'local-lxc' && ['running', 'stopped'].includes(guest.state)) {
-    metric('#guest', guest.state === 'running' ? '运行中' : '已关机', guest.state === 'running' ? 'good' : '')
-    metric('#guest-note', '本机 LXC 实时状态 · ' + timeFormat.format(guest.observedAtMs || Date.now()))
+  if (snapshot.lxcControl && !snapshot.instanceError && !info.demo) {
+    const running = entries.filter((e) => e.state === 'running').length
+    const stopped = entries.filter((e) => e.state === 'stopped').length
+    const unknown = entries.length - running - stopped
+    const old = snapshot.stale || snapshot.outdated
+    metric('#guest', running + ' / ' + entries.length, old || unknown ? 'wait' : running ? 'good' : '')
+    metric('#guest-note', (old ? '上次采集 · ' : '') + (entries.length
+      ? '运行中 / 总数 · 已停止 ' + stopped + (unknown ? ' · 待核实 ' + unknown : '')
+      : '尚未创建容器'))
     return
   }
   metric('#guest', info.demo ? '模拟' : '未确认', 'wait')
@@ -653,13 +665,13 @@ function overview() {
   else if (!demo && cached == null) issue('缓存状态未上报', '未收到镜像缓存记录，请刷新核对。')
   else if (!demo && !cached)
     issue(
-      isLxc() ? '按需准备 rootfs' : '准备系统镜像',
-      isLxc() ? '可先预览网络计划。需要缓存时，再到「依赖」中下载或导入。' : '在「依赖」中准备磁盘镜像。',
+      isLxc() ? '准备 rootfs 或系统盘' : '准备系统镜像',
+      isLxc() ? '在「依赖」中下载 iStoreOS 系统盘或准备 OpenWrt rootfs。' : '在「依赖」中准备磁盘镜像。',
       isLxc() ? 'info' : 'wait',
       () => go('dependencies')
     )
   if (!issues.length) issue('检查来宾网络', '先离线核实 DHCP、IP 和 MAC，预检不验证实际转发。', 'info')
-  metric('#next-title', issues.every((el) => el.classList.contains('info')) ? '操作提示' : '待处理')
+  metric('#next-title', issues.every((el) => el.classList.contains('info') || el.classList.contains('good')) ? '操作提示' : '待处理')
   $('#issues').replaceChildren(...issues)
 }
 
@@ -668,6 +680,7 @@ function overview() {
 function renderMoveChecklist() {
   $('#kvm-migration').hidden = isLxc()
   $('#lxc-migration').hidden = !isLxc()
+  $('#archive-badge').hidden = !snapshot.lxcControl
   $('#move-recheck').hidden = !isLxc() || !snapshot.review
   if (!isLxc()) return
   const { report, demo } = info
@@ -679,7 +692,7 @@ function renderMoveChecklist() {
   const ovs = snapshot.bridgeError ? '读取失败' : bridges.length ? bridges.length + ' 个可见' : '未检出'
   $('#move-scope').textContent = (demo ? '演示模式，不核实真实设备。' : '这里只核对本机。') +
     (snapshot.lxcControl
-      ? '上方可导出备份、创建/恢复/删除快照并导入为新容器；换机后仍需人工核对网络与数据。'
+      ? '在「实例与网络」停机后导出备份或创建、恢复快照。换机后请重新核对网桥、地址和来宾数据。'
       : '飞牛面板暂不支持上传、导出或恢复 LXC 迁移包，也不能执行离线迁移。')
   facts('#move-host', [
     ['处理器架构', demo ? '模拟环境' : arch],
@@ -700,31 +713,46 @@ function renderMoveChecklist() {
 function renderLxcArchives() {
   const host = $('#lxc-archives')
   if (!host) return
-  host.replaceChildren()
-  if (!isLxc() || info.demo || !snapshot?.lxcControl) return
-  const data = snapshot.lxcArchives || { exports: [], snapshots: [] }
+  host.hidden = !isLxc() || info.demo || !snapshot?.lxcControl
+  if (host.hidden) {
+    host.replaceChildren()
+    return
+  }
+  const existing = $('#lxc-import')
+  const data = snapshot.lxcArchives
   const section = (title, kind, items) => {
     const box = node('div', null, 'list')
     box.append(node('h3', title + ' · ' + items.length))
     if (!items.length) box.append(node('p', '暂无记录。', 'muted'))
-    for (const a of items) {
+    for (const a of [...items].sort((a, b) => b.created - a.created)) {
       const link = node('a', a.name + ' · ' + transfers.sizeLabel(a.size))
       link.href = 'api/v1/lxc/archives/' + kind + '/' + a.name
       link.setAttribute('download', a.name)
-      const row = item(a.container, 'SHA-256 ' + a.sha256.slice(0, 16) + '…', [link])
+      const row = item(a.container, new Date(a.created).toLocaleString('zh-CN') + ' · ' + transfers.sizeLabel(a.size), [link])
+      const details = node('details')
+      details.append(node('summary', '查看 SHA-256'), node('code', a.sha256))
+      row.append(details)
       if (kind === 'snapshots') {
-        const del = button('删除', async () => {
+        const del = button('删除快照', () => confirmRemoval('快照', a.name, async () => {
           await post('lxc/snapshots/delete', { snapshot: a.name })
+          $('#modal').close()
           await load()
-        })
+        }), 'quiet danger')
         row.querySelector('.actions').append(del)
       }
       box.append(row)
     }
     return box
   }
-  host.append(section('容器备份（可下载迁移）', 'exports', data.exports))
-  host.append(section('容器快照（仅本机）', 'snapshots', data.snapshots))
+  const lists = node('div')
+  if (data) lists.append(section('容器备份', 'exports', data.exports), section('本机快照', 'snapshots', data.snapshots))
+  else lists.append(node('p', '归档列表读取失败，请刷新核实。', 'wait'))
+  if (existing) {
+    host.firstElementChild.replaceWith(lists)
+    setChoices(existing.querySelector('select'), bridges.map((b) => [b, b]), '沿用备份网桥')
+    return
+  }
+  host.append(lists)
   const form = node('form', null, 'fields')
   form.id = 'lxc-import'
   const file = node('input')
@@ -733,6 +761,15 @@ function renderLxcArchives() {
   file.required = true
   const fileLabel = node('label', '选择备份文件 (.tar.gz)')
   fileLabel.append(file)
+  const name = node('input')
+  name.maxLength = 60
+  name.placeholder = '沿用备份名称'
+  const nameLabel = node('label', '新容器名称')
+  nameLabel.append(name)
+  const bridge = node('select')
+  setChoices(bridge, bridges.map((b) => [b, b]), '沿用备份网桥')
+  const bridgeLabel = node('label', '目标 OVS 网桥')
+  bridgeLabel.append(bridge)
   const address = node('input')
   address.placeholder = '可选：新地址，例如 192.168.2.253/16'
   const addressLabel = node('label', '导入后的地址（留空沿用备份内地址）')
@@ -744,35 +781,47 @@ function renderLxcArchives() {
   digestLabel.append(digest)
   const submit = node('button', '导入为新容器', 'primary')
   submit.type = 'submit'
-  form.append(fileLabel, addressLabel, digestLabel, submit)
+  form.append(fileLabel, digestLabel, nameLabel, bridgeLabel, addressLabel, submit)
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
-    if (!file.files.length) return
+    if (submit.disabled || !file.files.length) return
     const options = {}
+    if (name.value.trim()) options.name = name.value.trim()
+    if (bridge.value) options.bridge = bridge.value
     if (address.value.trim()) options.address = address.value.trim()
     if (digest.value.trim()) options.sha256 = digest.value.trim().toLowerCase()
     try {
+      requireFreshLxc()
+      submit.disabled = true
+      // HTTP headers are byte strings. Escape non-ASCII JSON code units.
+      const header = JSON.stringify(options).replace(/[^\x20-\x7e]/g, (ch) =>
+        '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
       const result = await transfers.upload(form, file.files[0], (signal) =>
         api('lxc/import', {
           method: 'POST',
           body: file.files[0],
           signal,
-          headers: { 'Content-Type': 'application/octet-stream', 'X-Fnos-Import': JSON.stringify(options) }
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Fnos-Import': header }
         }))
+      if (!result?.imported || !result.config?.id) throw new Error('导入结果未确认，请刷新核实，避免重复提交。')
       notice('已导入为新容器 ' + (result.config?.id || '') + '（SHA-256 ' + String(result.sha256 || '').slice(0, 16) +
         '…，默认保持停止，请核对网桥与地址后启动）。')
       form.reset()
       await load()
     } catch (err) {
       notice(err.message, true)
+    } finally {
+      submit.disabled = false
     }
   })
-  host.append(node('h3', '导入备份为新容器'), form)
+  host.append(node('h3', '导入备份为新容器'),
+    node('p', '归档未加密，可能含口令、密钥和订阅。只导入可信备份，建议核对完整摘要。新容器默认停止。', 'caption'), form)
 }
 function renderMoveCache() {
   if (!isLxc()) return
   const cached = (id) => cacheLabel(snapshot.files.get(id), true)
   facts('#move-cache', [
+    ['iStoreOS 25.12.6', cached('istoreos-x86-64')],
     ['OpenWrt rootfs', cached('openwrt-rootfs-x86-64')],
     ['自备 rootfs', cached('local-rootfs-x86-64')],
     ['OpenClash .ipk', cached('openclash-ipk')],
@@ -782,17 +831,17 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = info.runtime.toUpperCase() + ' · ' + label
-  $('#mode').dataset.context = info.demo ? 'demo' : info.live ? 'live' : 'preview'
+  $('#mode').textContent = 'v1.0.0 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
-  $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs' : '导入已下载的镜像'
+  $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
   $('#digest-help').textContent = isLxc()
-    ? '请从可信来源核对所选 .tar.gz 的摘要。由固件转换时，填写转换结果的摘要，不是原始磁盘镜像的摘要。'
+    ? '请从可信来源核对所选文件的 SHA-256。系统盘支持 .img 和 .img.gz，rootfs 使用 .tar.gz。压缩前后的摘要不同。'
     : '格式按文件后缀预填，请先复核。请从可信来源核对文件摘要，压缩与解压后的摘要不同。'
   $('#network-link span').textContent = '查看实例'
   $('#artifact-note').hidden = !info.demo
   $('#cache-note').hidden = !isLxc() || info.demo
-  $('#artifactImport [name=file]').accept = isLxc() ? '.tar.gz,.tgz' : '.img,.img.gz'
+  $('#artifactImport [name=file]').accept = isLxc() ? '.tar.gz,.tgz,.img,.img.gz' : '.img,.img.gz'
   const importing = $('#artifactImport').hasAttribute('data-uploading')
   for (const field of $$('#artifactImport input, #artifactImport select')) field.disabled = info.demo || importing
   $('#artifactImport button').disabled = info.demo || $('#artifactImport button').hasAttribute('aria-busy')
@@ -811,28 +860,27 @@ function renderStatus() {
     ? '填写名称、网桥和已缓存的 rootfs 或系统盘镜像创建停止状态的 LXC 容器；系统盘会自动转换为容器 rootfs，启动时由本机服务通过 veth 接入所选 OVS 网桥。'
     : '试接后 75 秒未确认将尝试撤回，仅管理本实例的虚拟网卡。'
   $('#migration-note').textContent = isLxc()
-    ? '本机 LXC 容器可直接启停；迁移归档导入与导出执行暂未开放。'
+    ? 'LXC 归档与 KVM 迁移包不可混用。'
     : active()
       ? '只导入可信的 .fnrb 文件。导入到新实例，不覆盖旧磁盘，不自动启动或接入网桥。'
       : '只读预览不开放迁移包导入。'
   const format = $('#artifactImport [name=kind]')
   setChoices(
     format,
-    isLxc()
-      ? [['local-rootfs-x86-64', 'x86-64 rootfs .tar.gz']]
-      : [
-          ['local-x86-64', 'x86-64 .img.gz'],
-          ['local-raw-x86-64', 'x86-64 .img']
-        ],
+    [
+      ...(isLxc() ? [['local-rootfs-x86-64', 'x86-64 rootfs .tar.gz']] : []),
+      ['local-x86-64', 'x86-64 .img.gz'],
+      ['local-raw-x86-64', 'x86-64 .img']
+    ],
     '选择本地镜像格式'
   )
-  if (isLxc()) format.value = 'local-rootfs-x86-64'
+  if (isLxc() && !format.value) format.value = 'local-rootfs-x86-64'
   form.querySelector('button').textContent = isLxc() ? '创建 LXC 容器' : '创建实例'
   const blockers = [
     !isLxc() && !active() && '只读模式不创建实例',
     isLxc() && (info.demo || !snapshot.lxcControl) && '本机 LXC 管理尚未就绪，请刷新核对',
     snapshot.bridgeError || (!bridges.length && '没有可选的 OVS 网桥'),
-    snapshot.dependencyError || (!info.demo && !snapshot.cached && (isLxc() ? '请在「依赖」中准备 rootfs' : '请在「依赖」中准备系统镜像'))
+    snapshot.dependencyError || (!info.demo && !snapshot.cached && (isLxc() ? '请在「依赖」中准备 rootfs 或系统盘镜像' : '请在「依赖」中准备系统镜像'))
   ].filter(Boolean)
   form.querySelector('button').disabled =
     !!blockers.length || form.querySelector('button').hasAttribute('aria-busy')
@@ -1236,9 +1284,11 @@ function inventoryRow() {
   row.querySelector('.caption').append(output)
   return row
 }
+function isInstanceImage(a) {
+  return a.kind === 'image' || (isLxc() && a.kind === 'rootfs')
+}
 function renderArtifacts(all) {
-  const pick = all.filter((a) => a.cached === true &&
-    (isLxc() ? a.kind === 'rootfs' || a.kind === 'image' : a.kind === 'image'))
+  const pick = all.filter((a) => a.cached === true && isInstanceImage(a))
   if (info.demo)
     pick.push({ id: isLxc() ? 'openwrt-rootfs-x86-64' : 'demo-image', name: '演示镜像（无实际下载）' })
   setChoices(
@@ -1282,17 +1332,19 @@ function canRefreshDashboard() {
 // privileged-backend line is the one claim that must not look fresh.
 function markOutdated() {
   snapshot.outdated = true
+  if (snapshot.lxcControl) renderGuest()
   $('#freshness').hidden = false
   review.render(snapshot.review)
   if (isLxc() && !info.demo && info.localBackend?.scope === 'local-preflight-only') overviewHost(true)
 }
 const refreshInterval = 30000
+let retryAfter = 0
 function scheduleDashboard() {
   clearTimeout(dashboardTimer)
   if (!key || !snapshot || document.hidden) return
   const age = snapshotAge()
   if (age >= 2 * minute && !snapshot.stale) {
-    $('#freshness').textContent = '数据已超过 2 分钟，正在自动刷新…'
+    $('#freshness').textContent = '数据已超过 2 分钟，请刷新后再操作。'
     markOutdated()
   }
   if ($('#refresh').disabled) {
@@ -1300,6 +1352,10 @@ function scheduleDashboard() {
     return
   }
   if (automatic.checked && canRefreshDashboard()) {
+    if (retryAfter && performance.now() < retryAfter) {
+      dashboardTimer = setTimeout(scheduleDashboard, Math.ceil(retryAfter - performance.now()))
+      return
+    }
     if (age >= refreshInterval || snapshot.stale || snapshot.outdated) {
       void load(true)
       return
@@ -1341,7 +1397,7 @@ async function load(background = false) {
     const [b, a, i, e, o] = await Promise.allSettled([
       query('bridges'), query('dependencies'), query('instances'),
       hasArchives(status) ? query('exports') : undefined,
-      status.runtime === 'lxc' && !status.demo && snapshot?.lxcControl !== false ? query('ovs/bridges') : undefined
+      status.runtime === 'lxc' && !status.demo ? query('ovs/bridges') : undefined
     ])
     if (obsolete()) return
     if ((b.status === 'fulfilled' && b.value != null && !Array.isArray(b.value)) ||
@@ -1361,11 +1417,19 @@ async function load(background = false) {
       (!snapshot.dependencyError && a.status === 'rejected') ||
       (!snapshot.instanceError && (i.status === 'rejected' || i.value.warning))
     )) throw new Error('部分数据未能重新读取。')
+    let lxcArchives
+    const local = status.runtime === 'lxc' && !status.demo && i.value?.instanceControl === 'local'
+    if (local) {
+      const lists = await Promise.allSettled(['exports', 'snapshots'].map((kind) => query('lxc/archives?kind=' + kind)))
+      if (obsolete()) return
+      if (lists.every((v) => v.status === 'fulfilled' && Array.isArray(v.value)))
+        lxcArchives = { exports: lists[0].value, snapshots: lists[1].value }
+    }
     if (info.runtime !== status.runtime || info.demo !== status.demo) lastPlan = undefined
     info = status
     bridges = b.status === 'fulfilled' ? b.value || [] : []
     const artifacts = a.status === 'fulfilled' ? a.value || [] : []
-    const images = artifacts.filter((v) => v.kind === (isLxc() ? 'rootfs' : 'image'))
+    const images = artifacts.filter(isInstanceImage)
     snapshot = {
       sampled,
       links: visibleLinks(),
@@ -1379,9 +1443,7 @@ async function load(background = false) {
       guest: isLxc() && i.value?.runtime === 'lxc' && ['unavailable', 'local'].includes(i.value.instanceControl)
         ? i.value.guest : undefined,
       archives: transfers.readIndex(e.value),
-      lxcArchives: o.status === 'fulfilled' && Array.isArray(o.value) && isLxc() && !status.demo
-        ? { exports: o.value, snapshots: [] }
-        : undefined,
+      lxcArchives,
       ovs: o.status === 'fulfilled' && Array.isArray(o.value) ? o.value : undefined,
       cached: images.length && images.every((v) => typeof v.cached === 'boolean')
         ? images.filter((v) => v.cached).length : null
@@ -1391,28 +1453,22 @@ async function load(background = false) {
     renderArtifacts(artifacts)
     renderMoveChecklist()
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
-    if (isLxc() && !info.demo && snapshot.lxcControl) {
-      try {
-        const [exp, snap] = await Promise.all([query('lxc/archives?kind=exports'), query('lxc/archives?kind=snapshots')])
-        if (!obsolete()) snapshot.lxcArchives = { exports: exp || [], snapshots: snap || [] }
-      } catch {
-        snapshot.lxcArchives = { exports: [], snapshots: [] }
-      }
-    }
     renderLxcArchives()
     renderTrials()
     overview()
     renderExports()
+    retryAfter = 0
     automatic.disabled = false
     $('#freshness').hidden = true
   } catch (err) {
     if (obsolete()) return
     if (snapshot) {
+      retryAfter = performance.now() + refreshInterval
       snapshot.stale = true
       const stamp = Date.parse(info.observedAt)
       const prior = Number.isFinite(stamp) ? timeFormat.format(stamp) + ' 采集的' : '上次的'
       $('#freshness').hidden = false
-      $('#freshness').textContent = '自动刷新失败，以下仍是' + prior + '数据。系统会在稍后自动重试，也可手动刷新。'
+      $('#freshness').textContent = '刷新失败，以下仍是' + prior + '数据。请稍后刷新核实。'
       markOutdated()
       renderTrials()
       metric('#observed', '刷新失败', 'wait')
@@ -1439,49 +1495,69 @@ function modal(title, content) {
 function showLastPlan() {
   if (lastPlan) modal('LXC 网络计划（不执行）', network.preview(lastPlan))
 }
+function confirmRemoval(kind, target, remove) {
+  requireFreshLxc()
+  const cancel = button('取消', () => $('#modal').close())
+  cancel.autofocus = true
+  const confirm = button('确认删除' + kind, remove, 'quiet danger')
+  const actions = node('div', null, 'actions')
+  actions.append(cancel, confirm)
+  modal('删除' + kind, [
+    node('strong', target),
+    node('p', kind === '容器' ? '将永久删除该容器的配置和根文件系统。请先导出并核实备份。' : '此快照将永久删除，无法再用它恢复容器。', 'wait'),
+    actions
+  ])
+}
+function instanceCard(row) {
+  const c = row.config
+  const root = node('article', null, 'address-row instance-card')
+  const title = node('div', null, 'row')
+  const running = row.state === 'running', stopped = row.state === 'stopped'
+  const tone = running ? 'good' : stopped ? 'muted' : 'wait'
+  title.append(node('h3', c.name || c.id), node('span', stateLabel[row.state] || '未确认', 'badge ' + tone))
+  const ipv4 = (row.addresses || []).filter((a) => !a.includes(':'))
+  const data = node('dl')
+  for (const [label, value] of [
+    ['实际 IPv4', ipv4.join('、') || (running ? '未获取' : '—')],
+    ['配置 IPv4', c.addressMode === 'dhcp' ? '上游 DHCP' : c.address],
+    ['MAC', c.mac],
+    ['目标网桥', c.bridge],
+    ['OVS 端口 / 链路', row.ovsPort > 0 ? row.ovsPort + ' / ' + (row.ovsLink || '未知') : '未接入'],
+    ['宿主 veth', row.veth],
+    ['内存 / CPU', c.memoryMiB + ' MiB / ' + c.vcpus + ' 核'],
+    ['上游网关', c.gateway],
+    ['DNS', c.dns?.join('、')]
+  ]) {
+    const cell = node('div')
+    cell.append(node('dt', label), node('dd', value || '—'))
+    data.append(cell)
+  }
+  root.append(title, node('p', [c.id, c.imageId, row.pid && 'PID ' + row.pid].filter(Boolean).join(' · '), 'caption'), data)
+  if (snapshot.instanceError || !snapshot.lxcControl) {
+    root.append(node('p', snapshot.instanceError || '本机控制不可用', 'wait'))
+    return root
+  }
+  const actions = node('div', null, 'actions')
+  if (running) {
+    actions.append(button('停止', () => act(c, 'stop')), button('安装 OpenClash', () => installOpenClash(c)))
+  } else if (stopped) {
+    actions.append(button('启动', () => act(c, 'start'), 'primary'),
+      button('导出备份', () => exportContainer(c)), button('创建快照', () => snapshotContainer(c)),
+      button('恢复快照', () => restoreSnapshot(c)))
+  }
+  actions.append(button('网络诊断', () => diagnose(c)))
+  if (stopped) actions.append(button('删除容器', () =>
+    confirmRemoval('容器', c.name + ' · ' + c.id, () => act(c, 'remove')), 'quiet danger'))
+  root.append(actions)
+  return root
+}
 function renderInstances(rows) {
   entries = rows
   const el = $('#instances')
   if (isLxc()) {
-    if (!rows.length) {
-      el.replaceChildren(node('p', snapshot.instanceError || '尚未创建 LXC 容器。请在下方填写配置并从已缓存 rootfs 创建。', 'muted'))
-      return
-    }
-    el.replaceChildren(
-      ...rows.map((row) => {
-        const c = row.config
-        const actions = []
-        if (snapshot.instanceError) {
-          return item(c.name || c.id, [snapshot.instanceError, stateLabel[row.state] || row.state].filter(Boolean).join(' · '))
-        }
-        if (row.state === 'running') {
-          actions.push(button('停止', () => act(c, 'stop')))
-          actions.push(button('安装 OpenClash', () => installOpenClash(c)))
-        } else {
-          actions.push(button('启动', () => act(c, 'start')))
-          actions.push(button('导出备份', () => exportContainer(c)))
-          actions.push(button('创建快照', () => snapshotContainer(c)))
-          actions.push(button('恢复快照', () => restoreSnapshot(c)))
-        }
-        actions.push(button('网络诊断', () => diagnose(c)))
-        actions.push(button('删除', () => act(c, 'remove')))
-        const ipv4 = (row.addresses || []).filter((a) => !a.includes(':'))
-        const bridge = c.bridge + (row.ovsPort > 0
-          ? '（OVS 端口 ' + row.ovsPort + '，链路 ' + (row.ovsLink || '未知') + '）'
-          : '（未接入 OVS）')
-        return item((c.name || 'LXC 容器') + ' · ' + c.id, [
-          stateLabel[row.state] || row.state || '未确认',
-          '配置 IP ' + (c.addressMode === 'dhcp' ? '上游 DHCP' : c.address || '未配置'),
-          '实际 IP ' + (ipv4.length ? ipv4.join('、') : '未获取'),
-          'MAC ' + c.mac,
-          '网桥 ' + bridge,
-          'veth ' + (row.veth || '未知'),
-          row.pid ? 'PID ' + row.pid : '',
-          '内存 ' + c.memoryMiB + ' MiB · CPU ' + c.vcpus,
-          '镜像 ' + (c.imageId || '未记录')
-        ].filter(Boolean).join(' · '), actions)
-      })
-    )
+    const empty = snapshot.lxcControl ? '尚未创建容器。请先准备 rootfs 或系统盘镜像，再填写下方配置。' : '未接入本机容器控制。'
+    if (rows.length) el.replaceChildren(...rows.map(instanceCard))
+    else el.replaceChildren(node('p', snapshot.instanceError || empty, 'muted'))
     return
   }
   if (!rows.length) {
@@ -1703,16 +1779,13 @@ async function diagnose(c) {
     ['宿主 → 容器', d.hostToGuest === 'ok' ? '可达' : d.hostToGuest === 'failed' ? '不可达' : '未测试'],
     ['容器 → 网关', d.guestToGateway === 'ok' ? '可达' : d.guestToGateway === 'failed' ? '不可达' : '未测试']
   ]
-  const body = [
-    node('dl', null, 'facts'),
-    ...lines.map(([k, v]) => node('p', k + '：' + v, 'caption'))
-  ]
-  body.shift()
+  const body = node('dl', null, 'facts')
+  for (const [label, value] of lines) body.append(node('dt', label), node('dd', value))
   const problems = d.problems || []
   modal('网络诊断 · ' + (c.name || c.id), [
-    ...lines.map(([k, v]) => node('p', k + '：' + v)),
+    body,
     node('h3', problems.length ? '发现问题' : '未发现问题'),
-    ...(problems.length ? problems.map((text) => node('p', '• ' + text, 'wait')) : [node('p', '容器网络链路正常。', 'muted')])
+    ...(problems.length ? problems.map((text) => node('p', '• ' + text, 'wait')) : [node('p', '已执行的检查未报告异常。未测试的链路和实际转发仍需核实。', 'muted')])
   ])
 }
 async function consolePlan(c) {
@@ -1934,15 +2007,13 @@ onForm('#create', async (d) => {
   track(await post('instances', data), data.name)
 })
 $('#artifactImport [name=file]').addEventListener('change', ({ target }) => {
-  if (isLxc()) return
   const name = target.files[0]?.name.toLowerCase() || ''
   $('#artifactImport [name=kind]').value =
-    name.endsWith('.img.gz') ? 'local-x86-64' : name.endsWith('.img') ? 'local-raw-x86-64' : ''
+    name.endsWith('.img.gz') ? 'local-x86-64' : name.endsWith('.img') ? 'local-raw-x86-64' : isLxc() ? 'local-rootfs-x86-64' : ''
 })
 onForm('#artifactImport', async (d) => {
   clearInventory()
-  const kind = d.get('kind'),
-    path = isLxc() ? 'local-rootfs-x86-64' : kind
+  const path = d.get('kind')
   const result = await transfers.upload($('#artifactImport'), d.get('file'), (signal) =>
     api('dependencies/' + path + '/import', {
       method: 'POST', body: d.get('file'), signal,
@@ -2003,7 +2074,7 @@ function lock(event) {
   $$('#workspace form').forEach((form) => form.reset())
   updateAddressFields()
   $$('#modalBody, #jobs, #exports, #export-index, #move-host, #move-cache, #move-result, #move-scope, ' +
-     '#addresses, #instances, #checks, #issues, #artifacts, #host, ' +
+     '#addresses, #lxc-archives, #instances, #checks, #issues, #artifacts, #host, ' +
      '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
   )

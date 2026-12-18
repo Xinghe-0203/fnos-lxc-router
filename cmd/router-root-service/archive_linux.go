@@ -37,22 +37,51 @@ var (
 	importPathRE = regexp.MustCompile(`^/vol[0-9]+/@appdata/fnos-router/imports/[a-f0-9]{32}\.tar\.gz$`)
 )
 
-// appOwner returns the uid/gid that owns the application data directory so
-// archives can be handed back to the unprivileged manager.
-func appOwner() (int, int, bool) {
-	// The data directory itself is root-owned on fnOS; the download cache and
-	// the manager state directory belong to the package account.
-	for _, path := range []string{appVar + "/downloads", appVar + "/.manager", appVar} {
-		info, err := os.Stat(path)
-		if err != nil {
+// Only the enrolled application group may traverse the archive tree.
+// Tighten the parent first so old 0644 backups also become private on upgrade.
+func protectArchives(root string, gid int) error {
+	if gid <= 0 {
+		return errors.New("无效的归档访问组")
+	}
+	for _, dir := range []string{root, filepath.Join(root, "exports"), filepath.Join(root, "snapshots")} {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		var st syscall.Stat_t
+		if syscall.Lstat(dir, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Uid != 0 || st.Mode&0022 != 0 {
+			return errors.New("归档目录权限异常")
+		}
+		if os.Chown(dir, 0, gid) != nil || os.Chmod(dir, 0710) != nil {
+			return errors.New("无法限制归档目录权限")
+		}
+		if dir == root {
 			continue
 		}
-		raw, ok := info.Sys().(*syscall.Stat_t)
-		if ok && raw.Uid != 0 {
-			return int(raw.Uid), int(raw.Gid), true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !archiveName.MatchString(entry.Name()) {
+				continue
+			}
+			if err := protectArchiveFile(filepath.Join(dir, entry.Name()), gid); err != nil {
+				return err
+			}
 		}
 	}
-	return 0, 0, false
+	return nil
+}
+
+func protectArchiveFile(path string, gid int) error {
+	var st syscall.Stat_t
+	if syscall.Lstat(path, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Uid != 0 || st.Nlink != 1 || st.Mode&0022 != 0 {
+		return errors.New("归档文件权限异常")
+	}
+	if int(st.Gid) != gid && os.Chown(path, 0, gid) != nil {
+		return errors.New("无法设置归档访问组")
+	}
+	return os.Chmod(path, 0640)
 }
 
 func digestFile(path string) (string, int64, error) {
@@ -72,7 +101,7 @@ func digestFile(path string) (string, int64, error) {
 // writeArchive tars one stopped container directory and hands the file to the
 // manager account. The archive keeps the container layout, so it can be
 // restored or imported on another host without extra metadata.
-func writeArchive(ctx context.Context, id, dir string) (lxcroot.Archive, error) {
+func writeArchive(ctx context.Context, id, dir string, gid int) (lxcroot.Archive, error) {
 	if !lxcID.MatchString(id) {
 		return lxcroot.Archive{}, errors.New("实例标识无效")
 	}
@@ -83,42 +112,43 @@ func writeArchive(ctx context.Context, id, dir string) (lxcroot.Archive, error) 
 	if tar == "" {
 		return lxcroot.Archive{}, errors.New("系统缺少 tar")
 	}
-	// The service runs with a 0077 umask, so the modes must be set explicitly:
-	// the manager account needs to traverse and read, never to write.
-	for _, path := range []string{archiveRoot, dir} {
-		if err := os.MkdirAll(path, 0755); err != nil {
-			return lxcroot.Archive{}, errors.New("无法准备归档目录")
-		}
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return lxcroot.Archive{}, errors.New("归档目录异常")
-		}
-		if err := os.Chmod(path, 0755); err != nil {
-			return lxcroot.Archive{}, errors.New("无法设置归档目录权限")
-		}
-	}
 	name := id + "-" + strconv.FormatInt(time.Now().Unix(), 10) + ".tar.gz"
 	out := filepath.Join(dir, name)
-	tmp := out + ".part"
+	f, err := os.CreateTemp(dir, ".archive-*")
+	if err != nil {
+		return lxcroot.Archive{}, errors.New("无法创建临时归档")
+	}
+	tmp := f.Name()
+	f.Close()
+	defer os.Remove(tmp)
 	if o, err := runFixed(ctx, tar, "--numeric-owner", "-czf", tmp, "-C", lxcStore, id); err != nil {
-		os.Remove(tmp)
 		return lxcroot.Archive{}, fmt.Errorf("归档失败：%s", firstLine(o))
 	}
-	if err := os.Rename(tmp, out); err != nil {
-		os.Remove(tmp)
-		return lxcroot.Archive{}, errors.New("无法发布归档")
-	}
-	if err := os.Chmod(out, 0644); err != nil {
-		return lxcroot.Archive{}, errors.New("无法设置归档权限")
-	}
-	sum, size, err := digestFile(out)
+	sum, size, err := digestFile(tmp)
 	if err != nil {
 		return lxcroot.Archive{}, errors.New("无法计算归档摘要")
+	}
+	if err := protectArchiveFile(tmp, gid); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	// A second export in the same second must never overwrite a prior backup.
+	if err := os.Link(tmp, out); err != nil {
+		return lxcroot.Archive{}, errors.New("无法发布归档，请检查重名或磁盘空间")
 	}
 	return lxcroot.Archive{Name: name, Size: size, SHA256: sum, Created: time.Now().UnixMilli(), Container: id}, nil
 }
 
-func listArchives(dir string) ([]lxcroot.Archive, error) {
+// The root service handles one command at a time. Reuse hashes only for
+// listing, never for import verification. Each scan evicts removed files.
+type archiveDigest struct {
+	stat syscall.Stat_t
+	sum  string
+}
+type archiveIndex map[string]map[string]archiveDigest
+
+var archiveLists = make(archiveIndex)
+
+func (index archiveIndex) list(dir string) ([]lxcroot.Archive, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return []lxcroot.Archive{}, nil
@@ -127,6 +157,7 @@ func listArchives(dir string) ([]lxcroot.Archive, error) {
 		return nil, errors.New("无法读取归档目录")
 	}
 	items := []lxcroot.Archive{}
+	next := make(map[string]archiveDigest)
 	for _, entry := range entries {
 		if entry.IsDir() || !archiveName.MatchString(entry.Name()) {
 			continue
@@ -134,16 +165,22 @@ func listArchives(dir string) ([]lxcroot.Archive, error) {
 		path := filepath.Join(dir, entry.Name())
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() {
-			continue
+			return nil, errors.New("无法核实归档文件")
 		}
-		sum, size, err := digestFile(path)
-		if err != nil {
-			continue
+		st := *info.Sys().(*syscall.Stat_t)
+		prior := index[dir][path]
+		sum := prior.sum
+		if sum == "" || prior.stat.Dev != st.Dev || prior.stat.Ino != st.Ino || prior.stat.Size != st.Size || prior.stat.Mtim != st.Mtim || prior.stat.Ctim != st.Ctim {
+			sum, _, err = digestFile(path)
+			if err != nil {
+				return nil, errors.New("无法读取归档摘要")
+			}
 		}
-		id := strings.TrimSuffix(entry.Name(), ".tar.gz")
-		items = append(items, lxcroot.Archive{Name: entry.Name(), Size: size, SHA256: sum,
-			Created: info.ModTime().UnixMilli(), Container: id[:len(id)-11]})
+		next[path] = archiveDigest{stat: st, sum: sum}
+		id, _, _ := strings.Cut(strings.TrimPrefix(entry.Name(), "router-"), "-")
+		items = append(items, lxcroot.Archive{Name: entry.Name(), Size: info.Size(), SHA256: sum, Created: info.ModTime().UnixMilli(), Container: "router-" + id})
 	}
+	index[dir] = next
 	return items, nil
 }
 

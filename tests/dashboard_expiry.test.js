@@ -128,3 +128,31 @@ test('root backend status is scoped, invalidated on refresh failure, and never t
   assert.match($('#host').textContent, /待刷新/)
   assert.doesNotMatch($('#host').textContent, /已响应|可见|通过/)
 })
+
+test('LXC creation accepts a cached disk alone and blocks writes after expiry', () => {
+  const ctx = { isLxc: () => true, minute: 60000, snapshotAge: () => ctx.age,
+    snapshot: { lxcControl: true }, age: 119999, api: () => 'sent' }
+  vm.runInNewContext(block('function requireFreshLxc(', 'function onForm(') +
+    block('function isInstanceImage(', 'function renderArtifacts('), ctx)
+  assert.deepEqual(['image', 'rootfs', 'package'].map(kind => ctx.isInstanceImage({ kind })), [true, true, false])
+  assert.equal(ctx.post('instances'), 'sent')
+  ctx.age++
+  for (const path of ['instances', 'instances/test/remove', 'instances/test/restore', 'lxc/snapshots/delete'])
+    assert.throws(() => ctx.post(path), /刷新/)
+  ctx.age = 1
+  ctx.snapshot.stale = true
+  assert.throws(() => ctx.requireFreshLxc(), /刷新/)
+})
+
+test('overview counts all local containers and identifies old samples', () => {
+  const ctx = { isLxc: () => true, snapshot: { lxcControl: true }, info: {}, clearTimeout() {},
+    entries: ['stopped', 'running', 'unknown'].map(state => ({ state })),
+    metric: (key, value) => { ctx[key] = value } }
+  vm.runInNewContext(block('let guestTimer', 'function localBackendFacts('), ctx)
+  ctx.renderGuest()
+  assert.equal(ctx['#guest'], '1 / 3')
+  assert.match(ctx['#guest-note'], /已停止 1 · 待核实 1/)
+  ctx.snapshot.outdated = true
+  ctx.renderGuest()
+  assert.match(ctx['#guest-note'], /上次采集/)
+})

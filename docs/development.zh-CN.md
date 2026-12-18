@@ -202,7 +202,7 @@ PY
 | `POST /dependencies/{id}/verify` | 空请求体，手动重读已缓存的固定发布物。同步返回 `id`、`size`、`sha256`；仅通过结构检查的根文件系统和系统盘另有 `structure`（`rootfs` 或 `image`）。不联网、不验签、不安装。 |
 | `POST /dependency-sets/openclash/inventory` | 仅非演示 LXC，空请求体、无参数。重读当前固定派生归档和匹配的插件；仅返回[离线清单](../cmd/openclash-check/README.md#如何解读结果)，不下载、修复或安装。忙碌或核对期间缓存变化返回 409，取消或超时 408，文件不支持或不匹配 422。 |
 | `POST /dependencies/{id}/import` | 离线导入。自备条目要求 `X-Artifact-SHA256`，不能用它覆盖官方摘要。详见[条目和限制](../internal/downloads/README.md)。 |
-| `GET /instances`（LXC） | `runtime=lxc`。普通预览包为 `instanceControl=unavailable`、`instances=[]`；手动管理员包为 `instanceControl=local`，每项含 `config`、`state`、`connected`、`veth`、`ovsPort`、`ovsLink`、`addresses`、`pid`，并附 `guest`（`source=local-lxc`）。不枚举 KVM 文件。 |
+| `GET /instances`（LXC） | `runtime=lxc`。普通预览包为 `instanceControl=unavailable`、`instances=[]`；手动管理员包为 `instanceControl=local`，每项含 `config`、`state`、`connected`、`veth`、`ovsPort`、`ovsLink`、`addresses`、`pid`，并附 `guest`（`source=local-lxc`，仅反映首个实例，概览使用完整列表统计）。不枚举 KVM 文件。 |
 | `GET /lxc/review` | 仅启动身份已核实的非演示 FPK。由 `GET /instances` 的 `reviewProtocol=local-once/v1` 标识。手动查询候选窗口，不主动连接。`reason` 为 `not-configured`、`untrusted`、`busy` 或 `local-review-required`，仅最后一个返回 `available=true`，不等于已授权。 |
 | `POST /lxc/offline/{action}` | 网页面向单次本机核对的断网入口。仅 `prepared`、`create`、`start`、`stop`、`status`，请求体与 `POST /lxc/review` 的同步核对格式相同，路径和正文动作必须相同。请求头 `X-Fnos-Operation` 为独立的随机 32 位小写十六进制查询编号，非全零、不同于票号。`202 accepted` 仅为受理。相同编号、票号和动作的重复请求只返回原受理结果，不再次发送。相同编号改动作或票号返回 409；相同票号换编号、跨入口重复或繁忙返回 429。 |
 | `GET /lxc/offline/result` | 同样的双重认证和 `X-Fnos-Operation`，不带查询串或正文，不触达宿主。核对 `operation`、`action` 和 `phase`：`pending` 等待本机，`not-submitted` 未发送，`unknown` 结果不明，`observed` 才有 `local-terminal` 的回读状态及 `observedAtMs`、`checkedAtMs`。`prepared` 只接受 `disk-verified`，不能用实例状态或恢复回执代替。回执有效期不足 30 秒，查不到编号返回 404。失联时只读查询，禁止重发。详见[交接说明](native-review.zh-CN.md#提交后怎样看结果)。 |
@@ -214,7 +214,7 @@ PY
 | `GET /lxc/archives?kind=exports\|snapshots` | 列出容器导出备份或本机快照（`name`、`size`、`sha256`、`created`、`container`）。 |
 | `GET /lxc/archives/{kind}/{name}` | 下载一个归档；`kind` 为 `exports` 或 `snapshots`。 |
 | `POST /lxc/snapshots/delete` | `{"snapshot":"…"}`，删除一个本机快照。 |
-| `POST /lxc/import` | 上传容器备份（请求体为归档原始字节），恢复为**新容器**（新 ID、新 MAC）。可选请求头 `X-Fnos-Import` 为 JSON，可覆盖 `name`、`bridge`、`addressMode`、`address`、`gateway`、`dns`、`mac`。地址冲突时返回 409 并说明。 |
+| `POST /lxc/import` | 上传容器备份（请求体为归档原始字节），恢复为**新容器**（新 ID、新 MAC）。可选请求头 `X-Fnos-Import` 为 JSON，可附加 `sha256`（64 位小写十六进制），非 ASCII 字符需使用 JSON Unicode 转义。可覆盖 `name`、`bridge`、`addressMode`、`address`、`gateway`、`dns`、`mac`。地址冲突时返回 409 并说明。 |
 | `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
 
 仅经启动校验的非演示 FPK 可以读取[管理员提供的同机快照](offline-incus.zh-CN.md#给面板提供一次来宾快照)。`GET /instances` 不接受查询参数和请求体。仅当 `guest.source=operator-snapshot`、`reason=observed` 时，`running` / `stopped` 表示采样时的状态。时间戳是服务器的毫秒时间；`checkedAtMs - observedAtMs` 必须在 [0, 30000) 内，前端还会扣去请求耗时并在到期后独立清除显示。`source=none` 时状态为 `unknown`：`not-configured` / `no-sample` 表示缺少登记或快照，`untrusted` / `invalid-or-expired` 表示来源、代号、格式或时效未核实，`standalone` / `demo` 不读这两个文件。没有任何返回值能启用容器操作。

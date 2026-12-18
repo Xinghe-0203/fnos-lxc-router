@@ -214,7 +214,7 @@ func (r request) reply(c channel, valid func() bool) {
 	if setter, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
 		_ = setter.SetDeadline(time.Now().Add(900 * time.Second))
 	}
-	res := commandResult(cmd)
+	res := commandResult(cmd, int(r.peer.Gid))
 	body, err := json.Marshal(res)
 	if err != nil || len(body)+len(lxcroot.CommandPrefix) > lxcroot.MaxResponse || !valid() {
 		return

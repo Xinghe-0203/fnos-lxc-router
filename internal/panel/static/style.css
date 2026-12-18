@@ -1527,3 +1527,49 @@ progress {
   line-height: 1.5;
   word-break: break-all;
 }
+
+.instance-card .actions {
+  border-top: 1px solid var(--hair);
+  margin-top: 16px;
+  padding-top: 12px;
+  justify-content: flex-start;
+}
+.instance-card .danger {
+  margin-inline-start: auto;
+}
+button.danger {
+  color: var(--bad);
+}
+#instances .instance-card dl {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+#lxc-archives {
+  margin-bottom: var(--gap);
+}
+#lxc-archives .list {
+  margin-bottom: 22px;
+}
+#lxc-archives details {
+  grid-column: 1 / -1;
+}
+#lxc-archives code {
+  user-select: all;
+}
+#lxc-archives summary, #lxc-archives a {
+  color: var(--accent);
+  cursor: pointer;
+}
+#lxc-archives .item {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+#lxc-archives a, #lxc-archives code, .instance-card {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 720px) {
+  #lxc-archives .item {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .instance-card .danger {
+    margin-inline-start: 0;
+  }
+}

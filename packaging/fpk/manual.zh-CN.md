@@ -30,7 +30,7 @@
 - **来宾启动补齐。** 官方 OpenWrt 25.12.6 容器 rootfs 缺少 `/etc/init.d/rcS` 与可用的 ubus 引导，且 procd 在容器内以 `0077` umask 运行，会导致 ubusd/netifd/dnsmasq 全部起不来、网卡始终 DOWN。创建容器时会在来宾 rootfs 内写入三个小文件：`/etc/init.d/rcS`（按 `rc.d` 顺序启动脚本）、`/etc/fnos-router-init`（`umask 022` 后交回 `/sbin/init`）、`/etc/fnos-router-boot`（不阻塞启动的后台引导：确保 ubusd、等待 procd 发布 `service` 对象后执行 `rcS`）。同时在 LXC 配置中固定 `lxc.init.cmd`、`lxc.hook.start`、控制台日志与静态 IPv4/网关，使容器启动后即具备 netifd、DNS、LuCI 与 SSH。
 - **iStoreOS 整盘镜像转容器 rootfs。** 官方只发布 Legacy BIOS 整盘镜像（`istoreos-25.12.6-2026112721-x86-64-squashfs-combined.img.gz`，摘要 `da562d90…32f`），没有容器 rootfs。创建容器时若选择已缓存的系统盘镜像，root 服务会重新校验大小与 SHA-256，定位 MBR 中的 squashfs 根分区，解压为 rootfs 并按「镜像编号 + 摘要」缓存（`/var/lib/fnos-router-lxc/rootfs`），后续创建直接复用。依赖的 `squashfs-tools` 会在缺失时随 LXC 一起通过 apt 安装。转换后的 rootfs 没有镜像里的 overlay 分区，容器根目录直接可写，不能用 sysupgrade 升级；升级请重新下载新镜像再创建容器。
 - **来宾网络配置强制生效。** iStoreOS 首次启动会用自带生成配置覆盖 `/etc/config/network`（br-lan + DHCP）。创建时除写入 `/etc/config/network`、`/etc/config/dhcp` 外，还会在 `/etc/fnos-router-network`、`/etc/fnos-router-dhcp` 保留副本；引导脚本在 rc.d 启动完成后重新套用并重启网络服务，启动判定要求容器确实使用规划的静态地址。
-- **安装 OpenClash 到容器。** 面板「安装 OpenClash」把已校验的 IPK/APK 送入容器，由来宾自己的 opkg/apk 安装并解析依赖（25 系列用 APK，24 系列用 IPK，格式不匹配会直接拒绝），安装后回读已装包名确认。OpenClash 最新版为 v0.48.002，与包内固定版本一致。
+- **安装 OpenClash 到容器。** 面板「安装 OpenClash」把已校验的 IPK/APK 送入容器，由来宾自己的 opkg/apk 安装并解析依赖（25 系列用 APK，24 系列用 IPK，格式不匹配会直接拒绝），安装后回读已装包名确认。本版固定 OpenClash v0.48.002。
 - **备份、快照与迁移。** 停止状态下可「导出备份」（tar.gz，含 rootfs、配置与实例记录，附大小与 SHA-256，可在「迁移」页下载）或「创建快照」（本机保存，可列表、恢复、删除）。「导入备份」会把上传的归档恢复为**新容器**（新 ID、新 MAC，可用 `X-Fnos-Import` 覆盖名称/网桥/地址），地址冲突时拒绝并说明。归档目录 `/var/lib/fnos-router-lxc-archives` 由 root 只读持有，容器存储 `/var/lib/fnos-router-lxc/instances` 不会被飞牛卸载应用时清除。
 - **启动就绪判定。** 启动操作会等待来宾真正完成引导：root 服务在启动前删除上一轮的 `/etc/fnos-boot.log`，只有当容器运行、OVS 端口链路为 up、容器获得 IPv4、宿主可 ping 通容器且引导记录出现 `rcS finished` 时才返回成功；超时则返回具体未就绪原因（容器仍保留运行，便于继续诊断）。
 - **地址冲突与网络诊断。** 创建静态地址容器前会检查本机地址、所选网桥上的完整 ARP 表项和其他受管容器，冲突时直接拒绝并说明原因。面板「网络诊断」通过 root 服务只读返回：容器状态与 PID、宿主 veth 状态、OVS 端口号与链路、容器实际地址、宿主→容器与容器→网关的连通性，以及具体问题列表；启动未就绪时同样返回这些原因。
@@ -39,9 +39,13 @@
 - **停止与卸载。** 应用中心停止、升级或卸载本应用前，控制器会先停止由本应用创建的全部 LXC 容器，并核对容器已停止；容器停止时其 OVS 端口由 post-stop hook 移除，避免管理面板关闭后旁路由继续转发。
 - **范围。** 该包仍为本地未签名包，不提供 OpenClash 与 iStoreOS 的发布者签名核验、独立审批签名或生产验收结论；容器生命周期、OVS 接入、来宾插件安装与容器备份/恢复已可直接在面板操作，涉及真实家庭网络分流前请自行在隔离网段核对。
 
+## 1.0.0 归档权限
+
+服务启动时核对归档根目录、exports 和 snapshots，目录收紧为 root 与专属组的 0710，匹配命名规则的常规归档文件收紧为 0640。发现异常所有者、符号链接、多重硬链接或组及其他用户可写时会拒绝启动。先检查控制器日志与文件来源，保留现场，不要递归放宽权限。列表摘要按文件身份、大小和修改及状态变化时间缓存，重启后首次列出大量备份可能较慢。
+
 ## 本机实测记录（开发机，非生产验收）
 
-以下是在一台 fnOS x86_64 NAS 上用本包实测的结果，仅说明该包在该机可用，不代表生产验收或签名放行：
+以下是在一台 fnOS x86_64 NAS 上使用 0.1.8 手动管理员包实测的结果，仅说明该包在该机可用，不代表生产验收或签名放行：
 
 | 项目 | 观察 |
 | --- | --- |

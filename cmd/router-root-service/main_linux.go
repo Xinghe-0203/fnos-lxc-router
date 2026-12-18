@@ -56,6 +56,10 @@ func start(ctx context.Context, e enrollment) bool {
 	if !ok || ctx.Err() != nil {
 		return false
 	}
+	if err := protectArchives(archiveRoot, int(e.peer.Gid)); err != nil {
+		fmt.Fprintln(os.Stderr, "无法保护容器归档目录，请核对权限")
+		return false
+	}
 	b, ok := listen(e.peer.Gid)
 	if !ok {
 		return false

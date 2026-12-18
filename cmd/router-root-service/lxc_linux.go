@@ -99,7 +99,7 @@ func rootBridges(ctx context.Context) ([]string, error) {
 	return items, nil
 }
 
-func commandResult(cmd lxcroot.Command) lxcroot.Result {
+func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 	limit := 120 * time.Second
 	switch cmd.Op {
 	case "create", "export", "snapshot", "restore", "import":
@@ -150,14 +150,14 @@ func commandResult(cmd lxcroot.Command) lxcroot.Result {
 		}
 		res.OK, res.Install = true, &out
 	case "export":
-		a, err := writeArchive(ctx, cmd.ID, exportDir)
+		a, err := writeArchive(ctx, cmd.ID, exportDir, gid)
 		if err != nil {
 			res.Error = err.Error()
 			return res
 		}
 		res.OK, res.Archive = true, &a
 	case "snapshot":
-		a, err := writeArchive(ctx, cmd.ID, snapshotDir)
+		a, err := writeArchive(ctx, cmd.ID, snapshotDir, gid)
 		if err != nil {
 			res.Error = err.Error()
 			return res
@@ -168,7 +168,7 @@ func commandResult(cmd lxcroot.Command) lxcroot.Result {
 		if cmd.Action == "snapshots" {
 			dir = snapshotDir
 		}
-		items, err := listArchives(dir)
+		items, err := archiveLists.list(dir)
 		if err != nil {
 			res.Error = err.Error()
 			return res

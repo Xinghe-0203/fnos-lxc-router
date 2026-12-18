@@ -130,9 +130,9 @@
             </div>
             <div class="refresh">
               <span id="observed" role="status"></span>
-              <label id="auto-label" title="仅在查看概览时每分钟读取一次状态。锁定后关闭。">
-                <input id="auto-refresh" type="checkbox" role="switch" aria-label="每分钟自动刷新概览" />
-                <span>每分钟<span>自动刷新</span></span>
+              <label id="auto-label" title="每 30 秒读取状态。操作中自动暂停。">
+                <input id="auto-refresh" type="checkbox" role="switch" aria-label="每 30 秒自动刷新状态" />
+                <span>每 30 秒<span>自动刷新</span></span>
               </label>
               <button class="quiet" id="refresh">
                 <svg aria-hidden="true"><use href="#reload" /></svg>
@@ -353,11 +353,11 @@
           </section>
           <section data-section="migration" hidden>
             <div id="lxc-migration" hidden>
-                  <div id="lxc-archives" class="pane"></div>
+              <div id="lxc-archives" class="pane" hidden></div>
               <article class="pane">
                 <div class="row">
                   <h2><svg aria-hidden="true"><use href="#checklist" /></svg>LXC 换机核对单</h2>
-                  <span class="badge good">导出 · 快照 · 导入</span>
+                  <span class="badge good" id="archive-badge" hidden>导出 · 快照 · 导入</span>
                 </div>
                 <p id="move-scope"></p>
                 <div id="move-recheck" hidden>

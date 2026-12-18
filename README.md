@@ -2,9 +2,11 @@
 
 在飞牛 fnOS（x86-64）上用**原生 LXC 容器**运行 iStoreOS 旁路由：自动补齐 LXC/OVS 依赖，读取真实 OVS 网桥与端口，在管理员面板里创建、启动、停止、诊断容器，把官方 iStoreOS 整盘镜像转换为容器 rootfs，由来宾包管理器安装 OpenClash，并支持容器导出、快照、恢复与导入迁移。
 
-![运行概览：iStoreOS 容器运行中，显示实际 IP、MAC、veth 与 OVS 端口](docs/images/panel-overview.webp)
+![1.0.0 实例与网络，两台示例容器分别处于运行和停止状态](docs/images/v1-instances.png)
 
-> **当前状态：手动管理员包 v0.1.8（未签名，本地安装）**
+上图是 1.0.0 面板，使用模拟数据演示多实例布局。[查看版本变化与升级步骤](CHANGELOG.md) · [手机迁移页示例](docs/images/v1-migration-mobile.png)
+
+> **1.0.0 手动管理员包 · 未签名构建供本地验证**
 >
 > 这是一个需要 root 权限、仅供自己在 fnOS 上手动安装的本地包，**不是正式发行包**。它不提供发行签名、iStoreOS/OpenClash 发布者签名的独立核验或生产验收结论；首次使用请在隔离网段验证，不要把家庭设备的网关或 DNS 直接指向计划地址。标准包仍是只读预览，两者应用 ID 相同，不能并装，也不能互相覆盖升级。
 
@@ -12,7 +14,9 @@
 
 ## 界面截图
 
-截图来自一台真实 fnOS x86-64 NAS 上的手动管理员包（内核 `6.18.18.c1274-trim`），容器为 iStoreOS 25.12.6，接入已有 OVS 网桥 `enp1s0-ovs`。
+本节保留 0.1.8 手动管理员包实机记录，布局与 1.0.0 有差异。截图来自一台真实 fnOS x86-64 NAS 上的手动管理员包（内核 `6.18.18.c1274-trim`），容器为 iStoreOS 25.12.6，接入已有 OVS 网桥 `enp1s0-ovs`。
+
+![旧版实机运行概览](docs/images/panel-overview.webp)
 
 ### 实例与网络
 
@@ -22,7 +26,7 @@
 
 ### 依赖与离线缓存
 
-按需下载或导入 OpenWrt rootfs、iStoreOS 整盘镜像和 OpenClash 插件包；文件经 SHA-256 校验后保存在应用数据目录，不随 FPK 打包。
+按需下载 OpenWrt rootfs、iStoreOS 整盘镜像和 OpenClash 插件包，或导入自备 rootfs 与系统盘；文件经 SHA-256 校验后保存在应用数据目录，不随 FPK 打包。
 
 ![依赖：OpenWrt rootfs、iStoreOS 25.12.6、OpenClash IPK/APK 已缓存](docs/images/panel-dependencies.webp)
 
@@ -64,23 +68,24 @@
 
 ### 前置条件
 
-- 飞牛 fnOS **x86-64**，以管理员账户登录；
+- 飞牛 fnOS **x86-64**（清单最低版本 1.1.3100），以管理员账户登录；
 - 目标机有可用的 Debian apt 源（仅首次缺少 LXC/OVS/squashfs 依赖时需要联网安装）；
 - 已有一个可用的 OVS 网桥（例如飞牛网络设置里的 `enp1s0-ovs`），不要把 NAS 管理网口从网桥中移除；
 - 准备一个与 NAS 同网段、未被占用的静态地址给旁路由容器；
+- 安装前检查其他容器是否依赖 `lxc-net` 或 `lxcbr0`，安装流程可能关闭该默认网络；
 - 建议先在隔离网段或测试机验证，保留现有主路由。
 
 ### 安装手动管理员包
 
-1. 构建或取得 `packaging/fpk/dist/fnos-router-0.1.8-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
+1. 构建或取得 `packaging/fpk/dist/fnos-router-1.0.0-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
 2. 以飞牛管理员身份进入「应用中心 → 手动安装 → 从电脑上传」，选择该 `.fpk`。
-3. 安装向导要求确认词 **`LOCAL-ROOT-0.1.8`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
+3. 安装向导要求确认词 **`LOCAL-ROOT-1.0.0`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
 4. 从飞牛管理员桌面打开「飞牛旁路由」。应用只通过统一网关校验管理员身份，不需要输入管理密钥。
 5. 停止、升级或卸载前，控制器会先停止本应用创建的全部 LXC 容器并核对已停止；升级或卸载前请先自行导出备份。
 
 ### 第一次配置
 
-1. 在「依赖」页下载或导入 **iStoreOS 25.12.6 x86-64** 整盘镜像与 **OpenClash** 插件包（APK/IPK），等待校验完成。
+1. 在「依赖」页下载 **iStoreOS 25.12.6 x86-64** 整盘镜像与 **OpenClash APK**（24 系列用 IPK），等待校验完成。
 2. 在「实例与网络」页选择已有的 OVS 网桥、iStoreOS 镜像、静态地址（CIDR）、上游网关、DNS、内存与 CPU，点击「创建 LXC 容器」。
 3. 启动容器。启动操作会等待容器运行、OVS 端口链路 up、容器使用规划地址、宿主可 ping 通且来宾引导完成；未就绪时返回具体原因，容器仍保留运行便于诊断。
 4. 在实例卡片点「网络诊断」确认链路；确认 LuCI 可访问后，再在来宾 LuCI 内配置 WAN、OpenClash 核心、订阅与分流规则。
@@ -110,7 +115,7 @@ router-root-service（root）
 ## 备份与迁移
 
 - **导出备份**：停止状态下打包 rootfs、容器配置、实例记录与 OVS 钩子为 `tar.gz`，返回大小与 SHA-256；可在「迁移」页下载。
-- **快照**：本机保存同一格式的归档，可列表、恢复、删除；恢复采用安全替换（先把旧目录移走，失败自动回滚），不会把容器弄丢。
+- **快照**：本机保存同一格式的归档，可列表、恢复、删除；恢复采用安全替换（先把旧目录移走，失败自动回滚），恢复前仍须另存备份。
 - **导入备份**：上传 `.tar.gz` 恢复为**新容器**（新 ID、新 MAC，可覆盖名称/网桥/地址）；建议同时填写备份 SHA-256，管理器与 root 服务会分别校验上传字节与文件摘要，不符直接拒绝。
 - **地址冲突拦截**：创建或导入静态地址容器前，会检查本机地址、所选网桥的 ARP 表项和其他受管容器，冲突时拒绝并说明原因。
 - **安全提醒**：归档未加密，可能包含 OpenClash 订阅、密钥和来宾数据；请放在私有加密存储中，不要上传到公开位置。KVM 的 `.fnrb` 与 LXC 归档不能混用；下载缓存也不是实例备份。
@@ -159,12 +164,12 @@ bash packaging/fpk/check.sh --offline
 bash packaging/fpk/check.sh
 
 # 构建管理器并生成未签名手动管理员包
-go build -trimpath -buildvcs=false -ldflags="-s -w" \
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" \
   -o packaging/fpk/.work/router-manager ./cmd/router-manager
 FNPACK=/path/to/fnpack-1.3.4 \
   bash packaging/fpk/build-manual.sh packaging/fpk/.work/router-manager --build-unsigned
 ```
 
-构建产物为 `packaging/fpk/dist/fnos-router-0.1.8-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 生成 `fnos-router-0.1.8-x86-manual-signer-input.tar`，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
+构建产物为 `packaging/fpk/dist/fnos-router-1.0.0-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
 
-当前实测环境：fnOS x86-64、内核 `6.18.18.c1274-trim`、iStoreOS 25.12.6、OpenClash v0.48.002。实测仅说明该包在该机可用，不代表生产验收或签名放行。
+0.1.8 手动管理员包实测环境：fnOS x86-64、内核 `6.18.18.c1274-trim`、iStoreOS 25.12.6、OpenClash v0.48.002。实测仅说明该包在该机可用，不代表生产验收或签名放行。
