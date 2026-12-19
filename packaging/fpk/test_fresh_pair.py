@@ -123,7 +123,7 @@ class FreshPair(unittest.TestCase):
             self.assertIs(result["releaseAuthorized"], False)
             self.assertIs(result["installationVerified"], False)
             return result
-        meta = {"os_min_version": "1.1.3100", "appname": "fnos-router", "version": "1.0.0"}
+        meta = {"os_min_version": "1.1.3100", "appname": "fnos-router", "version": "1.0.1"}
         with mock.patch.object(h, "snapshot", return_value=sha("inputs")) as snapshot, \
                 mock.patch.object(h.shutil, "which", return_value="/trusted/go"), \
                 mock.patch.object(h, "command", side_effect=run), mock.patch.object(h, "package", return_value=meta):

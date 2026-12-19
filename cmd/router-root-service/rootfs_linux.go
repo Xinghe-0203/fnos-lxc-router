@@ -166,6 +166,12 @@ func writePartition(ctx context.Context, f *os.File, format string, p partition,
 // directory. The result is cached by artifact id and digest so repeated
 // container creations do not re-extract the image.
 func imageRootFS(ctx context.Context, id, path, sha, format string, size int64) (string, error) {
+	if !lxcImageID.MatchString(id) || len(sha) != 64 {
+		return "", errors.New("系统盘标识或摘要无效")
+	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return "", errors.New("系统盘摘要无效")
+	}
 	if format != "img.gz" && format != "img" {
 		return "", errors.New("仅支持 .img.gz 或 .img 系统盘")
 	}
@@ -195,12 +201,18 @@ func imageRootFS(ctx context.Context, id, path, sha, format string, size int64) 
 		return "", errors.New("无法创建转换目录")
 	}
 	defer os.RemoveAll(tmp)
+	if err := requireSpace(tmp, part.length); err != nil {
+		return "", err
+	}
 	squash := filepath.Join(tmp, "root.squashfs")
 	if err := writePartition(ctx, src, format, part, squash); err != nil {
 		return "", err
 	}
 	out := filepath.Join(tmp, "rootfs")
-	if o, err := runFixed(ctx, unsquash, "-no-xattrs", "-d", out, squash); err != nil {
+	if o, err := runWithSpace(ctx, tmp, nil, unsquash, "-no-xattrs", "-d", out, squash); err != nil {
+		if o == "" {
+			return "", err
+		}
 		return "", fmt.Errorf("解压 rootfs 失败：%s", firstLine(o))
 	}
 	if err := verifyExtractedRootFS(out); err != nil {
@@ -227,7 +239,13 @@ func copyTree(ctx context.Context, src, dest string) error {
 	if err := os.MkdirAll(dest, 0755); err != nil {
 		return errors.New("无法创建容器 rootfs 目录")
 	}
-	if o, err := runFixed(ctx, cp, "-a", src+"/.", dest+"/"); err != nil {
+	if err := checkCopySpace(ctx, src, dest); err != nil {
+		return err
+	}
+	if o, err := runWithSpace(ctx, dest, nil, cp, "-a", src+"/.", dest+"/"); err != nil {
+		if o == "" {
+			return err
+		}
 		return fmt.Errorf("复制 rootfs 失败：%s", firstLine(o))
 	}
 	return nil

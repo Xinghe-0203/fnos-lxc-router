@@ -200,7 +200,7 @@ func TestManualLifecycle(t *testing.T) {
 		c.action = step.action
 		if c.action == "upgrade_callback" {
 			c.previous = c.Version
-			c.Version = "1.0.0"
+			c.Version = "1.0.1"
 			c.Service = strings.Repeat("e", 64)
 		}
 		if transition(c, m.saved, m) != nil || m.saved.Phase != step.phase {

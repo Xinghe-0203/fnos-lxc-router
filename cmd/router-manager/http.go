@@ -134,7 +134,8 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/v1/ovs/bridges", s.ovsBridges)
 	s.mux.HandleFunc("GET /api/v1/lxc/archives", s.lxcArchives)
 	s.mux.HandleFunc("GET /api/v1/lxc/archives/{kind}/{name}", s.lxcArchiveFile)
-	s.mux.HandleFunc("POST /api/v1/lxc/snapshots/delete", s.lxcSnapshotDelete)
+	s.mux.HandleFunc("POST /api/v1/lxc/snapshots/delete", s.lxcArchiveDelete)
+	s.mux.HandleFunc("POST /api/v1/lxc/exports/delete", s.lxcArchiveDelete)
 	s.mux.HandleFunc("POST /api/v1/lxc/import", s.lxcImport)
 	s.mux.HandleFunc("POST /api/v1/lxc/plan", s.lxcPlan)
 	s.mux.HandleFunc("GET /api/v1/dependencies", s.dependencies)
@@ -573,14 +574,14 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
 		view := map[string]any{"runtime": "lxc", "instances": []lxcroot.InstanceView{},
 			"instanceControl": "unavailable", "guest": s.lxcObservation()}
 		if s.cfg.fpk && !s.cfg.Demo {
-			items, err := (lxcroot.Client{}).LXCList(r.Context())
+			items, storage, err := (lxcroot.Client{}).LXCList(r.Context())
 			if err != nil {
 				view["warning"] = "无法读取本机 LXC 容器列表：" + err.Error()
 			} else {
 				if items == nil {
 					items = []lxcroot.InstanceView{}
 				}
-				view["instances"], view["instanceControl"] = items, "local"
+				view["instances"], view["instanceControl"], view["storage"] = items, "local", storage
 				// The panel no longer guesses guest state: report the first
 				// managed container actually observed on this host.
 				now := time.Now().UnixMilli()

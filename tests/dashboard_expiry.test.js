@@ -137,7 +137,7 @@ test('LXC creation accepts a cached disk alone and blocks writes after expiry', 
   assert.deepEqual(['image', 'rootfs', 'package'].map(kind => ctx.isInstanceImage({ kind })), [true, true, false])
   assert.equal(ctx.post('instances'), 'sent')
   ctx.age++
-  for (const path of ['instances', 'instances/test/remove', 'instances/test/restore', 'lxc/snapshots/delete'])
+  for (const path of ['instances', 'instances/test/remove', 'instances/test/restore', 'lxc/snapshots/delete', 'lxc/exports/delete'])
     assert.throws(() => ctx.post(path), /刷新/)
   ctx.age = 1
   ctx.snapshot.stale = true
@@ -155,4 +155,17 @@ test('overview counts all local containers and identifies old samples', () => {
   ctx.snapshot.outdated = true
   ctx.renderGuest()
   assert.match(ctx['#guest-note'], /上次采集/)
+})
+
+test('storage warning differentiates missing, empty and low volumes', () => {
+  const ctx = { transfers: { sizeLabel: (n) => n + ' B' } }
+  vm.runInNewContext(block('function archiveSummary(', 'function renderStorage('), ctx)
+  assert.equal(ctx.spaceState(undefined, 10), 'unknown')
+  assert.equal(ctx.spaceState({ total: 1000, available: 10 }, 10), 'blocked')
+  assert.equal(ctx.spaceState({ total: 1000, available: 120 }, 10), 'low')
+  assert.equal(ctx.spaceState({ total: 1000, available: 200 }, 10), 'ok')
+  assert.equal(ctx.spaceText({ available: 0 }), '0 B')
+  assert.match(ctx.archiveSummary(null), /失败/)
+  assert.match(ctx.archiveSummary([]), /暂无/)
+  assert.match(ctx.archiveSummary([{ size: 10 }, { size: 20 }]), /2 份 · 30 B/)
 })

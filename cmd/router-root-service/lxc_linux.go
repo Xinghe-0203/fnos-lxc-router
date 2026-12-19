@@ -124,7 +124,7 @@ func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 			res.Error = err.Error()
 			return res
 		}
-		res.OK, res.Instances = true, items
+		res.OK, res.Instances, res.Storage = true, items, storageReport()
 	case "create":
 		if cmd.Instance == nil {
 			res.Error = "缺少容器配置"
@@ -174,8 +174,12 @@ func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 			return res
 		}
 		res.OK, res.Archives = true, items
-	case "snapshot-delete":
-		if err := deleteArchive(snapshotDir, cmd.Action); err != nil {
+	case "snapshot-delete", "export-delete":
+		dir := snapshotDir
+		if cmd.Op == "export-delete" {
+			dir = exportDir
+		}
+		if err := deleteArchive(dir, cmd.Action, cmd.SHA256); err != nil {
 			res.Error = err.Error()
 			return res
 		}
@@ -229,7 +233,14 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func runFixed(ctx context.Context, name string, args ...string) (string, error) {
+	return runFixedInput(ctx, nil, name, args...)
+}
+
+func runFixedInput(ctx context.Context, input *os.File, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if input != nil {
+		cmd.Stdin = input
+	}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	cmd.WaitDelay = 2 * time.Second
 	var out limitedBuffer
@@ -381,7 +392,8 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 		state, pid := lxcStatePID(ctx, id)
 		port, link := ovsPort(ctx, id)
 		items = append(items, lxcroot.InstanceView{
-			Config: spec, State: state, Connected: state == "running" && link == "up",
+			LimitsConfigured: limitsConfigured(filepath.Join(lxcStore, id), spec),
+			Config:           spec, State: state, Connected: state == "running" && link == "up",
 			Veth: vethName(id), OVSPort: port, OVSLink: link,
 			Addresses: lxcAddresses(ctx, id), PID: pid,
 		})
@@ -617,6 +629,10 @@ func extractRootFS(ctx context.Context, f *os.File, dest string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	count := 0
+	budget, err := spaceBudget(dest)
+	if err != nil {
+		return err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -629,6 +645,10 @@ func extractRootFS(ctx context.Context, f *os.File, dest string) error {
 			return errors.New("rootfs 归档损坏")
 		}
 		count++
+		if h.Size < 0 || h.Size > budget-4096 {
+			return errors.New("rootfs 解压空间不足，需保留 1 GiB")
+		}
+		budget -= h.Size + 4096
 		if count > 65536 {
 			return errors.New("rootfs 条目过多")
 		}
@@ -1121,6 +1141,7 @@ lxc.net.0.hwaddr = %s
 lxc.net.0.flags = up
 lxc.net.0.veth.pair = %s
 `, spec.ID, filepath.Join(final, "rootfs"), filepath.Join(final, "console.log"), spec.MAC, veth)
+	cfg.WriteString(resourceDirectives(spec))
 	if net.AddressMode == "static" {
 		fmt.Fprintf(&cfg, "lxc.net.0.ipv4.address = %s\nlxc.net.0.ipv4.gateway = %s\n", net.Address, net.Gateway)
 	}

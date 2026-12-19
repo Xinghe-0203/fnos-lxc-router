@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 
-	"fnos-router/internal/downloads"
 	"fnos-router/internal/lxcroot"
 )
 
@@ -158,35 +157,39 @@ func (s *Server) lxcArchiveFile(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+name+"\"")
-	w.Header().Set("Content-Length", strconvItoa(info.Size()))
-	_, _ = io.Copy(w, f)
+	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
-func strconvItoa(v int64) string {
-	return strings.TrimSpace(strings.Replace(strings.TrimSpace(jsonNumber(v)), "\n", "", -1))
-}
-
-func jsonNumber(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func (s *Server) lxcSnapshotDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) lxcArchiveDelete(w http.ResponseWriter, r *http.Request) {
 	if !s.lxcArchiveAllowed(w) {
 		return
 	}
 	var body struct {
 		Snapshot string `json:"snapshot"`
+		Export   string `json:"export"`
+		SHA256   string `json:"sha256"`
 	}
-	if err := decode(w, r, &body); err != nil || !archiveNameRE.MatchString(body.Snapshot) {
-		failure(w, 400, "请指定有效的快照名称")
+	backup := r.URL.Path == "/api/v1/lxc/exports/delete"
+	if decode(w, r, &body) != nil || r.URL.RawQuery != "" || !validArchiveDelete(backup, body.Export, body.Snapshot, body.SHA256) {
+		failure(w, 400, "请核对归档类型、文件名与 SHA-256")
 		return
 	}
-	if err := (lxcroot.Client{}).LXCDeleteSnapshot(r.Context(), body.Snapshot); err != nil {
+	name := body.Snapshot
+	if backup {
+		name = body.Export
+	}
+	if err := (lxcroot.Client{}).LXCDeleteArchive(r.Context(), name, body.SHA256, backup); err != nil {
 		failure(w, 409, err.Error())
 		return
 	}
 	jsonOut(w, 200, map[string]any{"ok": true})
+}
+
+func validArchiveDelete(backup bool, export, snapshot, sum string) bool {
+	if backup {
+		return snapshot == "" && archiveNameRE.MatchString(export) && sha256RE.MatchString(sum)
+	}
+	return export == "" && archiveNameRE.MatchString(snapshot) && (sum == "" || sha256RE.MatchString(sum))
 }
 
 // lxcImport stores an uploaded container archive and restores it as a new
@@ -211,6 +214,16 @@ func (s *Server) lxcImport(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, "无法准备导入目录")
 		return
 	}
+	c := lxcroot.DiskCapacity(dir)
+	if c == nil || c.Available <= lxcroot.ReserveBytes {
+		failure(w, http.StatusInsufficientStorage, "应用数据盘空间不足或无法读取，请核实容量")
+		return
+	}
+	limit := min(lxcroot.MaxArchiveBytes, c.Available-lxcroot.ReserveBytes)
+	if r.ContentLength > limit {
+		failure(w, http.StatusRequestEntityTooLarge, "归档超过 4 GiB 或应用数据盘可用额度")
+		return
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		failure(w, 503, "无法生成导入文件名")
@@ -223,7 +236,7 @@ func (s *Server) lxcImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(f, hash), http.MaxBytesReader(w, r.Body, 4<<30))
+	written, copyErr := io.Copy(io.MultiWriter(f, hash), http.MaxBytesReader(w, r.Body, limit))
 	closeErr := f.Close()
 	if copyErr != nil || closeErr != nil || written == 0 {
 		os.Remove(path)
@@ -236,6 +249,7 @@ func (s *Server) lxcImport(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "上传文件的 SHA-256 与提供的摘要不符")
 		return
 	}
+	opts.SHA256 = sum
 	spec, err := (lxcroot.Client{}).LXCImport(r.Context(), path, opts)
 	if err != nil {
 		failure(w, 409, err.Error())
@@ -243,5 +257,3 @@ func (s *Server) lxcImport(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, map[string]any{"imported": true, "sha256": sum, "bytes": written, "config": spec})
 }
-
-var _ = downloads.Artifact{}
