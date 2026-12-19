@@ -11,8 +11,15 @@ const (
 	importFlags = "  --force-local\n  --project string\n  --copy\n  -s, --storage string\n  -c, --config array\n  -d, --device array\n"
 )
 
+func capabilityExtensions() []string {
+	return []string{
+		"container_backup", "backup_compression_algorithm", "dependent", "nic_attached_connected",
+		"container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy",
+	}
+}
+
 func capabilities() Capabilities {
-	return Detect([]string{"container_backup", "backup_compression_algorithm", "dependent", "backup_override_config", "backup_import_copy", "nic_attached_connected"}, exportFlags, importFlags)
+	return Detect(capabilityExtensions(), exportFlags, importFlags)
 }
 
 func source() Source {
@@ -50,8 +57,22 @@ func TestNativeIncusRoundTripPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(to.Argv, []string{"incus", "--force-local", "--project", "fnos-router", "import", "-", "router-new", "--copy", "--storage", "nas", "--config", "boot.autostart=false", "--device", "eth0,parent=ovs-2", "--device", "eth0,connected=false", "--device", "eth0,hwaddr=", "--device", "eth0,ipv4.address=", "--device", "eth0,ipv6.address="}) {
+	if !slices.Equal(to.Argv, []string{"incus", "--force-local", "--project", "fnos-router", "import", "-", "router-new", "--copy", "--storage", "nas", "--config", "boot.autostart=false", "--device", "eth0,parent=ovs-2", "--device", "eth0,attached=false", "--device", "eth0,connected=false", "--device", "eth0,hwaddr=", "--device", "eth0,ipv4.address=", "--device", "eth0,ipv6.address="}) {
 		t.Fatal("expected offline copy, not activation", to.Argv)
+	}
+}
+
+func TestImportOverrideGates(t *testing.T) {
+	if full := capabilities(); !full.ImportCopy || !full.Export {
+		t.Fatal(full)
+	}
+	for _, missing := range []string{"container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy"} {
+		t.Run(missing, func(t *testing.T) {
+			exts := slices.DeleteFunc(capabilityExtensions(), func(s string) bool { return s == missing })
+			if got := Detect(exts, exportFlags, importFlags); got.ImportCopy || !got.Export {
+				t.Fatal(got)
+			}
+		})
 	}
 }
 
@@ -60,7 +81,7 @@ func TestLegacyCapabilityGates(t *testing.T) {
 	if noAPI.Export || noAPI.ImportCopy || noAPI.Dependent {
 		t.Fatal(noAPI)
 	}
-	noFlags := Detect([]string{"container_backup", "backup_compression_algorithm", "dependent", "backup_override_config", "backup_import_copy", "nic_attached_connected"}, "", "")
+	noFlags := Detect(capabilityExtensions(), "", "")
 	if noFlags.Export || noFlags.ImportCopy || noFlags.Dependent {
 		t.Fatal(noFlags)
 	}
@@ -187,5 +208,48 @@ func TestImportRequiresDisconnectedNIC(t *testing.T) {
 	caps.NICDisconnect = false
 	if _, err := PlanImport(p.Metadata, target(), caps); err == nil {
 		t.Fatal("unsafe fallback on older Incus")
+	}
+}
+
+func TestCapturedRequirementsFollowDetector(t *testing.T) {
+	// Give the detector complete export help solely to isolate the two
+	// static dimensions. The operator tool never fabricates export evidence.
+	all := capabilityExtensions()
+	long := []string{"--force-local", "--project", "--config", "--device", "--storage", "--copy"}
+	for _, m := range []Metadata{{}, {NIC: "eth0"}, {Volumes: []string{"pool/data"}}, {NIC: "eth0", Volumes: []string{"pool/data"}}} {
+		requiredAPI, requiredFlags := m.CaptureRequirements()
+		if len(requiredAPI) == 0 || !slices.Equal(long, requiredFlags) {
+			t.Fatal("unexpected flag contract")
+		}
+		for mask := 0; mask < 1<<len(all); mask++ {
+			var ext []string
+			for i, name := range all {
+				if mask&(1<<i) != 0 {
+					ext = append(ext, name)
+				}
+			}
+			c := Detect(ext, exportFlags, importFlags)
+			want := c.Export && c.ImportCopy && (m.NIC == "" || c.NICDisconnect) && (len(m.Volumes) == 0 || c.Dependent)
+			got := !slices.ContainsFunc(requiredAPI, func(s string) bool { return !slices.Contains(ext, s) })
+			if got != want {
+				t.Fatalf("server policy drift at mask %d", mask)
+			}
+		}
+		for mask := 0; mask < 1<<len(long); mask++ {
+			var names []string
+			for i, name := range long {
+				if mask&(1<<i) != 0 {
+					names = append(names, name)
+				}
+			}
+			c := Detect(all, exportFlags, strings.Join(names, "\n"))
+			if c.ImportCopy != slices.Equal(names, requiredFlags) {
+				t.Fatalf("import policy drift at mask %d", mask)
+			}
+		}
+		requiredAPI[0], requiredFlags[0] = "changed", "--changed"
+		if !capabilities().ImportCopy {
+			t.Fatal("report modified the detector")
+		}
 	}
 }

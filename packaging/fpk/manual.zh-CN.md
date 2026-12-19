@@ -1,0 +1,95 @@
+# 手动管理员包：飞牛网关访问与本机受限检查
+
+**适用对象：**在隔离环境自行验证、手动安装的 fnOS x86_64 管理员。它请求 root 权限，不适用于普通应用商店上架。没有独立的管理 TCP 端口，但只要飞牛管理页能从外部访问，网关仍可能对外可达。**“不额外开端口”不等于“只有本机能访问”。**
+
+[飞牛应用模型](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/package-model.md)列出了包账户、脚本运行账户、生命周期与统一网关约定；[安全审查清单](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/security-review.md)要求控制特权范围。它们不是对任一具体系统版本可用性或安全性的承诺。构建成功也不代表应用中心会接受、保留额外文件并按预期分配权限。
+
+## 安装后谁在做什么
+
+| 组件 | 身份与入口 | 能做什么 |
+| --- | --- | --- |
+| 外层 `cmd/main`、`cmd/router-root-ctl` | fnOS 生命周期钩子，root，**不监听** | 验证安装身份、确认词、程序摘要及私有记录；调用降权启动器并管理观察器 |
+| `app/server/router-manager` | 独立包账户 `fnos-router`，`TRIM_APPDEST/app.sock`，0600 | 飞牛统一网关 `/app/fnos-router`；仅校验管理员身份，无需管理密钥 |
+| 外层 `cmd/router-root-service` | root，本机 Unix 消息套接字 `/run/fnos-router/control.sock`，0660，父目录 0710 | 只执行固定动作：程序与存储布局检查、OVS 网桥与端口只读信息、LXC 容器创建/启停/删除/诊断、系统盘转 rootfs、来宾软件包安装、容器归档与恢复。不接受任意命令、任意路径或网络配置 |
+| `app/server/operator-kit.tar` | 数据文件，不可直接执行 | 同版本的八件独立工具。生命周期脚本不会在宿主自动解开、授权或执行 |
+
+管理器启动前以 `setpriv` 切换到指定非零 UID、GID，清空附加组和能力，并禁止再次取得新特权。先由包用户核对管理器文件，再由观察器核验运行中的内核进程映像、凭据与出生时间。网关、应用数据和包用户持有的 PID 不赋予 root 操作权限。root 不会向网页或包用户给出的 PID 发信号。
+
+**飞牛账户与卷权限适配。** 飞牛包账户通常以共享的 `AppUsers` 作为主组，应用专属组作为附加组；`TRIM_UID`/`TRIM_GID` 分别对应用户和应用组。程序按“用户 UID 匹配、专属组 GID 匹配且用户属于该组”核验，不要求账户主组等于应用组。飞牛应用卷的 ACL mask 可能让 root:root 的安装文件显示为 `0775`，因此管理器文件校验允许无 setuid/setgid/sticky、无其他用户写、所有者可执行的 root:root 单链接常规文件，并用固定 SHA-256 绑定实际运行映像；`/var/apps` 与 `/var/lib` 下的特权路径仍要求精确 `0755`/`0700`。安装或更新前飞牛可能把已有数据文件重置为 root 所有及 `0700`；控制器在受验数据路径内仅修复 root 所有的条目（目录 `0700`、常规文件 `0600`），拒绝符号链接、硬链接、特殊文件和外来属主，恢复后再交给包账户启动。旧版留下的非规范记录仍按原规则拒绝，不能靠重装绕过。
+
+**范围限制：**本包可以让容器真正启动、接入所选 OVS 网桥并获得独立地址，但这不等于转发、分流或 OpenClash 核心已验证。root 服务只执行固定动作，不接收任意命令、任意路径或网络配置；它也不替代 iStoreOS 镜像、OpenClash 插件与核心的可信来源核验。依赖、密钥、根盘、订阅和个人数据均不随包嵌入。涉及真实家庭网络的分流与回退仍需另行验证。
+
+## 本机 LXC 与 OVS 功能（手动管理员包）
+
+本机 root 服务与控制器在安装／启动时执行以下固定功能，不接收网页传入的命令、路径或 URL：
+
+- **补齐运行依赖。** 缺少 `lxc-start`/`lxc-stop`/`lxc-info`/`lxc-attach` 时，通过系统 apt 源安装 `lxc`、`lxc-templates`、`uidmap`；缺少 `ovs-vsctl` 时安装 `openvswitch-switch`。安装后关闭依赖包自带的 `lxc-net`/`lxcbr0` 默认网桥与 DHCP，避免改动 NAS 现有网络。需要首次安装时有可用的 Debian apt 源与网络；已有依赖时跳过网络。
+- **读取 OVS 网桥。** 包账户读取 OVSDB 失败时，管理器通过 `/run/fnos-router/control.sock` 请求 root 服务执行固定参数的 `ovs-vsctl ... list-br`；网桥列表和链路状态会显示在面板「地址规划」与「概览」中。
+- **管理 LXC 容器。** 面板可通过 root 服务在 `/var/lib/fnos-router-lxc/instances` 下创建、列出、启动、停止、删除和诊断 LXC 容器；只接受已在「依赖」中缓存并通过固定摘要校验的 rootfs（OpenWrt 25.12.6 x86-64、自备 rootfs）或系统盘镜像（iStoreOS 25.12.6 / 24.10.8、自备镜像）。创建时写入独立 MAC、静态/DHCP 客户端网络配置，启动时由容器 hook 将 veth 接入所选 OVS 网桥，停止时自动移除该端口，不使用 Linux 网桥或宿主机 DHCP 服务。容器存储不在 `/var/lib/<应用名>` 下，飞牛卸载应用不会清除容器。
+- **内核模块与检查。** 启动时尝试加载所需的 `veth`、`nf_tables`、`nft_*` 模块，并创建 `/var/lib/fnos-router-lxc` 私有存储布局；概览的 LXC/OVS/TUN 与防火墙能力检查会结合当前内核配置和模块加载状态显示。模块加载不等于来宾已运行或流量已验证。
+- **来宾启动补齐。** 官方 OpenWrt 25.12.6 容器 rootfs 缺少 `/etc/init.d/rcS` 与可用的 ubus 引导，且 procd 在容器内以 `0077` umask 运行，会导致 ubusd/netifd/dnsmasq 全部起不来、网卡始终 DOWN。创建容器时会在来宾 rootfs 内写入三个小文件：`/etc/init.d/rcS`（按 `rc.d` 顺序启动脚本）、`/etc/fnos-router-init`（`umask 022` 后交回 `/sbin/init`）、`/etc/fnos-router-boot`（不阻塞启动的后台引导：确保 ubusd、等待 procd 发布 `service` 对象后执行 `rcS`）。同时在 LXC 配置中固定 `lxc.init.cmd`、`lxc.hook.start`、控制台日志与静态 IPv4/网关，使容器启动后即具备 netifd、DNS、LuCI 与 SSH。
+- **iStoreOS 整盘镜像转容器 rootfs。** 官方只发布 Legacy BIOS 整盘镜像（`istoreos-25.12.6-2026112721-x86-64-squashfs-combined.img.gz`，摘要 `da562d90…32f`），没有容器 rootfs。创建容器时若选择已缓存的系统盘镜像，root 服务会重新校验大小与 SHA-256，定位 MBR 中的 squashfs 根分区，解压为 rootfs 并按「镜像编号 + 摘要」缓存（`/var/lib/fnos-router-lxc/rootfs`），后续创建直接复用。依赖的 `squashfs-tools` 会在缺失时随 LXC 一起通过 apt 安装。转换后的 rootfs 没有镜像里的 overlay 分区，容器根目录直接可写，不能用 sysupgrade 升级；升级请重新下载新镜像再创建容器。
+- **来宾网络配置强制生效。** iStoreOS 首次启动会用自带生成配置覆盖 `/etc/config/network`（br-lan + DHCP）。创建时除写入 `/etc/config/network`、`/etc/config/dhcp` 外，还会在 `/etc/fnos-router-network`、`/etc/fnos-router-dhcp` 保留副本；引导脚本在 rc.d 启动完成后重新套用并重启网络服务，启动判定要求容器确实使用规划的静态地址。
+- **安装 OpenClash 到容器。** 面板「安装 OpenClash」把已校验的 IPK/APK 送入容器，由来宾自己的 opkg/apk 安装并解析依赖（25 系列用 APK，24 系列用 IPK，格式不匹配会直接拒绝），安装后回读已装包名确认。本版固定 OpenClash v0.48.002。
+- **备份、快照与迁移。** 停止状态下可「导出备份」（tar.gz，含 rootfs、配置与实例记录，附大小与 SHA-256，可在「迁移」页下载）或「创建快照」（本机保存，可列表、恢复、删除）。「导入备份」会把上传的归档恢复为**新容器**（新 ID、新 MAC，可用 `X-Fnos-Import` 覆盖名称/网桥/地址），地址冲突时拒绝并说明。归档目录 `/var/lib/fnos-router-lxc-archives` 由 root 只读持有，容器存储 `/var/lib/fnos-router-lxc/instances` 不会被飞牛卸载应用时清除。
+- **启动就绪判定。** 启动操作会等待来宾真正完成引导：root 服务在启动前删除上一轮的 `/etc/fnos-boot.log`，只有当容器运行、OVS 端口链路为 up、容器获得 IPv4、宿主可 ping 通容器且引导记录出现 `rcS finished` 时才返回成功；超时则返回具体未就绪原因（容器仍保留运行，便于继续诊断）。
+- **地址冲突与网络诊断。** 创建静态地址容器前会检查本机地址、所选网桥上的完整 ARP 表项和其他受管容器，冲突时直接拒绝并说明原因。面板「网络诊断」通过 root 服务只读返回：容器状态与 PID、宿主 veth 状态、OVS 端口号与链路、容器实际地址、宿主→容器与容器→网关的连通性，以及具体问题列表；启动未就绪时同样返回这些原因。
+- **面板刷新。** 自动刷新默认开启（约 30 秒），刷新失败时保留上次核实的数据并显示提示，不再整页替换为「待刷新」或禁用全部按钮。
+- **24.10.8 Ruby 依赖组已从面板移除。** 该组固定的 IPK 摘要与上游当前文件不一致，且本包只支持 OpenWrt 25.12.6 rootfs（APK），继续显示只会产生必然失败的下载任务。
+- **停止与卸载。** 应用中心停止、升级或卸载本应用前，控制器会先停止由本应用创建的全部 LXC 容器，并核对容器已停止；容器停止时其 OVS 端口由 post-stop hook 移除，避免管理面板关闭后旁路由继续转发。
+- **范围。** 该包仍为本地未签名包，不提供 OpenClash 与 iStoreOS 的发布者签名核验、独立审批签名或生产验收结论；容器生命周期、OVS 接入、来宾插件安装与容器备份/恢复已可直接在面板操作，涉及真实家庭网络分流前请自行在隔离网段核对。
+
+## 1.0.0 归档权限
+
+服务启动时核对归档根目录、exports 和 snapshots，目录收紧为 root 与专属组的 0710，匹配命名规则的常规归档文件收紧为 0640。发现异常所有者、符号链接、多重硬链接或组及其他用户可写时会拒绝启动。先检查控制器日志与文件来源，保留现场，不要递归放宽权限。列表摘要按文件身份、大小和修改及状态变化时间缓存，重启后首次列出大量备份可能较慢。
+
+## 本机实测记录（开发机，非生产验收）
+
+以下是在一台 fnOS x86_64 NAS 上使用 0.1.8 手动管理员包实测的结果，仅说明该包在该机可用，不代表生产验收或签名放行：
+
+| 项目 | 观察 |
+| --- | --- |
+| 依赖补齐 | 卸载 LXC 后重新安装本包，自动通过 apt 装回 `lxc`、`lxc-templates`、`uidmap` 与 `squashfs-tools`，并关闭 `lxc-net`/`lxcbr0` |
+| OVS 只读信息 | `GET /api/v1/ovs/bridges` 返回网桥状态、MAC、地址与各端口 ofport/链路；内部端口 `operState=unknown` 但 `adminUp` 且有载波时判为可用 |
+| iStoreOS 转换 | `istoreos-x86-64`（25.12.6-2026112721）转换为 723 MB rootfs，创建后 33 秒完成引导 |
+| 来宾网络 | 强制套用规划配置后 `eth0=192.168.2.252/16`、`proto static`；宿主↔容器与容器→网关均连通；DHCP/RA 监听为 0 |
+| OpenClash | 由来宾 `apk` 安装 12 个包并回读到 `luci-app-openclash` |
+| 备份与迁移 | 导出 306 MB → 下载 → 导入为新容器（新 ID、新 MAC、新地址）→ 启动成功且 OpenClash 随 rootfs 迁移 |
+| 冲突拦截 | 使用网内已占用的 `192.168.1.2` 创建时被拒绝并说明原因 |
+
+## 离线构建与交接
+
+从经审查的源码树开始，按[普通包构建说明](README.md#本地构建)准备 Go、GNU tar、其他本地工具及同一版本的管理器。使用非 root 构建账户。以下命令只选择明确标名的手动模式，不改变默认构建：
+
+```sh
+MANAGER=packaging/fpk/.work/router-manager
+go test -race -count=1 ./packaging/fpk ./cmd/router-root-service ./internal/lxcroot
+python3 -IB packaging/fpk/test_manual_profile.py
+bash packaging/fpk/build-manual.sh "$MANAGER" --check-offline
+bash packaging/fpk/build-manual.sh "$MANAGER" --prepare-signer
+```
+
+- `--check-offline`：对标准包运行非特权离线检查，再重编外层命令，检查手动包结构、脚本语法和拒绝非 root 调用。不会运行 root 进程、创建真实监听器或改动网络。Go 用例会在临时目录执行普通账户的配置、停止及拒绝流程，模拟双进程状态转换；不能代替实机验收。
+- `--prepare-signer`：生成权限 0600、规范化的 `fnos-router-manual-signer-input.*.tar`。记录 Git 根树、工具链、交接文件及构建输出中管理器、控制器、观察器的 SHA-256。由审核人在独立可信环境从同一源码重编，对照交接文件及三项程序摘要。只有符合审查记录的交接材料才能交给有权签名的人。私钥不进入仓库或构建目录。
+- 仅在本机构建调试包时使用 `bash packaging/fpk/build-manual.sh "$MANAGER" --build-unsigned`。它固定校验官方 fnpack 1.3.4 Linux amd64，产物为 `packaging/fpk/dist/fnos-router-<版本>-x86-manual-unsigned.fpk` 和独立摘要记录。**不能把 `--nosign` 产物当作正式包分发或发布。**
+
+正式交接按[签名流程](README.md#签名前交接不生成安装包)办理，但必须使用本页的**手动包交接 tar** 和下列专用对照命令。审核时在可信源码树上以普通用户运行，填入此前独立记录的绝对路径和小写十六进制摘要；不能从待检查包自身反推批准值：
+
+```sh
+python3 -IB packaging/fpk/compare_manual.py "$HANDOFF_TAR" "$RETURNED_FPK" \
+  --handoff-sha256 "$TAR_SHA" --package-sha256 "$FPK_SHA" \
+  --manager-sha256 "$MANAGER_SHA" --controller-sha256 "$CONTROLLER_SHA" \
+  --service-sha256 "$SERVICE_SHA" --certificate-sha256 "$CERT_FILE_SHA"
+```
+
+最后一项为批准使用的**公开证书文件原始字节**摘要，不是证书指纹。仅比对本地调试包时，把最后一项及其值换成单独的 `--local-unsigned`。两种模式不混用。对照读取受限的归档成员，核对外层程序、钩子与权限、内层管理器、资源和工具包，不执行候选文件。结果 `manual_payload_match_only` 或 `local_unsigned_match_only` 只说明字节对应，不验证签名、证书状态、安装成功或放行条件。
+
+## 交给隔离飞牛测试机的核对顺序
+
+1. **事先核准。** 先由管理员确认包来源、签名、测试机、独立管理通路和备份。不要在运行生产业务的 NAS 上首次测试。手动包和普通包的应用 ID 均为 `fnos-router`，不并装，不支持覆盖普通包来获取 root。新装需从安装向导明确确认 `LOCAL-ROOT-<版本>`。确认词是操作提示，不是认证密钥。
+2. **先核实宿主。** 确认应用中心能保留外层 `/var/apps/fnos-router/cmd` 的两个 ELF，并在执行任何特权脚本前保护整个目录和各级祖先。要求 root 所有且非组/其他可写，特权程序为 0755 的 root:root 单链接常规文件。生命周期脚本须以真实 root 身份执行；`TRIM_UID/GID` 则必须是独立、非零的包账户标识，不能与 `TRIM_RUN_UID/GID` 混淆。静态控制器需要本机账户和组记录可见；仅通过外部账户服务提供时可能不能识别。另需检查 `/usr/bin/setpriv`、Bash、curl、flock、procfs 和本机命名空间。
+3. **确认数据及网关权限。** 包账户须能在自己的数据目录保存私有记录，并在目标目录建立 `app.sock`。若不可写、框架不允许 root 配置、账户缺失或系统不保留外层程序，停止测试，记录版本与错误。不要递归改属主、开放权限、把观察器挪入可写目录或改用 TCP。
+4. **核对启动。** 先检查包账户管理器，再检查观察器。核实管理器四组身份、无附加组、能力清空、禁止新增权限；观察器仅有上述 Unix 入口。验证无管理员身份的请求被拒绝、管理员经网关直接访问且无需管理密钥，记录三个检查项及不可用时的提示。核对未新增管理 TCP 监听、默认路由及 OVS 状态未改变。不要把口令、管理密钥、令牌或订阅写入报告。
+5. **核对停止、重启与维护。** 包用户启动器先核对管理器本轮正常停止回执。观察器随已绑定进程离开而退出；控制器同时要求对应进程退出、本轮私有记录为完整的 `ready` / `stopped` 两行、文件锁释放、套接字消失。维护前另行确认来宾状态与独立备份。升级需按向导完成备份、本版本更新和本机权限确认；卸载需本版本独立确认。没有回执或身份变化时不得继续更新和卸载。
+
+控制器仅在显式新装时建立 `/var/lib/fnos-router/service`（root:root，0700），保存 0600 的登记记录与本轮状态。此处不存管理密钥。卸载后保留已退出标记；`/run/fnos-router` 可能保留空目录。若发生异常中断、状态为 `launching`、重装时组号发生改变或仍有旧套接字，保留现场，先由独立管理员核实两进程及目录归属。若记录是 `drained`，只允许显式停止并重新核对双层回执后再完成清理；证据缺失时继续拒绝。不要手动伪造回执、清锁、强制终止或递归删除目录来绕过检查。

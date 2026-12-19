@@ -45,7 +45,7 @@ func (h *fakeHost) run(ctx context.Context, bin string, a ...string) (string, er
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if bin == "ovs-vsctl" && strings.Join(a, " ") == "--timeout=4 --real list-br" {
+	if bin == "ovs-vsctl" && slices.Equal(a, []string{"--timeout=4", "--dry-run", "--no-wait", "--real", "list-br"}) {
 		return h.bridges, nil
 	}
 	if bin != "virsh" || len(a) < 3 || a[0] != "--connect" || a[1] != "qemu:///system" {
@@ -130,6 +130,21 @@ func (h *fakeHost) run(ctx context.Context, bin string, a ...string) (string, er
 	}
 	h.t.Fatalf("unexpected command %q", a)
 	return "", errors.New("unexpected command")
+}
+
+func TestBridgeQueryDoesNotRetryWithoutDryRun(t *testing.T) {
+	m, _, _ := fixture(t)
+	calls := 0
+	m.run = func(_ context.Context, bin string, args ...string) (string, error) {
+		calls++
+		if bin != "ovs-vsctl" || !slices.Equal(args, []string{"--timeout=4", "--dry-run", "--no-wait", "--real", "list-br"}) {
+			t.Fatalf("unexpected query: %q %q", bin, args)
+		}
+		return "ovs-lan\n", errors.New("unsupported option")
+	}
+	if names, err := m.Bridges(context.Background()); calls != 1 || err == nil || len(names) != 0 {
+		t.Fatalf("calls=%d names=%v err=%v", calls, names, err)
+	}
 }
 
 func TestDisconnectedLifecycle(t *testing.T) {

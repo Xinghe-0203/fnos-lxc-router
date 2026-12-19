@@ -1,7 +1,7 @@
 {
   ".url": {
     "fnos-router.Application": {
-      "title": "旁路由管理器",
+      "title": "飞牛旁路由管理器",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",

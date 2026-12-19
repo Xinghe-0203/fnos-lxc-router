@@ -3,16 +3,31 @@
 set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-control_key=${wizard_control_key:-}
 unset wizard_control_key TRIM_API_TOKEN
 
 fail() {
+    local log=${TRIM_TEMP_LOGFILE:-} root
     echo "$1" >&2
-    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then
-        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    # The framework's optional diagnostic must not overwrite a credential,
+    # receipt or backup. Keep stderr if the path is unsafe or already used.
+    if [[ $log == /* && ! -L $log && -n ${TRIM_PKGVAR:-} ]] &&
+        root=$(readlink -e -- "$TRIM_PKGVAR") && log=$(readlink -m -- "$log") &&
+        [[ -d $root && $root != / && $log != "$root" && $log != "$root/"* ]]; then
+        if [[ ! -e $log ]]; then
+            (set -C; echo "$1" > "$log") || :
+        elif [[ -f $log && ! -s $log && $(stat -c %h -- "$log") == 1 ]]; then
+            echo "$1" >> "$log" || :
+        fi
     fi
     exit 1
 }
+
+# Rejected wizard actions never acquire the lifecycle lock or stop a service.
+case "${1:-}" in
+    reject-operation) fail '无法确认本次更新或卸载的操作类型，已拒绝调用停机流程。请核对应用中心状态。' ;;
+    reject-upgrade) fail '请先备份并验证应用数据，在更新向导确认后再更新。' ;;
+    reject-uninstall) fail '请先关闭来宾系统并将备份保存在应用目录外，确认后再卸载。' ;;
+esac
 
 # fnOS supplies either /var/apps-style links or physical per-volume directories.
 [[ ${TRIM_APPNAME:-fnos-router} == fnos-router && $EUID != 0 ]] ||
@@ -25,47 +40,105 @@ data=$(readlink -e -- "${TRIM_PKGVAR:-}") || fail '数据目录不可用。'
     fail '目录与旁路由管理器不匹配，已拒绝操作。'
 bin="$dest/server/router-manager"
 sock="$dest/app.sock"
-key="$data/management.key"
 state="$data/.manager"
-[[ ! -L $state ]] && mkdir -p -m 700 "$state" && [[ -O $state ]] ||
-    fail '运行目录归属异常。'
-chmod 700 "$state"
+require_install() {
+    [[ ${1:-} == setup && ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
+        fail '缺少启停记录或无法确认独立安装。请保留原安装，核验旧版停机状态和独立备份。'
+}
+first=false
+if [[ ! -e $state && ! -L $state ]]; then
+    # Only a positively identified standalone install can create a new record.
+    require_install "${1:-}"
+    # A failed directory read must never look like an empty first install.
+    # Count bytes, not names: even a single newline-only entry must block setup.
+    bytes=$(set -o pipefail; ls -1AU -- "$data" 2>/dev/null | wc -c) &&
+        [[ $bytes == 0 ]] &&
+        mkdir -m 700 -- "$state" || fail '无法确认数据目录为空或创建启停记录。请保留现场，核对数据与权限。'
+    first=true
+fi
+[[ -d $state && ! -L $state && -O $state && $(stat -c %a "$state") == 700 ]] ||
+    fail '运行目录权限或归属异常。'
 pidfile="$state/pid"
 log="$state/manager.log"
-for file in "$state/lock" "$pidfile" "$log" "$sock" "$key"; do
-    [[ ! -L $file ]] || fail '拒绝操作符号链接。'
-done
-for file in "$state/lock" "$pidfile" "$log" "$key"; do
-    [[ ! -e $file || ( -f $file && -O $file && $(stat -c %h "$file") == 1 ) ]] ||
-        fail '运行文件的类型、归属或链接数异常。'
-done
+record="$state/lifecycle"
+ack="$state/stop.ack"
+private() {
+    [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %a:%h "$1") == 600:1 ]]
+}
+$first || private "$record" || fail '启停记录缺失或损坏。旧版须单独核实停机和备份，不自动更新。'
+[[ ! -L $state/lock ]] && { [[ ! -e $state/lock ]] || private "$state/lock"; } ||
+    fail '锁文件异常。'
 exec 9>>"$state/lock"
 flock -w 25 9 || fail '锁定管理器失败，请检查 util-linux 或稍后重试。'
+for file in "$pidfile" "$log" "$record" "$ack"; do
+    [[ ! -L $file ]] && { [[ ! -e $file ]] || private "$file"; } ||
+        fail '运行文件的类型、权限、归属或链接数异常。'
+done
+[[ ! -L $sock ]] || fail '拒绝操作符号链接。'
+
+# A short private record is replaced in one rename; never truncate a live lease.
+write_record() {
+    local tmp
+    tmp=$(mktemp "$state/.lifecycle.XXXXXXXX") &&
+        printf '%s\n' "$1" > "$tmp" && sync -d "$tmp" &&
+        mv -Tf -- "$tmp" "$record" && sync "$state" || fail '无法保存启停记录。'
+}
+read_record() {
+    local line
+    private "$1" && [[ $(stat -c %s "$1") -le 256 ]] &&
+        IFS= read -r line < "$1" && [[ $(stat -c %s "$1") == $(( ${#line} + 1 )) ]] ||
+        return 1
+    printf '%s' "$line"
+}
+$first && write_record fresh
+uuid='[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
+boot=$(</proc/sys/kernel/random/boot_id)
+[[ $boot =~ ^$uuid$ ]] || fail '无法确认本次系统启动。'
+
+load_record() {
+    local line
+    line=$(read_record "$record") || fail '启停记录缺失或损坏。旧版须单独核实停机和备份，不自动更新。'
+    if [[ $line == fresh ]]; then
+        [[ ! -e $pidfile && ! -e $ack && ! -e $sock && ! -e $log ]] ||
+            fail '首次启动状态不一致。'
+        phase=fresh
+        return
+    fi
+    read -r phase host run owner born nonce <<< "$line"
+    instance="$host $run $owner $born"
+    [[ $host =~ ^$uuid$ && $run =~ ^$uuid$ && $owner =~ ^[1-9][0-9]*$ &&
+       $owner != 1 && $born =~ ^[0-9]+$ ]] || fail '管理器运行标识损坏。'
+    case "$phase" in
+        launch) [[ $line == "launch $instance" ]] || fail '启动标识冲突。' ;;
+        active) [[ $line == "active $instance" && ! -e $ack ]] || fail '启动记录冲突。' ;;
+        stop) [[ $nonce =~ ^$uuid$ && $line == "stop $instance $nonce" ]] || fail '停机记录冲突。' ;;
+        *) fail '启停状态未知。' ;;
+    esac
+}
+load_record
 
 setup() {
-    [[ -n $control_key ]] || return 0
-    [[ $control_key =~ ^[a-zA-Z0-9_-]{32,128}$ ]] || fail '管理密钥格式不正确。'
-    if [[ -e $key ]]; then
-        [[ -f $key && -O $key && $(stat -c %a "$key") == 600 &&
-           $(<"$key") == "$control_key" ]] || fail '密钥已存在，不会覆盖。请留空以继续使用原密钥。'
-        return 0
+    # Admin-only app: no management key file is created or required. Remove a
+    # legacy key left by an older version without following links.
+    local legacy="$data/management.key"
+    if [[ -f $legacy && ! -L $legacy && ! -d $legacy ]]; then
+        unlink -- "$legacy" || :
     fi
-    (set -C; printf '%s\n' "$control_key" > "$key") || fail '无法写入管理密钥。'
+    return 0
 }
 
 # Store the Linux process start time as well as the pid; a recycled pid is not ours.
 birth() {
     local fields
-    IFS= read -r fields < "/proc/$1/stat" || return 1
+    IFS= read -r fields 2>/dev/null < "/proc/$1/stat" || return 1
     fields=${fields##*) }
     read -ra fields <<< "$fields"
     printf '%s' "${fields[19]:-}"
 }
 
 running() {
-    [[ -f $pidfile ]] && read -r pid stamp < "$pidfile" &&
-    [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 && $stamp =~ ^[0-9]+$ &&
-       /proc/$pid/exe -ef $bin && $(birth "$pid") == "$stamp" ]]
+    [[ ( $phase == active || $phase == launch ) && $host == "$boot" && $(read_record "$pidfile") == "$owner $born" &&
+       /proc/$owner/exe -ef $bin && $(birth "$owner") == "$born" ]]
 }
 
 # A request without the fnOS administrator header must be denied, even locally.
@@ -88,42 +161,108 @@ clean_stale() {
     [[ ! -f $pidfile ]] || unlink -- "$pidfile"
 }
 
-stop() {
-    if running; then
-        kill -TERM "$pid" || fail '停止管理器失败。'
-        for ((i=0; i<100; i++)); do
-            running || break
-            sleep 0.1
-        done
-        if running; then fail '管理器仍在运行，已中止操作。'; fi
+# Re-check identity independently of the pidfile after TERM. A missing pidfile
+# or an unlinked executable is not evidence that the process exited.
+same_process() {
+    local fields
+    [[ $host == "$boot" && -d /proc/$owner ]] || return 1
+    if ! IFS= read -r fields 2>/dev/null < "/proc/$owner/stat"; then
+        [[ ! -d /proc/$owner ]] || fail '无法核验管理器进程。'
+        return 1
     fi
+    fields=${fields##*) }
+    read -ra fields <<< "$fields"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || fail '无法核验管理器启动时间。'
+    [[ ${fields[19]} == "$born" && ${fields[0]} != Z ]]
+}
+
+stop() {
+    if [[ $phase == fresh ]]; then return 0; fi
+    if [[ $phase == active || $phase == launch ]]; then
+        running || fail '未确认上次运行正常结束，请保留现场并检查日志和备份。'
+        nonce=$(</proc/sys/kernel/random/uuid)
+        [[ $nonce =~ ^$uuid$ ]] || fail '无法生成停机标识。'
+        write_record "stop $instance $nonce"
+        running && kill -TERM "$owner" || fail '停止管理器失败。'
+        phase=stop
+    fi
+    for ((i=0; i<100; i++)); do
+        same_process || break
+        sleep 0.1
+    done
+    if same_process; then fail '管理器仍在运行，已中止操作。'; fi
+    [[ $(read_record "$ack") == "ok $instance $nonce" ]] ||
+        fail '未取得本次正常停机回执。已保留记录，禁止替换或卸载。'
+    [[ ! -e $pidfile || $(read_record "$pidfile") == "$owner $born" ]] ||
+        fail '进程记录发生变化。'
     clean_stale
+    sync "$state" || fail '无法持久化停机记录。'
 }
 
 start() {
-    if running; then ready || fail '管理器运行中但未就绪，请检查日志。'; return; fi
+    if running; then
+        ready || fail '管理器运行中但未就绪，请检查日志。'
+        [[ $phase != launch ]] || write_record "active $instance"
+        return
+    fi
     [[ -f $bin && -x $bin && ! -L $bin && ! -L $dest/server ]] || fail '管理器不可执行。'
     command -v curl >/dev/null || fail '系统缺少 curl，无法验证统一网关服务。'
-    clean_stale
-    # Do not pass wizard inputs, fnOS API credentials or caller-specific environment.
-    env -i PATH="$PATH" LC_ALL=C HOME="$data" \
-        "$bin" --runtime lxc --socket "$sock" --gateway-prefix /app/fnos-router --data-dir "$data" \
-        9>&- </dev/null > "$log" 2>&1 &
-    pid=$!
-    stamp=$(birth "$pid") || fail '进程启动失败。'
-    printf '%s %s\n' "$pid" "$stamp" > "$pidfile"
-    local deadline=$((SECONDS + 10))
+    if [[ $phase == launch ]]; then
+        # Only a launcher-proven failure before Serve may retry. It is NOT a
+        # clean stop and cannot authorize an upgrade or uninstall.
+        if same_process; then fail '管理器正在启动。'; fi
+        [[ ! -e $sock && $(read_record "$pidfile") == "$owner $born" &&
+           $(read_record "$ack") == "unserved $instance" ]] ||
+            fail '无法确定上次启动是否接收过请求，请保留现场。'
+    else
+        stop
+    fi
+    setup
+    run=$(</proc/sys/kernel/random/uuid)
+    [[ $run =~ ^$uuid$ ]] || fail '无法生成启动标识。'
+    # The child keeps the lifecycle lock until exec. BASHPID and birth survive
+    # exec, so an interrupted parent cannot leave a serving but untracked daemon.
+    (
+        child=$BASHPID
+        stamp=$(birth "$child") || fail '进程启动失败。'
+        [[ $stamp =~ ^[0-9]+$ ]] || fail '进程启动标识异常。'
+        instance="$boot $run $child $stamp"
+        write_record "launch $instance"
+        [[ ! -e $ack ]] || unlink -- "$ack"
+        printf '%s %s\n' "$child" "$stamp" > "$pidfile"
+        exec env -i PATH="$PATH" LC_ALL=C HOME="$data" FNOS_MANAGER_INSTANCE="$instance" \
+            "$bin" --runtime lxc --socket "$sock" --gateway-prefix /app/fnos-router --data-dir "$data" \
+            9>&- </dev/null > "$log" 2>&1
+    ) &
+    local child=$! deadline=$((SECONDS + 10))
     while (( SECONDS < deadline )); do
-        if running && ready; then return 0; fi
-        kill -0 "$pid" 2>/dev/null || break
+        if [[ -f $pidfile ]]; then
+            load_record
+            if running && [[ $owner == "$child" ]] && ready; then
+                write_record "active $instance"
+                return 0
+            fi
+        fi
+        kill -0 "$child" 2>/dev/null || break
         sleep 0.1
     done
+    load_record
+    if [[ $phase == launch && $(read_record "$ack") == "unserved $instance" ]]; then
+        fail '管理器尚未提供服务。请检查 .manager/manager.log 并修复后重试启动。'
+    fi
     stop
     fail '管理器启动失败，请检查应用数据目录 .manager/manager.log。'
 }
 
 case "${1:-}" in
-    setup) setup ;;
+    setup)
+        # A previous blank or interrupted callback may have created fresh.
+        # It is not permission to change lifecycle state during an ambiguous operation.
+        if [[ $phase == fresh ]]; then require_install "$1"; fi
+        [[ $phase == fresh || $phase == stop ]] || fail '上次服务未确认正常停机，拒绝重新安装。'
+        stop
+        setup
+        ;;
     start) start ;;
     stop) stop ;;
     restart) stop; start ;;

@@ -1,0 +1,233 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"fnos-router/internal/lxcroot"
+)
+
+// The controller verifies both layers independently. The manager's own
+// launcher checks its boot, process birth and stop acknowledgement, but
+// nothing in its writable tree authorizes a privileged operation.
+type operations interface {
+	manager(string) (string, error)
+	containers() error
+	quiet() bool
+	launch(record) (record, error)
+	running(record) bool
+	drained(record) bool
+	save(record) error
+	release(record) error
+}
+
+func transition(c call, s record, h operations) error {
+	idle := record{identity: c.identity, Phase: "idle"}
+	switch c.action {
+	case "setup":
+		if c.previous != "" || (s.Phase != "" && s.Phase != "retired" && s != idle) || !h.quiet() {
+			return refused
+		}
+		if err := h.containers(); err != nil {
+			return refused
+		}
+		if _, err := h.manager("setup"); err != nil {
+			return refused
+		}
+		return h.save(idle)
+	case "upgrade_callback":
+		if s.Phase != "upgrade" || s.Version != c.previous || s.UID != c.UID || s.GID != c.GID ||
+			s.Dest != c.Dest || s.Data != c.Data || !h.quiet() {
+			return refused
+		}
+		return h.save(idle)
+	}
+	if s.identity != c.identity || s.Phase == "launching" || s.Phase == "retired" || s.Phase == "" {
+		return refused
+	}
+	// A failed receipt cleanup must not look idle to the next hook.
+	// Only an explicit stop may recheck both layers and retry cleanup.
+	if s.Phase == "drained" && c.action != "stop" {
+		return refused
+	}
+	if s.Phase == "upgrade" {
+		if (c.action == "stop" || c.action == "seal-upgrade") && h.quiet() {
+			return nil
+		}
+		return refused
+	}
+	if c.action == "status" || (c.action == "start" && s.Phase == "active") {
+		if s.Phase != "active" || !h.running(s) {
+			return refused
+		}
+		return nil
+	}
+	switch c.action {
+	case "stop", "restart", "seal-upgrade", "retire":
+		if err := h.containers(); err != nil {
+			return refused
+		}
+		if _, err := h.manager("stop"); err != nil {
+			return refused
+		}
+		if s.Phase == "active" || s.Phase == "drained" {
+			sealed := s
+			sealed.Phase = "drained"
+			if !h.drained(s) || !h.quiet() || h.save(sealed) != nil ||
+				h.release(s) != nil || h.save(idle) != nil {
+				return refused
+			}
+		}
+		if !h.quiet() {
+			return refused
+		}
+		switch c.action {
+		case "stop":
+			return nil
+		case "seal-upgrade":
+			idle.Phase = "upgrade"
+			return h.save(idle)
+		case "retire":
+			idle.Phase = "retired"
+			return h.save(idle)
+		}
+	case "start":
+	default:
+		return refused
+	}
+	if !h.quiet() {
+		return refused
+	}
+	if _, err := h.manager("start"); err != nil {
+		return refused
+	}
+	peer, err := h.manager("manager-pid")
+	// Persist the intent before spawning. A launcher crash, partial record
+	// or uncertain drain is never silently reset by an update or restart.
+	if err == nil && number(peer) && peer != "1" && h.save(record{identity: c.identity, Phase: "launching"}) == nil {
+		running, err := h.launch(record{identity: c.identity, Phase: "active", Peer: peer})
+		if err == nil && h.running(running) && h.save(running) == nil {
+			return nil
+		}
+	}
+	// Do not send a root signal to ANY manager-supplied process number.
+	// The bound service closes and unlinks its own socket on manager exit.
+	_, _ = h.manager("stop")
+	return refused
+}
+
+func (m machine) group() uint32 {
+	v, _ := strconv.ParseUint(m.GID, 10, 32)
+	return uint32(v)
+}
+
+func (m machine) quiet() bool {
+	return lxcroot.ProtectedRun() && (missing(lxcroot.Directory) || (lxcroot.DirectoryReady(m.group()) && missing(lxcroot.Socket)))
+}
+
+func processFile(pid int, leaf, expected string) bool {
+	a, e := os.Stat("/proc/" + strconv.Itoa(pid) + "/" + leaf)
+	b, f := os.Stat(expected)
+	return e == nil && f == nil && os.SameFile(a, b)
+}
+
+func stopped(pid int) bool {
+	dir := "/proc/" + strconv.Itoa(pid)
+	raw, err := os.ReadFile(dir + "/stat")
+	if err != nil {
+		return missing(dir)
+	}
+	i := strings.LastIndex(string(raw), ") ")
+	return i >= 0 && strings.HasPrefix(string(raw[i+2:]), "Z ")
+}
+
+func receipt(s record, want string, held bool) bool {
+	path := stateDir + "/" + s.Receipt
+	b, err := readPrivate(path, 32)
+	if err != nil || string(b) != want {
+		return false
+	}
+	f, e := os.Open(path)
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if held {
+		return e == syscall.EWOULDBLOCK
+	}
+	return e == nil
+}
+
+func (m machine) ready(s record) bool {
+	_, ok := lxcroot.Observe(m.group())
+	return ok && processFile(s.PID, "exe", binary) && processFile(s.PID, "fd/1", stateDir+"/"+s.Receipt) && receipt(s, "ready\n", true)
+}
+
+func (m machine) running(s record) bool {
+	pid, err := m.manager("manager-pid")
+	return err == nil && pid == s.Peer && m.ready(s)
+}
+
+func (m machine) serviceCommand(peer string) *exec.Cmd {
+	cmd := exec.Command(binary, "serve", m.UID, m.GID, peer, m.Manager)
+	cmd.Dir = "/"
+	cmd.Env = []string{safePath, "LC_ALL=C"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: 0, Gid: 0}}
+	return cmd
+}
+
+func (m machine) launch(s record) (record, error) {
+	f, err := os.CreateTemp(stateDir, "reply.")
+	if err != nil {
+		return record{}, refused
+	}
+	if !protected(f.Name(), 0600) || syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil || m.dir.Sync() != nil {
+		f.Close()
+		return record{}, refused
+	}
+	// The service inherits the lock via stdout, never a user-selected
+	// output path. Only a fresh file can bind its ready/stopped transcript.
+	cmd := m.serviceCommand(s.Peer)
+	cmd.Stdout = f
+	err = cmd.Start()
+	f.Close()
+	if err != nil {
+		return record{}, refused
+	}
+	defer cmd.Process.Release()
+	s.PID = cmd.Process.Pid
+	s.Receipt = filepath.Base(f.Name())
+	for i := 0; i < 100; i++ {
+		if m.ready(s) {
+			return s, nil
+		}
+		if stopped(s.PID) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return record{}, refused
+}
+
+func (m machine) drained(s record) bool {
+	for i := 0; i < 120; i++ {
+		if stopped(s.PID) {
+			return m.quiet() && receipt(s, "ready\nstopped\n", false)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+func (m machine) release(s record) error {
+	if !receipt(s, "ready\nstopped\n", false) || os.Remove(stateDir+"/"+s.Receipt) != nil || m.dir.Sync() != nil {
+		return refused
+	}
+	return nil
+}

@@ -1,0 +1,2 @@
+1234567890abcdef1234567890abcdef
+{"source":"native-lxc","action":"create","state":"stopped","identity":"724896cfbbf9ccfafef958c2aa88fbe41b17ca9212408aefa20d0eec43750f27","revision":2,"observedAtMs":1799999999950,"operatorRole":"root"}

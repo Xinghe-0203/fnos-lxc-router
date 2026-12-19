@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	istore24Pin        = "2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c"
 	MaxCompressedBytes = 512 << 20
 	MaxImageBytes      = 8 << 30
 	guestPackageLimit  = 32 << 20
@@ -62,7 +63,7 @@ func (a Artifact) limit() int64 {
 func releases() []Artifact {
 	const firmware = "https://fw.koolcenter.com/iStoreOS/x86_64/"
 	const openclash = "https://github.com/vernesong/OpenClash/releases/download/v0.48.002/"
-	return []Artifact{
+	base := []Artifact{
 		// https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums
 		// Upstream OpenWrt user space, not iStoreOS. The distribution's COPYING
 		// identifies GPL-2.0-only with additional component licenses possible.
@@ -77,17 +78,32 @@ func releases() []Artifact {
 		// https://fw.koolcenter.com/iStoreOS/x86_64/version.latest
 		{ID: "istoreos-24-x86-64", Name: "iStoreOS · Legacy BIOS", Kind: "image", Arch: "x86_64", Version: "24.10.8-2026073111", Format: "img.gz",
 			URL:    firmware + "istoreos-24.10.8-2026073111-x86-64-squashfs-combined.img.gz",
-			SHA256: "2ce609e2625f9ba67723ec29b0b509baa300c6b74f528596490d950909e09a9c", Size: 241428616},
+			SHA256: istore24Pin, Size: 241428616},
 		// https://api.github.com/repos/vernesong/OpenClash/releases/tags/v0.48.002
 		{ID: "openclash-ipk", Name: "OpenClash · opkg", Kind: "package", Arch: "all", Version: "0.48.002", Format: "ipk",
 			URL:    openclash + "luci-app-openclash_0.48.002_all.ipk",
 			SHA256: "f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e", Size: 10710754},
-		{ID: "openclash-apk", Name: "OpenClash · apk", Kind: "package", Arch: "all", Version: "0.48.002", Format: "apk",
+		{ID: "openclash-apk", Name: "OpenClash · apk", Kind: "package", Arch: "noarch", Version: "0.48.002", Format: "apk",
 			URL:    openclash + "luci-app-openclash-0.48.002.apk",
 			SHA256: "f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b", Size: 10702048},
 		{ID: "local-x86-64", Name: "本地镜像 (.img.gz)", Kind: "image", Arch: "x86_64", Version: "自备", Format: "img.gz"},
 		{ID: "local-raw-x86-64", Name: "本地镜像 (.img)", Kind: "image", Arch: "x86_64", Version: "自备", Format: "img"},
 	}
+	ruby := Ruby24Packages()
+	return append(base, ruby[:]...)
+}
+
+// PinnedFirmware returns an immutable release snapshot, never local metadata.
+// Unlike Catalog it does not inspect the caller's cache or touch the disk.
+// A pin binds the bytes; it does not authenticate the publisher.
+func PinnedFirmware(id string) (Artifact, error) {
+	for _, a := range releases() {
+		if a.ID == id && a.Kind == "image" && a.Format == "img.gz" && a.Arch == "x86_64" &&
+			a.URL != "" && a.Size > 0 && a.Size <= a.limit() && validPin(a.SHA256) {
+			return a, nil
+		}
+	}
+	return Artifact{}, ErrUnknown
 }
 
 type Manager struct {
@@ -96,6 +112,9 @@ type Manager struct {
 	client *http.Client
 	mu     sync.Mutex
 	busy   map[string]bool
+
+	ruby24Mu sync.Mutex // Explicit group cache operations only; never an install lock.
+	verifyMu sync.Mutex // One explicit cache scan at a time; no waiting queue.
 }
 
 // New performs no network or disk operations. Use one manager per directory.
@@ -257,9 +276,10 @@ func (m *Manager) Path(id string) (string, error) {
 	return f.Name(), nil
 }
 
-// OpenRootFS returns a verified descriptor positioned at offset 0. The caller
-// must close it and securely validate the tar payload in a fresh staging area.
-// A known hash for a user-supplied archive is not proof it is safe to extract.
+// OpenRootFS returns a descriptor at offset 0 after checking both the digest
+// and archive structure. This is not authorization to boot or extract. Any
+// future importer must confine operations to a fresh guest root and verify
+// provenance, mapping and runtime policy independently. The caller must close it.
 func (m *Manager) OpenRootFS(ctx context.Context, id string) (*os.File, error) {
 	a, err := m.find(id)
 	if err != nil {

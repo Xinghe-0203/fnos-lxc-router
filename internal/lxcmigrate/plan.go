@@ -1,7 +1,7 @@
-// Package lxcmigrate plans Incus native backup operations. It never executes
-// commands, unpacks rootfs entries, edits LXC configs, starts or connects guests.
-// Inputs are local runtime observations, NOT an HTTP request or an uploaded
-// manifest. See README.md for the controller's required trust checks.
+// Package lxcmigrate plans Incus backups and verifies portable signed bundles.
+// It never shells out, extracts rootfs entries, or starts or connects guests.
+// Native operations require local controller adapters; all observations and
+// pairing keys must come from trusted sources. See README.md for the contract.
 package lxcmigrate
 
 import (
@@ -19,16 +19,51 @@ type Capabilities struct {
 	Dependent     bool `json:"dependent"`
 }
 
+const (
+	backupAPI      = "container_backup"
+	compressionAPI = "backup_compression_algorithm"
+	dependentAPI   = "dependent"
+	nicAPI         = "nic_attached_connected"
+)
+
+// Return fresh slices. A report consumer cannot change the live detector.
+func copyNames() (extensions, importFlags []string) {
+	return []string{backupAPI, "container_backup_override_pool", "backup_override_name", "backup_override_config", "backup_import_copy"},
+		[]string{"--force-local", "--project", "--config", "--device", "--storage", "--copy"}
+}
+
+// CaptureRequirements lists only the API and import option names a static
+// capture can compare. Receiver.plan also requires export support; the
+// export CLI, host policy and actual runtime must be checked independently.
+func (m Metadata) CaptureRequirements() (extensions, importFlags []string) {
+	extensions, importFlags = copyNames()
+	extensions = append(extensions, compressionAPI)
+	if len(m.Volumes) > 0 {
+		extensions = append(extensions, dependentAPI)
+	}
+	if m.NIC != "" {
+		extensions = append(extensions, nicAPI)
+	}
+	return extensions, importFlags
+}
+
 // Detect compares local Incus /1.0 api_extensions with the installed CLI
 // flags. Never guess support from a version, binary name or LXC presence.
 func Detect(apiExtensions []string, exportHelp, importHelp string) Capabilities {
 	ext := func(k string) bool { return slices.Contains(apiExtensions, k) }
+	copyAPI, copyFlags := copyNames()
+	canCopy := true
+	for _, name := range copyAPI {
+		if !ext(name) {
+			canCopy = false
+			break
+		}
+	}
 	return Capabilities{
-		Export: ext("container_backup") && ext("backup_compression_algorithm") && flags(exportHelp, "--force-local", "--project", "--compression"),
-		ImportCopy: ext("container_backup") && ext("backup_override_config") && ext("backup_import_copy") &&
-			flags(importHelp, "--force-local", "--project", "--config", "--device", "--storage", "--copy"),
-		NICDisconnect: ext("nic_attached_connected"),
-		Dependent:     ext("dependent") && flags(exportHelp, "--root-only"),
+		Export:        ext(backupAPI) && ext(compressionAPI) && flags(exportHelp, "--force-local", "--project", "--compression"),
+		ImportCopy:    canCopy && flags(importHelp, copyFlags...),
+		NICDisconnect: ext(nicAPI),
+		Dependent:     ext(dependentAPI) && flags(exportHelp, "--root-only"),
 	}
 }
 
@@ -130,8 +165,9 @@ func local(project string) []string {
 	return []string{"incus", "--force-local", "--project", project}
 }
 
-// PlanExport returns argv for streaming the native backup to stdout, including
-// snapshots and dependent volumes. Incus does NOT archive external host mounts.
+// PlanExport returns a dry-run argument list for streaming the native backup,
+// including snapshots and dependent volumes. It does not authorize the project
+// or execute the command. Incus does NOT archive external host mounts.
 func PlanExport(src Source, caps Capabilities) (Plan, error) {
 	if !caps.Export {
 		return Plan{}, errCapability
@@ -230,15 +266,15 @@ func PlanImport(m Metadata, t Target, caps Capabilities) (Plan, error) {
 	}
 	args := append(local(t.Project), "import", "-", t.Name, "--copy", "--storage", t.Pool, "--config", "boot.autostart=false")
 	if m.NIC != "" {
-		// Keep the link down even if an operator starts the clone before
-		// completing the independent guest-side DHCP/RA/IP review.
+		// A down link alone still leaves a NIC plugged in. Keep both the
+		// attachment and link off pending independent DHCP/RA/IP review.
 		if !caps.NICDisconnect {
 			return Plan{}, errCapability
 		}
 		if !validBridge(t.Bridge) {
 			return Plan{}, errMeta
 		}
-		for _, kv := range []string{"parent=" + t.Bridge, "connected=false", "hwaddr=", "ipv4.address=", "ipv6.address="} {
+		for _, kv := range []string{"parent=" + t.Bridge, "attached=false", "connected=false", "hwaddr=", "ipv4.address=", "ipv6.address="} {
 			args = append(args, "--device", m.NIC+","+kv)
 		}
 	} else if t.Bridge != "" {

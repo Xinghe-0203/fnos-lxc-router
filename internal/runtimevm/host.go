@@ -107,7 +107,8 @@ var bridgePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$`)
 
 // Bridges lists real OVS bridges only. Never create a bridge or choose by default.
 func (m *Manager) Bridges(ctx context.Context) ([]string, error) {
-	out, e := m.run(ctx, "ovs-vsctl", "--timeout=4", "--real", "list-br")
+	// Without --dry-run, even list-br can initialize an empty OVSDB.
+	out, e := m.run(ctx, "ovs-vsctl", "--timeout=4", "--dry-run", "--no-wait", "--real", "list-br")
 	if e != nil {
 		return nil, e
 	}

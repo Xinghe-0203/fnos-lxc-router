@@ -1,0 +1,8 @@
+[
+  "--force-local",
+  "--project",
+  "--config",
+  "--device",
+  "--storage",
+  "--copy"
+]

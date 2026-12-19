@@ -3,3 +3,9 @@
 /router-manager
 *.fpk
 *.fnrb
+__pycache__/
+*.py[cod]
+.DS_Store
+*.fpk.sha256
+fnos-router*-signer-input*.tar
+fnos-router*-signer-input*.tar.sha256

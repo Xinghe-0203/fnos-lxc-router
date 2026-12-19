@@ -23,6 +23,8 @@ import (
 	"fnos-router/internal/downloads"
 	"fnos-router/internal/guest"
 	"fnos-router/internal/lxcprobe"
+	"fnos-router/internal/lxcreview"
+	"fnos-router/internal/lxcroot"
 	"fnos-router/internal/panel"
 	"fnos-router/internal/runtimevm"
 )
@@ -30,6 +32,7 @@ import (
 type Config struct {
 	Root, Prefix, Key, Runtime string
 	Gateway, Demo, Live        bool
+	fpk                        bool // set only after validating the package launch
 }
 
 type Instance struct {
@@ -49,16 +52,18 @@ type Instance struct {
 	Disks       int       `json:"disks"`
 	Hold        string    `json:"hold,omitempty"`
 	TrialUntil  time.Time `json:"trialUntil,omitzero"`
+	TrialID     string    `json:"trialId,omitempty"`
 }
 
 type Job struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
-	Done   int64  `json:"done"`
-	Total  int64  `json:"total"`
-	Error  string `json:"error,omitempty"`
-	File   string `json:"-"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	Done       int64  `json:"done"`
+	Total      int64  `json:"total"`
+	Error      string `json:"error,omitempty"`
+	finishedAt time.Time
+	finished   chan struct{}
 }
 
 type Server struct {
@@ -70,9 +75,18 @@ type Server struct {
 	mu         sync.Mutex
 	write      sync.Mutex
 	jobs       map[string]*Job
+	jobContext context.Context
+	cancelJobs context.CancelFunc
 	demoStates map[string]runtimevm.Status
 	watches    map[string]*time.Timer
 	exporting  map[string]bool
+	panelRead  func() guestObservation
+	review     reviewGate
+	rootProbe  func(context.Context) (rootEvidence, error)
+	rootCheck  sync.Mutex
+	lxcProbe   func(context.Context) lxcprobe.Report
+	lxcBridges func(context.Context) ([]string, error)
+	lxcPreview func(context.Context, string, guest.Network) (lxcprobe.Plan, error)
 }
 
 var slug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
@@ -84,7 +98,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if (cfg.Runtime != "lxc" && cfg.Runtime != "kvm") || (cfg.Live && (cfg.Runtime != "kvm" || cfg.Demo)) {
 		return nil, errors.New("invalid runtime mode")
 	}
-	if len(cfg.Key) < 32 {
+	// The package launcher is not a way to select an experimental backend.
+	if cfg.fpk && (!cfg.Gateway || cfg.Prefix != "/app/fnos-router" || cfg.Runtime != "lxc" || cfg.Demo || cfg.Live) {
+		return nil, errors.New("invalid FPK runtime or gateway")
+	}
+	if len(cfg.Key) < 32 && !(cfg.fpk && cfg.Gateway) {
 		return nil, errors.New("management key is missing")
 	}
 	for _, d := range []string{"instances", "exports", "downloads", "jobs"} {
@@ -92,8 +110,20 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	jobContext, cancelJobs := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, startedAt: time.Now(), vm: runtimevm.New(cfg.Root), dl: downloads.New(filepath.Join(cfg.Root, "downloads")), mux: http.NewServeMux(),
-		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{}}
+		jobs: map[string]*Job{}, demoStates: map[string]runtimevm.Status{}, watches: map[string]*time.Timer{}, exporting: map[string]bool{},
+		lxcProbe: lxcprobe.Preflight, lxcBridges: lxcprobe.Bridges, lxcPreview: lxcprobe.PreviewNetwork,
+		jobContext: jobContext, cancelJobs: cancelJobs}
+	if cfg.fpk {
+		s.panelRead = readPanelObservation
+		s.review.client = lxcreview.Client{}
+		reader := lxcprobe.ForFPK()
+		s.lxcProbe, s.lxcPreview = reader.Preflight, reader.PreviewNetwork
+		s.lxcBridges = func(ctx context.Context) ([]string, error) {
+			return (lxcroot.Client{}).Bridges(ctx)
+		}
+	}
 	web, err := fs.Sub(panel.Static, "static")
 	if err != nil {
 		return nil, err
@@ -101,13 +131,27 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.Handle("GET /", http.FileServer(http.FS(web)))
 	s.mux.HandleFunc("GET /api/v1/status", s.status)
 	s.mux.HandleFunc("GET /api/v1/bridges", s.bridges)
+	s.mux.HandleFunc("GET /api/v1/ovs/bridges", s.ovsBridges)
+	s.mux.HandleFunc("GET /api/v1/lxc/archives", s.lxcArchives)
+	s.mux.HandleFunc("GET /api/v1/lxc/archives/{kind}/{name}", s.lxcArchiveFile)
+	s.mux.HandleFunc("POST /api/v1/lxc/snapshots/delete", s.lxcSnapshotDelete)
+	s.mux.HandleFunc("POST /api/v1/lxc/import", s.lxcImport)
 	s.mux.HandleFunc("POST /api/v1/lxc/plan", s.lxcPlan)
 	s.mux.HandleFunc("GET /api/v1/dependencies", s.dependencies)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/download", s.download)
+	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/verify", s.verifyArtifact)
 	s.mux.HandleFunc("POST /api/v1/dependencies/{id}/import", s.importArtifact)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openclash/inventory", s.openClashInventory)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/download", s.downloadRuby24)
+	s.mux.HandleFunc("POST /api/v1/dependency-sets/openwrt-24-ruby/verify", s.verifyRuby24)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.job)
+	s.mux.HandleFunc("GET /api/v1/exports", s.listExports)
 	s.mux.HandleFunc("GET /api/v1/exports/{id}", s.exportFile)
 	s.mux.HandleFunc("GET /api/v1/instances", s.instances)
+	s.mux.HandleFunc("GET /api/v1/lxc/review", s.lxcReview)
+	s.mux.HandleFunc("POST /api/v1/lxc/review", s.lxcReview)
+	s.mux.HandleFunc("POST /api/v1/lxc/offline/{action}", s.lxcReview)
+	s.mux.HandleFunc("GET /api/v1/lxc/offline/result", s.lxcResult)
 	s.mux.HandleFunc("POST /api/v1/instances", s.createInstance)
 	s.mux.HandleFunc("POST /api/v1/instances/{id}/{action}", s.action)
 	s.mux.HandleFunc("POST /api/v1/import", s.importInstance)
@@ -115,6 +159,16 @@ func NewServer(cfg Config) (*Server, error) {
 		s.write.Lock()
 		s.recoverTrials()
 		s.write.Unlock()
+	} else if cfg.Demo && cfg.Runtime == "kvm" {
+		// Demo connections exist only in memory. A persisted deadline after
+		// restart does not correspond to any link we can confirm or withdraw.
+		for _, x := range s.entries() {
+			if !x.TrialUntil.IsZero() || x.TrialID != "" {
+				if err := s.clearTrial(x); err != nil {
+					return nil, errors.New("无法清理上次模拟试接状态")
+				}
+			}
+		}
 	}
 	return s, nil
 }
@@ -151,7 +205,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.Key != "" {
 		headers := r.Header.Values("Authorization")
 		if len(headers) != 1 || !strings.HasPrefix(headers[0], "Bearer ") {
 			failure(w, 401, "请输入管理密钥")
@@ -199,16 +253,48 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
 		report = map[string]any{"arch": "amd64", "ready": true, "checks": []map[string]any{{"id": "demo", "ok": true, "detail": "模拟，不会访问宿主网络"}}}
 	} else if s.cfg.Runtime == "lxc" {
-		report = lxcprobe.Preflight(r.Context())
+		rpt := s.lxcProbe(r.Context())
+		if s.cfg.fpk && !s.cfg.Demo {
+			if b, err := (lxcroot.Client{}).Bridges(r.Context()); err == nil {
+				rpt = lxcprobe.OverlayBridges(rpt, b)
+			}
+		}
+		report = rpt
 	} else {
 		report = s.vm.Preflight(r.Context())
 	}
 	observedAt := time.Now()
-	jsonOut(w, 200, map[string]any{
+	result := map[string]any{
 		"demo": s.cfg.Demo, "live": s.cfg.Live, "runtime": s.cfg.Runtime, "report": report,
 		"observedAt": observedAt.UTC(), "managerUptimeSeconds": int64(observedAt.Sub(s.startedAt) / time.Second),
-	})
+	}
+	if probe := s.observeRoot(r); probe != nil {
+		result["localBackend"] = probe
+	}
+	jsonOut(w, 200, result)
 }
+
+// ovsBridges returns the real host state of each OVS bridge (sysfs + OVSDB).
+func (s *Server) ovsBridges(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "lxc" || s.cfg.Demo || !s.cfg.fpk {
+		failure(w, http.StatusConflict, "当前模式不提供 OVS 网桥详情")
+		return
+	}
+	if r.URL.RawQuery != "" || r.ContentLength != 0 {
+		failure(w, http.StatusBadRequest, "网桥详情不接受参数")
+		return
+	}
+	items, err := (lxcroot.Client{}).OVSInfo(r.Context())
+	if err != nil {
+		failure(w, 503, "无法读取 OVS 网桥详情："+err.Error())
+		return
+	}
+	if items == nil {
+		items = []lxcroot.BridgeInfo{}
+	}
+	jsonOut(w, 200, items)
+}
+
 func (s *Server) bridges(w http.ResponseWriter, r *http.Request) {
 	b, err := s.bridgesFor(r.Context())
 	if err != nil {
@@ -222,11 +308,15 @@ func (s *Server) bridgesFor(ctx context.Context) ([]string, error) {
 		return []string{"ovs-demo-lan", "ovs-demo-test"}, nil
 	}
 	if s.cfg.Runtime == "lxc" {
-		return lxcprobe.Bridges(ctx)
+		return s.lxcBridges(ctx)
 	}
 	return s.vm.Bridges(ctx)
 }
 func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "lxc" {
+		failure(w, http.StatusConflict, "仅 LXC 模式提供容器网络规划")
+		return
+	}
 	var x Instance
 	if e := decode(w, r, &x); e != nil {
 		failure(w, 400, "无效的网络参数")
@@ -240,15 +330,26 @@ func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, e.Error())
 		return
 	}
-	if x.ImageID != "" && !strings.Contains(x.ImageID, "rootfs") {
-		failure(w, 400, "LXC 需要 rootfs，而不是虚拟机固件")
-		return
+	if x.ImageID != "" {
+		// A plan need not have a cached image. If it names one, require an
+		// actual rootfs slot; the name is not evidence of image integrity.
+		found := false
+		for _, a := range s.dl.Catalog() {
+			if a.ID == x.ImageID && a.Kind == "rootfs" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			failure(w, 400, "请选择依赖清单中的 rootfs，或留空只核对网络")
+			return
+		}
 	}
 	if s.cfg.Demo {
 		jsonOut(w, 200, map[string]any{"backend": "lxc", "bridge": x.Bridge, "isolated": true, "unprivileged": true, "steps": []string{"准备经过校验的 rootfs", "断网初始化来宾并检查 DHCP", "核对 TUN、TPROXY 和命名空间限制", "通过现有 OVS 试接，不写宿主机网络"}, "warnings": []string{"模拟计划，不执行实际命令"}})
 		return
 	}
-	v, e := lxcprobe.Preview(r.Context(), x.Bridge)
+	v, e := s.lxcPreview(r.Context(), x.Bridge, x.guestNetwork())
 	if e != nil {
 		failure(w, 409, e.Error())
 		return
@@ -257,7 +358,7 @@ func (s *Server) lxcPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dependencies(w http.ResponseWriter, r *http.Request) {
-	jsonOut(w, 200, s.dl.Catalog())
+	jsonOut(w, 200, s.dependencyCatalog())
 }
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
@@ -275,6 +376,42 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 202, task)
 }
+
+// Authenticated, explicit and request-bound: disconnection or manager
+// shutdown cancels the scan through serveManager's BaseContext.
+func (s *Server) verifyArtifact(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Demo {
+		failure(w, 409, "演示模式不校验真实缓存")
+		return
+	}
+	if r.ContentLength != 0 || r.URL.RawQuery != "" || len(r.Header.Values("X-Artifact-SHA256")) != 0 {
+		failure(w, 400, "校验只接受清单编号，不接受文件、摘要或其他参数")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	result, err := s.dl.Verify(ctx, r.PathValue("id"))
+	// Never return os.PathError or decoder internals to a browser.
+	switch {
+	case err == nil:
+		jsonOut(w, 200, result)
+	case errors.Is(err, downloads.ErrUnknown):
+		failure(w, 400, "仅支持清单内的固定发布物")
+	case errors.Is(err, downloads.ErrBusy):
+		failure(w, 409, "已有校验任务或该依赖正在处理，请稍后重试")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		failure(w, 408, "校验已取消或超时，结果未确认")
+	case errors.Is(err, os.ErrNotExist):
+		failure(w, 404, "未找到缓存文件，请刷新清单")
+	case errors.Is(err, downloads.ErrChecksum):
+		failure(w, 422, "缓存 SHA-256 与清单不符，文件未改写")
+	case errors.Is(err, downloads.ErrSize):
+		failure(w, 422, "缓存大小异常、文件已变化或解压超限")
+	default:
+		failure(w, 422, "无法安全读取缓存或结构检查未通过")
+	}
+}
+
 func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Demo {
 		failure(w, 409, "演示模式不缓存真实镜像")
@@ -292,27 +429,42 @@ func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) launch(kind string, run func(context.Context, *Job) (string, error)) (Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.jobContext.Err() != nil {
+		return Job{}, errors.New("管理器正在停止，未启动新任务")
+	}
+	const maxRememberedJobs = 80
 	running := 0
-	for key, j := range s.jobs {
+	var oldest *Job
+	for _, j := range s.jobs {
 		if j.Status == "running" {
 			running++
-		} else if len(s.jobs) >= 80 && j.File == "" {
-			delete(s.jobs, key)
+		} else if oldest == nil || j.finishedAt.Before(oldest.finishedAt) {
+			oldest = j
 		}
 	}
-	if running >= 2 || len(s.jobs) >= 80 {
+	if running >= 2 {
 		return Job{}, errors.New("当前队列已满")
 	}
-	j := &Job{ID: randID(12), Kind: kind, Status: "running"}
+	if len(s.jobs) >= maxRememberedJobs {
+		if oldest == nil {
+			return Job{}, errors.New("当前队列已满")
+		}
+		delete(s.jobs, oldest.ID)
+	}
+	j := &Job{ID: randID(12), Kind: kind, Status: "running", finished: make(chan struct{})}
 	s.jobs[j.ID] = j
 	initial := *j
 	go func() {
-		ctx, done := context.WithTimeout(context.Background(), 3*time.Hour)
+		ctx, done := context.WithTimeout(s.jobContext, 3*time.Hour)
 		defer done()
-		p, e := run(ctx, j)
+		e := ctx.Err()
+		if e == nil {
+			_, e = run(ctx, j)
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		j.File = p
+		defer close(j.finished)
+		j.finishedAt = time.Now()
 		if e != nil {
 			j.Status = "failed"
 			j.Error = e.Error()
@@ -321,6 +473,24 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 		}
 	}()
 	return initial, nil
+}
+
+// Gate new launches and snapshot the existing ones under the same mutex.
+// Waiting outside the lock allows each job to clean up and publish its status.
+func (s *Server) stopJobs() []<-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelJobs()
+	var running []<-chan struct{}
+	if done := s.review.draining(); done != nil {
+		running = append(running, done)
+	}
+	for _, j := range s.jobs {
+		if j.Status == "running" {
+			running = append(running, j.finished)
+		}
+	}
+	return running
 }
 func (s *Server) jobInfo(id string) (Job, bool) {
 	s.mu.Lock()
@@ -339,28 +509,6 @@ func (s *Server) job(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, j)
 }
-func (s *Server) exportFile(w http.ResponseWriter, r *http.Request) {
-	j, ok := s.jobInfo(r.PathValue("id"))
-	if !ok || j.Status != "done" || j.File == "" {
-		failure(w, 404, "导出包尚未生成")
-		return
-	}
-	f, err := os.Open(j.File)
-	if err != nil {
-		failure(w, 404, "找不到导出包")
-		return
-	}
-	defer f.Close()
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=router-%s.fnrb", j.ID))
-	w.Header().Set("Content-Type", "application/octet-stream")
-	info, err := f.Stat()
-	if err != nil {
-		failure(w, 500, "无法读取导出包")
-		return
-	}
-	http.ServeContent(w, r, "router.fnrb", info.ModTime(), f)
-}
-
 func (s *Server) instanceDir(id string) string { return filepath.Join(s.cfg.Root, "instances", id) }
 func (s *Server) read(id string) (Instance, error) {
 	var x Instance
@@ -415,6 +563,45 @@ func (s *Server) entries() []Instance {
 	return a
 }
 func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
+	// The instances directory contains KVM manifests only. Never read it
+	// for LXC, even if an operator reused a previous data directory.
+	if s.cfg.Runtime == "lxc" {
+		if r.URL.RawQuery != "" || r.ContentLength != 0 {
+			failure(w, http.StatusBadRequest, "实例状态不接受指定目标或参数")
+			return
+		}
+		view := map[string]any{"runtime": "lxc", "instances": []lxcroot.InstanceView{},
+			"instanceControl": "unavailable", "guest": s.lxcObservation()}
+		if s.cfg.fpk && !s.cfg.Demo {
+			items, err := (lxcroot.Client{}).LXCList(r.Context())
+			if err != nil {
+				view["warning"] = "无法读取本机 LXC 容器列表：" + err.Error()
+			} else {
+				if items == nil {
+					items = []lxcroot.InstanceView{}
+				}
+				view["instances"], view["instanceControl"] = items, "local"
+				// The panel no longer guesses guest state: report the first
+				// managed container actually observed on this host.
+				now := time.Now().UnixMilli()
+				guest := guestObservation{Source: "local-lxc", State: "unknown", Reason: "no-container"}
+				if len(items) > 0 {
+					first := items[0]
+					guest.State, guest.Reason = first.State, "observed"
+					if first.State != "running" && first.State != "stopped" {
+						guest.State = "unknown"
+					}
+					guest.ObservedAtMS, guest.CheckedAtMS = now, now
+				}
+				view["guest"] = guest
+			}
+		}
+		if s.reviewAllowed() {
+			view["reviewProtocol"] = lxcreview.Protocol
+		}
+		jsonOut(w, http.StatusOK, view)
+		return
+	}
 	data := s.entries()
 	states := map[string]runtimevm.Status{}
 	var portsErr error
@@ -442,7 +629,7 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request) {
 		}
 		view = append(view, map[string]any{"config": x, "state": state.State, "connected": state.Connected})
 	}
-	v := map[string]any{"instances": view}
+	v := map[string]any{"runtime": "kvm", "instances": view}
 	if portsErr != nil {
 		v["warning"] = portsErr.Error()
 	}
@@ -474,6 +661,14 @@ func mac() string {
 	return fmt.Sprintf("02:7f:%s:%s:%s:%s", r[0:2], r[2:4], r[4:6], r[6:8])
 }
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime == "lxc" {
+		s.createLXCInstance(w, r)
+		return
+	}
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	if !s.available() {
 		failure(w, 409, "预览包不允许创建真实虚拟机")
 		return
@@ -493,6 +688,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 	x.Disks = 1
 	x.Hold = ""
 	x.TrialUntil = time.Time{}
+	x.TrialID = ""
 	if err := s.valid(r.Context(), x); err != nil {
 		failure(w, 400, err.Error())
 		return
@@ -587,6 +783,9 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 		defer s.mu.Unlock()
 		v := s.demoStates[x.ID]
 		v.ID, v.Bridge, v.MAC = x.ID, x.Bridge, x.MAC
+		if v.State == "" {
+			v.State = "stopped"
+		}
 		switch act {
 		case "start":
 			v.State, v.Connected = "running", false
@@ -617,9 +816,39 @@ func (s *Server) perform(ctx context.Context, x Instance, act string) error {
 }
 
 func (s *Server) action(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime == "lxc" {
+		s.lxcInstanceAction(w, r)
+		return
+	}
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	id, act := r.PathValue("id"), r.PathValue("action")
+	var review struct{ Bridge, MAC string }
+	var preflight struct{ DHCPDisabled, AddressChecked bool }
+	var confirmation struct {
+		TrialID string `json:"trialId"`
+	}
+	var bodyErr error
+	// A slow request body must not hold the same lock as timed withdrawal.
+	// The authorization, fresh instance state and deadline still gate use.
+	if s.available() {
+		switch act {
+		case "review":
+			bodyErr = decode(w, r, &review)
+		case "connect":
+			bodyErr = decode(w, r, &preflight)
+		case "confirm":
+			bodyErr = decode(w, r, &confirmation)
+		}
+	}
 	s.write.Lock()
 	defer s.write.Unlock()
+	if r.Context().Err() != nil {
+		failure(w, 409, "请求已取消")
+		return
+	}
 	x, err := s.read(id)
 	if err != nil {
 		failure(w, 404, "实例不存在")
@@ -657,23 +886,20 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	case "review":
 		if !x.Imported || x.Hold != "network" {
 			err = errors.New("该实例无法在首版映射")
+		} else if bodyErr != nil {
+			err = bodyErr
 		} else {
-			var v struct{ Bridge, MAC string }
-			if e := decode(w, r, &v); e != nil {
+			x.Bridge = review.Bridge
+			if strings.TrimSpace(review.MAC) != "" {
+				x.MAC = strings.ToLower(strings.TrimSpace(review.MAC))
+			}
+			if e := s.valid(ctx, x); e != nil {
+				err = e
+			} else if e = s.define(ctx, x); e != nil {
 				err = e
 			} else {
-				x.Bridge = v.Bridge
-				if strings.TrimSpace(v.MAC) != "" {
-					x.MAC = strings.ToLower(strings.TrimSpace(v.MAC))
-				}
-				if e = s.valid(ctx, x); e != nil {
-					err = e
-				} else if e = s.define(ctx, x); e != nil {
-					err = e
-				} else {
-					x.Hold = ""
-					err = s.save(x)
-				}
+				x.Hold = ""
+				err = s.save(x)
 			}
 		}
 	case "start":
@@ -711,23 +937,26 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("仅可试接正在运行且当前断网的实例")
 			break
 		}
-		var v struct{ DHCPDisabled, AddressChecked bool }
-		if e := decode(w, r, &v); e != nil || !v.DHCPDisabled || !v.AddressChecked {
+		if bodyErr != nil || !preflight.DHCPDisabled || !preflight.AddressChecked {
 			err = errors.New("先在来宾控制台核对 DHCP 已停、地址无冲突")
 			break
 		}
 		x.TrialUntil = time.Now().Add(75 * time.Second)
+		x.TrialID = randID(12)
 		if err = s.save(x); err == nil {
 			s.arm(x)
 			err = s.perform(ctx, x, act)
 		}
 	case "confirm":
-		if x.TrialUntil.IsZero() || time.Now().After(x.TrialUntil) {
+		if !time.Now().Before(x.TrialUntil) {
 			err = errors.New("没有有效的网络试接")
-		} else if st, e := s.current(ctx, id); e != nil || !st.Connected {
-			err = errors.New("未检测到网卡接入，不可确认保留")
+		} else if bodyErr != nil || x.TrialID == "" || x.TrialID != confirmation.TrialID {
+			err = errors.New("试接记录已变化，请刷新后核对")
+		} else if st, e := s.current(ctx, id); e != nil || st.State != "running" ||
+			!st.Connected || st.Bridge != x.Bridge || !strings.EqualFold(st.MAC, x.MAC) {
+			err = errors.New("未能确认此实例的网卡已接入，不可保留")
 		} else {
-			err = s.clearTrial(x)
+			err = s.keepTrial(ctx, x)
 		}
 	default:
 		failure(w, 404, "未知操作")
@@ -739,37 +968,111 @@ func (s *Server) action(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, 200, map[string]bool{"ok": true})
 }
-func (s *Server) clearTrial(x Instance) error {
-	if t := s.watches[x.ID]; t != nil {
-		t.Stop()
-		delete(s.watches, x.ID)
+
+// Status lookup may have spent the rest of the trial while holding write.
+// Do not cancel a queued withdrawal for a late or abandoned confirmation.
+func (s *Server) keepTrial(ctx context.Context, x Instance) error {
+	if ctx.Err() != nil || !time.Now().Before(x.TrialUntil) {
+		return errors.New("确认已失效，保留自动撤回")
 	}
-	x.TrialUntil = time.Time{}
-	return s.save(x)
+	return s.clearTrial(x)
 }
+
+func (s *Server) stopTrialWatch(id string) {
+	if t := s.watches[id]; t != nil {
+		t.Stop()
+		delete(s.watches, id)
+	}
+}
+
+func (s *Server) clearTrial(x Instance) error {
+	x.TrialUntil = time.Time{}
+	x.TrialID = ""
+	// Keep the live watchdog until the replacement manifest was published.
+	if err := s.save(x); err != nil {
+		return err
+	}
+	s.stopTrialWatch(x.ID)
+	return nil
+}
+
+// arm and timer callbacks serialize on write, including timer publication
+// for deadlines that already expired while the manager was stopped.
 func (s *Server) arm(x Instance) {
-	s.watches[x.ID] = time.AfterFunc(time.Until(x.TrialUntil), func() {
+	s.stopTrialWatch(x.ID)
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(x.TrialUntil), func() {
 		s.write.Lock()
 		defer s.write.Unlock()
-		p, e := s.read(x.ID)
-		if e != nil || p.TrialUntil.IsZero() {
-			return
-		}
-		ctx, done := context.WithTimeout(context.Background(), 12*time.Second)
-		defer done()
-		if s.perform(ctx, p, "disconnect") == nil {
-			_ = s.clearTrial(p)
-		} else {
-			s.watches[p.ID] = time.AfterFunc(5*time.Second, func() {
-				s.write.Lock()
-				defer s.write.Unlock()
-				if q, e := s.read(p.ID); e == nil && !q.TrialUntil.IsZero() {
-					s.arm(q)
-				}
-			})
-		}
+		s.trialFired(x, timer, s.expireTrial)
 	})
+	s.watches[x.ID] = timer
 }
+
+// Stop cannot recall a callback already waiting for write. Check timer
+// identity before even reading the manifest: an unreadable new generation
+// must never get its watchdog replaced by an old retry.
+func (s *Server) trialFired(x Instance, timer *time.Timer, reconcile func(Instance) error) {
+	if timer == nil || s.watches[x.ID] != timer {
+		return
+	}
+	err := reconcile(x)
+	if s.watches[x.ID] != timer {
+		return
+	}
+	if err != nil {
+		// A single bounded-rate retry, not an immediate reset to a past time.
+		// Each attempt starts with a fresh manifest and ownership check.
+		timer.Reset(5 * time.Second)
+	} else {
+		s.stopTrialWatch(x.ID)
+	}
+}
+
+func sameTrial(a, b Instance) bool {
+	return a.ID == b.ID && a.TrialID == b.TrialID &&
+		!a.TrialUntil.IsZero() && a.TrialUntil.Equal(b.TrialUntil)
+}
+
+// Called under write. The timer snapshot is a comparison key only.
+func (s *Server) expireTrial(x Instance) error {
+	p, e := s.read(x.ID)
+	if e != nil || !sameTrial(p, x) {
+		return e
+	}
+	if p.Hold != "" || p.Bridge != x.Bridge || !strings.EqualFold(p.MAC, x.MAC) {
+		return errors.New("试接接口记录不匹配，等待复查")
+	}
+	ctx, done := context.WithTimeout(context.Background(), 12*time.Second)
+	defer done()
+	switch {
+	case s.cfg.Demo:
+		st, err := s.current(ctx, p.ID)
+		if err != nil || st.ID != p.ID || st.Bridge != p.Bridge || !strings.EqualFold(st.MAC, p.MAC) {
+			return errors.New("模拟接口归属不明")
+		}
+		if st.Connected {
+			e = s.perform(ctx, p, "disconnect")
+		}
+	case s.cfg.Live && s.cfg.Runtime == "kvm":
+		e = s.vm.WithdrawTrial(ctx, p.ID, p.Bridge, p.MAC)
+	default:
+		return errors.New("预览模式禁止调整网络")
+	}
+	if e != nil {
+		return e
+	}
+	// Even after a successful disconnect, never overwrite a different trial.
+	q, e := s.read(x.ID)
+	if e != nil || !sameTrial(q, x) {
+		return e
+	}
+	if q.Hold != "" || q.Bridge != p.Bridge || !strings.EqualFold(q.MAC, p.MAC) {
+		return errors.New("试接接口记录已变化，等待复查")
+	}
+	return s.clearTrial(q)
+}
+
 func (s *Server) recoverTrials() {
 	for _, x := range s.entries() {
 		if !x.TrialUntil.IsZero() {
@@ -782,6 +1085,15 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 	state, err := s.current(r.Context(), x.ID)
 	if err != nil || state.State != "stopped" || !x.TrialUntil.IsZero() {
 		failure(w, 409, "先关机并结束试接，再导出整机")
+		return
+	}
+	room, err := s.hasExportSlot()
+	if err != nil {
+		failure(w, 500, "无法核对导出目录，请保留现有归档")
+		return
+	}
+	if !room {
+		failure(w, 409, fmt.Sprintf("导出保留已达上限（%d 份），不会覆盖旧包", exportRetention))
 		return
 	}
 	// The caller holds write while reserving this instance. Do not keep the global
@@ -815,6 +1127,11 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 		for i := 0; i < x.Disks; i++ {
 			src.Disks = append(src.Disks, backup.Disk{Path: filepath.Join(d, fmt.Sprintf("disk%d.raw", i)), Format: "raw"})
 		}
+		dir, e := s.openExportDir()
+		if e != nil {
+			return "", errors.New("无法核对导出目录")
+		}
+		defer dir.Close()
 		p := filepath.Join(s.cfg.Root, "exports", j.ID+".fnrb")
 		f, e := os.OpenFile(p+".partial", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
@@ -830,7 +1147,10 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 		if e != nil {
 			return "", e
 		}
-		return p, os.Rename(p+".partial", p)
+		if e = publishExport(dir, p); e != nil {
+			return "", errors.New("无法确认归档已提交，已有归档不会被覆盖；请核对备份列表")
+		}
+		return p, nil
 	})
 	if err != nil {
 		delete(s.exporting, x.ID)
@@ -840,6 +1160,10 @@ func (s *Server) exportInstance(w http.ResponseWriter, r *http.Request, x Instan
 	jsonOut(w, 202, j)
 }
 func (s *Server) importInstance(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Runtime != "kvm" {
+		failure(w, http.StatusConflict, lxcNoControl)
+		return
+	}
 	if !s.available() {
 		failure(w, 409, "预览包不执行真实实例操作")
 		return
@@ -871,6 +1195,7 @@ func (s *Server) importInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID, x.Imported, x.Hold, x.TrialUntil = id, true, "network", time.Time{}
+	x.TrialID = ""
 	x.Disks = 0
 	for _, f := range m.Files {
 		if strings.HasPrefix(f.Name, "disk") {

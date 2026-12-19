@@ -7,15 +7,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
+
+	"fnos-router/internal/lxcreview"
 )
 
 func main() {
@@ -24,7 +25,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (result error) {
 	var cfg Config
 	var listen, socket, tokenFile string
 	flag.StringVar(&listen, "listen", "127.0.0.1:8975", "local HTTP listener (standalone only)")
@@ -36,6 +37,19 @@ func run() error {
 	flag.BoolVar(&cfg.Live, "enable-live", false, "allow owned KVM domain operations on a verified host")
 	flag.StringVar(&cfg.Runtime, "runtime", "lxc", "lxc (capability and plan preview) or kvm (prototype)")
 	flag.Parse()
+	instance, fpk := os.LookupEnv("FNOS_MANAGER_INSTANCE")
+	var account lxcreview.Account
+	if fpk {
+		// A marked package must never silently fall back to a standalone
+		// listener, a different key source or an experimental runtime.
+		if !validFPKLaunch(flag.CommandLine, instance, cfg, socket) {
+			return errFPKMode
+		}
+		account = lxcreview.SelfAccount()
+		if !packageAccount(os.Getuid(), os.Geteuid(), os.Getgid(), os.Getegid()) || account == lxcreview.UnsafeAccount {
+			return errors.New("FPK 管理器须为无额外权限的专用非 root 包账户，请核实四组身份、附加组和进程能力")
+		}
+	}
 	if cfg.Runtime != "lxc" && cfg.Runtime != "kvm" {
 		return errors.New("runtime must be lxc or kvm")
 	}
@@ -56,16 +70,43 @@ func run() error {
 	if err = os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	if tokenFile == "" {
-		tokenFile = filepath.Join(root, "management.key")
+
+	serving := false
+	if fpk {
+		state := filepath.Join(root, ".manager")
+		if err := validateLaunch(state, instance); err != nil {
+			return err
+		}
+		cfg.fpk = true
+		defer func() {
+			if !serving && result != nil {
+				result = errors.Join(result, writeReceipt(state, "unserved "+instance))
+			}
+		}()
 	}
-	if cfg.Key, err = managementKey(tokenFile); err != nil {
-		return err
+	if cfg.fpk {
+		// Packaged fnOS app: admin identity is verified by the fnOS gateway
+		// (X-Trim-Isadmin + /app/fnos-router prefix). No separate key or key UI.
+		cfg.Key = ""
+	} else {
+		if tokenFile == "" {
+			tokenFile = filepath.Join(root, "management.key")
+		}
+		if cfg.Key, err = managementKey(tokenFile); err != nil {
+			return err
+		}
 	}
 	cfg.Gateway = socket != ""
 	h, err := NewServer(cfg)
 	if err != nil {
 		return err
+	}
+	if fpk {
+		h.restrictReview(account)
+		h.bindRootProbe(account, os.Getenv("FNOS_MANAGER_PROFILE"))
+		if account == lxcreview.DisplayOnly {
+			log.Print("内核未提供 CapAmb，仅保留非特权面板功能。本次启动不开放本机核对。")
+		}
 	}
 	var l net.Listener
 	if !cfg.Gateway {
@@ -91,55 +132,123 @@ func run() error {
 		return err
 	}
 	defer l.Close()
-	log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 6 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10}
+	if cfg.fpk {
+		log.Printf("router manager listening at %s (live=%v, demo=%v); admin gateway mode", l.Addr(), cfg.Live, cfg.Demo)
+	} else {
+		log.Printf("router manager listening at %s (live=%v, demo=%v); management key file: %s", l.Addr(), cfg.Live, cfg.Demo, tokenFile)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
-	if err = srv.Serve(l); errors.Is(err, http.ErrServerClosed) {
-		return nil
+	if fpk {
+		serving = true
+		return serveFPK(ctx, l, h, h.stopJobs, cfg.Root, instance)
 	}
-	return err
+	return serveManager(ctx, l, h, h.stopJobs)
+}
+
+// Run before serving. A missing credential cannot be repaired or waived via
+// the UI, and subsequent checks cannot promote a display-only launch.
+func (s *Server) restrictReview(account lxcreview.Account) {
+	if account != lxcreview.ReviewAccount {
+		s.review.client = nil
+	}
+}
+
+var errFPKMode = errors.New("FPK 须由应用入口使用固定的 LXC 模式、独立数据目录和本机网关启动")
+
+func validFPKLaunch(flags *flag.FlagSet, instance string, cfg Config, socket string) bool {
+	if instance == "" || cfg.Runtime != "lxc" || cfg.Demo || cfg.Live || cfg.Prefix != "/app/fnos-router" ||
+		!filepath.IsAbs(cfg.Root) || !filepath.IsAbs(socket) || filepath.Clean(socket) != socket ||
+		filepath.Base(socket) != "app.sock" || flags.NArg() != 0 || flags.NFlag() != 4 {
+		return false
+	}
+	// The verified FPK launcher always passes these four flags. Standalone
+	// options, even empty ones, are not part of the package contract.
+	valid := true
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "runtime", "socket", "gateway-prefix", "data-dir":
+		default:
+			valid = false
+		}
+	})
+	return valid
+}
+
+func packageAccount(uid, euid, gid, egid int) bool {
+	return uid > 0 && gid > 0 && uid == euid && gid == egid
 }
 
 func managementKey(path string) (string, error) {
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 256 {
-			return "", errors.New("management key file must be a small regular mode-0600 file")
-		}
-		b, err := os.ReadFile(path)
-		key := strings.TrimSpace(string(b))
-		if err != nil {
-			return "", err
-		}
-		if len(key) < 32 || strings.ContainsAny(key, "\r\n\t") {
-			return "", errors.New("invalid management key file")
-		}
-		return key, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+	// Inspect the same opened inode we read. In particular, never follow a
+	// replaced leaf symlink or block waiting for a FIFO in the data directory.
+	if key, err := readManagementKey(path); !errors.Is(err, os.ErrNotExist) {
+		return key, err
 	}
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	key := hex.EncodeToString(b[:])
+	if err := publishGeneratedKey(path, key); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+// Never expose a partial generated credential at its final name. As for
+// receipts, use a private same-directory file and publish without replacing a
+// late winner. On error remove only our staging name, never the destination.
+func publishGeneratedKey(path, key string) error {
+	parent, _ := filepath.Split(path)
+	if parent == "" {
+		parent = "."
+	}
+	d, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	f, err := os.CreateTemp(parent, ".management-key-*")
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintln(f, key); err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Link(f.Name(), path)
+	}
+	if err = errors.Join(err, os.Remove(f.Name())); err != nil {
+		return err
+	}
+	return d.Sync()
+}
+
+func readManagementKey(path string) (string, error) {
+	const maxSize = 256
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
-	key := hex.EncodeToString(b[:])
-	_, werr := fmt.Fprintln(f, key)
-	if err = f.Close(); werr == nil {
-		werr = err
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
 	}
-	if werr != nil {
-		_ = os.Remove(path)
-		return "", werr
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || !info.Mode().IsRegular() ||
+		info.Mode().Perm()&0077 != 0 || info.Size() > maxSize {
+		return "", errors.New("management key must be a small private regular file owned by the app user")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(string(b))
+	if len(b) > maxSize || len(key) < 32 || strings.ContainsFunc(key, func(r rune) bool { return r < '!' || r > '~' }) {
+		return "", errors.New("invalid management key file")
 	}
 	return key, nil
 }

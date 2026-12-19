@@ -1,10 +1,12 @@
 #!/bin/bash
-if [[ ${wizard_confirm_backup:-} != BACKUP ]]; then
-    msg="请先关闭来宾系统并将备份保存在应用目录外，确认后再卸载。"
-    echo "$msg" >&2
-    if [[ -n ${TRIM_TEMP_LOGFILE:-} && ! -L $TRIM_TEMP_LOGFILE ]]; then
-        echo "$msg" > "$TRIM_TEMP_LOGFILE"
-    fi
-    exit 1
+action=stop
+if [[ ${TRIM_APP_STATUS:-} == UPGRADE ]]; then
+    # An incoming package checks its own new version-specific confirmation.
+    # Keep this compatibility gate for the outgoing hook during replacement.
+    [[ ${wizard_confirm_backup:-} == BACKUP ]] || action=reject-upgrade
+elif [[ ${TRIM_APP_STATUS:-} != UNINSTALL ]]; then
+    action=reject-operation
+elif [[ ${wizard_confirm_remove_1_0_0:-} != REMOVE-1.0.0 ]]; then
+    action=reject-uninstall
 fi
-exec "$(dirname -- "$0")/main" stop
+exec "$(dirname -- "$0")/main" "$action"

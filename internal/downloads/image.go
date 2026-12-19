@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -91,9 +92,28 @@ func unpack(ctx context.Context, a Artifact, r io.Reader, dst io.Writer, limit i
 		return ErrFormat
 	}
 	if compressed != nil {
-		if _, err := compressed.ReadByte(); err != io.EOF {
-			return errors.New("gzip 系统盘包含多余的数据")
+		if err := checkDiskTail(a, compressed); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()
+}
+
+// iStoreOS 24.10.8-2026073111 appends a 532-byte OpenWrt fwtool FWx0
+// signature record *after* gzip. Pin those exact bytes, not just a magic
+// suffix, and never write them to the raw disk. The complete release SHA
+// has already been checked. This does not verify the signer's identity.
+// https://github.com/openwrt/fwtool/blob/master/fwimage.h
+func checkDiskTail(a Artifact, r *bufio.Reader) error {
+	if a.ID == "istoreos-24-x86-64" && a.URL != "" && a.SHA256 == istore24Pin {
+		const expected = "a2236c345be10c44e13a6577b65e44e0bb24cc0a39bb28133f173f0e414f9f10"
+		var trailer [532]byte
+		if _, err := io.ReadFull(r, trailer[:]); err != nil || fmt.Sprintf("%x", sha256.Sum256(trailer[:])) != expected {
+			return errors.New("iStoreOS 24 系统盘的固件尾部校验失败")
+		}
+	}
+	if _, err := r.ReadByte(); err != io.EOF {
+		return errors.New("gzip 系统盘包含多余的数据")
+	}
+	return nil
 }

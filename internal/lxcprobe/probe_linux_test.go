@@ -27,7 +27,7 @@ func fixture(t *testing.T) (source, fstest.MapFS) {
 		"proc/sys/kernel/osrelease":        {Data: []byte("6.12.1-test\n")},
 		"proc/self/ns/user":                {},
 		"proc/self/ns/net":                 {},
-		"proc/config.gz":                   gz("CONFIG_VETH=y\nCONFIG_NF_TABLES=y\nCONFIG_NFT_TPROXY=m\nCONFIG_NFT_SOCKET=m\n"),
+		"proc/config.gz":                   gz(activeFixture),
 		"proc/modules":                     {Data: []byte("nft_tproxy 1000 0 - Live 0x0000000000\n")},
 		"sys/module/nft_socket":            {Mode: fs.ModeDir},
 		"sys/module/nft_socket/initstate":  {Data: []byte("live\n")},

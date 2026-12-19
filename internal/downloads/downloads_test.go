@@ -1,7 +1,6 @@
 package downloads
 
 import (
-	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -347,18 +346,7 @@ func TestRootFSCacheOnly(t *testing.T) {
 	ctx := context.Background()
 	const id = "local-rootfs-x86-64"
 	m := New(t.TempDir())
-	var archive bytes.Buffer
-	tw := tar.NewWriter(&archive)
-	if err := tw.WriteHeader(&tar.Header{Name: "./etc/openwrt_release", Mode: 0644, Size: 3}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte("abc")); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	data := gz(archive.Bytes())
+	data := gz(rootTar(t, rootFixture()...))
 	for _, pin := range []string{"", digest(nil)} {
 		if _, err := m.Import(ctx, id, pin, bytes.NewReader(data)); !errors.Is(err, ErrChecksum) {
 			t.Fatal(err)

@@ -1,0 +1,19 @@
+{
+  "source": {
+    "bridge": "ovs-1", "accessVLAN": 111, "mac": "02:00:00:00:01:09",
+    "addressMode": "static", "address": "10.91.1.9/24",
+    "gateway": "10.91.1.1", "dns": ["10.91.1.1"]
+  },
+  "target": {
+    "bridge": "ovs-2", "accessVLAN": 222, "mac": "02:00:00:00:02:19",
+    "addressMode": "static", "address": "10.91.2.19/24",
+    "gateway": "10.91.2.1", "dns": ["10.91.2.1"]
+  },
+  "selector": "config openclash 'config'\n    option enable '0'\n    option config_path '/etc/openclash/config/test.yaml'\n",
+  "hosts": "192.0.2.11 video.policy.test\n192.0.2.12 sync.policy.test\n",
+  "profile": {
+    "scope": "model-only",
+    "services": {"video.policy.test": "media", "sync.policy.test": "files"},
+    "groups": {"media": ["M1", "M2"], "files": ["F1", "F2"]}
+  }
+}
