@@ -6,7 +6,7 @@ set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset wizard_control_key TRIM_API_TOKEN BASH_ENV ENV CDPATH
-deny() { echo '未通过手动安装身份、权限或确认检查，未执行所请求的操作。' >&2; exit 1; }
+deny() { echo "@HOOK@ 第 $BASH_LINENO 行检查未通过，请核对安装身份、权限和本版确认词。" >&2; exit 1; }
 [[ $UID == 0 && $EUID == 0 && ${TRIM_APPNAME:-} == fnos-router &&
    ${TRIM_RUN_UID:-} == 0 && ${TRIM_RUN_GID:-} == 0 ]] || deny
 # BEGIN reviewed wizard checks

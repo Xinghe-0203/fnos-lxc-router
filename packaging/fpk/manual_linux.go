@@ -613,13 +613,13 @@ func main() {
 	if len(os.Args) > 1 {
 		action = os.Args[1]
 	}
-	if run() != nil {
+	if err := run(); err != nil {
 		if action == "status" {
 			// A stopped or unavailable service is a normal status result (3);
 			// do not fill the application log with a configuration warning.
 			os.Exit(3)
 		}
-		fmt.Fprintln(os.Stderr, refused)
+		fmt.Fprintln(os.Stderr, action, err)
 		os.Exit(1)
 	}
 }
@@ -667,15 +667,6 @@ func run() error {
 	if err != nil || !c.account() {
 		return refused
 	}
-	if err := c.repairData(); err != nil {
-		return refused
-	}
-	if c.action == "setup" || c.action == "start" || c.action == "seal-upgrade" {
-		if err := provisionHost(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return refused
-		}
-	}
 	setup := c.action == "setup"
 	dir, err := lock(setup)
 	if err != nil {
@@ -686,5 +677,21 @@ func run() error {
 	if err != nil {
 		return refused
 	}
-	return transition(c, s, machine{c, dir})
+	m := machine{c, dir}
+	if !setup {
+		if err := m.prepareHost(); err != nil {
+			return err
+		}
+	}
+	return transition(c, s, m)
+}
+
+func (m machine) prepareHost() error {
+	if err := m.repairData(); err != nil {
+		return errors.New("无法核实应用数据目录权限或文件类型")
+	}
+	if m.action == "setup" || m.action == "start" || m.action == "seal-upgrade" {
+		return provisionHost()
+	}
+	return nil
 }

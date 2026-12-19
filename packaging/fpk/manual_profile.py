@@ -52,6 +52,7 @@ def derive(stock, controller, service):
         if name == "wizard/install":
             pages[0]["items"][0]["helpText"] = (
                 "本应用通过飞牛统一网关仅向管理员显示，无需设置或保存管理密钥。"
+                "若升级中断后已卸载，请选原存储空间并先核验备份。安装时仅检查容器停机状态。"
                 "缺少运行依赖时会通过 apt 安装软件，并关闭 lxc-net 默认网络。请先核实其他容器不依赖该网络。")
         pages.append(enrollment(version))
         out[name] = json_bytes(pages)
