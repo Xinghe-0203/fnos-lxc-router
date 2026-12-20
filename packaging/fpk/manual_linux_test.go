@@ -200,7 +200,7 @@ func TestManualLifecycle(t *testing.T) {
 		c.action = step.action
 		if c.action == "upgrade_callback" {
 			c.previous = c.Version
-			c.Version = "1.0.0"
+			c.Version = "1.1.0"
 			c.Service = strings.Repeat("e", 64)
 		}
 		if transition(c, m.saved, m) != nil || m.saved.Phase != step.phase {
@@ -282,6 +282,65 @@ func TestManualRecordCanonical(t *testing.T) {
 		strings.Replace(string(raw), "5678", "0", 1), strings.Replace(string(raw), "active", "unlocked", 1)} {
 		if _, e := decode([]byte(bad)); e == nil {
 			t.Error("accepted an ambiguous or unsafe record")
+		}
+	}
+}
+
+func (m *model) installationStopped() bool { return m.event("stopped") }
+func (m *model) prepareHost() error {
+	if !m.event("prepare") {
+		return refused
+	}
+	return nil
+}
+
+func TestReinstallAfterInterruptedUpgrade(t *testing.T) {
+	old := record{identity: fixture(), Phase: "upgrade"}
+	c := call{identity: old.identity, action: "setup"}
+	c.Version = "1.1.0"
+	c.Manager = strings.Repeat("e", 64)
+	c.Service = strings.Repeat("f", 64)
+	m := &model{saved: old}
+	if err := transition(c, old, m); err != nil || m.saved != (record{identity: c.identity, Phase: "idle"}) ||
+		!slices.Equal(m.events, []string{"quiet", "stopped", "prepare", "setup", "write:idle"}) {
+		t.Fatalf("failed recovery %v %q", err, m.events)
+	}
+	for _, fail := range []string{"quiet", "stopped", "prepare", "setup", "write:idle"} {
+		m := &model{saved: old, fail: fail}
+		if transition(c, old, m) == nil || m.saved != old || slices.Contains(m.events, "containers") || slices.Contains(m.events, "spawn") {
+			t.Fatalf("unsafe recovery on %q: %v", fail, m.events)
+		}
+	}
+	for _, change := range []func(*call){
+		func(b *call) { b.UID = "3210" }, func(b *call) { b.GID = "3210" },
+		func(b *call) { b.Dest = "/vol2/@appcenter/fnos-router" }, func(b *call) { b.Data = "/vol2/@appdata/fnos-router" },
+		func(b *call) { b.previous = old.Version }, func(b *call) { b.Version = old.Version }, func(b *call) { b.Version = "0.1.7" },
+	} {
+		bad := c
+		change(&bad)
+		m := &model{saved: old}
+		if transition(bad, old, m) == nil || len(m.events) > 0 {
+			t.Fatal("accepted incompatible reinstall")
+		}
+	}
+	for _, phase := range []string{"active", "drained", "idle", "launching"} {
+		stale := old
+		stale.Phase = phase
+		m := &model{saved: stale}
+		if transition(c, stale, m) == nil || len(m.events) != 0 {
+			t.Fatal("accepted " + phase)
+		}
+	}
+}
+
+func TestRetireSealedUpgrade(t *testing.T) {
+	s := record{identity: fixture(), Phase: "upgrade"}
+	c := call{identity: s.identity, action: "retire"}
+	for _, fail := range []string{"quiet", "stopped", "write:retired", ""} {
+		m := &model{saved: s, fail: fail}
+		err := transition(c, s, m)
+		if fail == "" && (err != nil || m.saved.Phase != "retired") || fail != "" && (err == nil || m.saved != s) {
+			t.Errorf("retire %q: %v, phase %s", fail, err, m.saved.Phase)
 		}
 	}
 }

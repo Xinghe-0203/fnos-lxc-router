@@ -47,15 +47,57 @@ type InstanceSpec struct {
 	ImageFormat string   `json:"imageFormat,omitempty"`
 }
 
+// Leave room for host services. Use Bavail, not the blocks reserved for root.
+const ReserveBytes int64 = 1 << 30
+const MaxArchiveBytes int64 = 4 << 30
+
+func DiskCapacity(path string) *Capacity {
+	var st syscall.Statfs_t
+	if syscall.Statfs(path, &st) != nil || st.Bsize <= 0 || st.Blocks == 0 || st.Bavail > st.Blocks {
+		return nil
+	}
+	return &Capacity{Total: int64(st.Blocks) * st.Bsize, Available: int64(st.Bavail) * st.Bsize}
+}
+
+type Capacity struct {
+	Total     int64 `json:"total"`
+	Available int64 `json:"available"`
+}
+
+type Storage struct {
+	Instances  *Capacity `json:"instances"`
+	Exports    *Capacity `json:"exports"`
+	Snapshots  *Capacity `json:"snapshots"`
+	App        *Capacity `json:"app"`
+	Reserve    int64     `json:"reserve"`
+	MaxArchive int64     `json:"maxArchive"`
+}
+
+// Settings intentionally excludes identity, MAC, image and any host path.
+type Settings struct {
+	Revision    string   `json:"revision"`
+	Name        string   `json:"name"`
+	Bridge      string   `json:"bridge"`
+	MemoryMiB   int      `json:"memoryMiB"`
+	VCPUs       int      `json:"vcpus"`
+	AddressMode string   `json:"addressMode"`
+	Address     string   `json:"address,omitempty"`
+	Gateway     string   `json:"gateway,omitempty"`
+	DNS         []string `json:"dns,omitempty"`
+}
+
 type InstanceView struct {
-	Config    InstanceSpec `json:"config"`
-	State     string       `json:"state"`
-	Connected bool         `json:"connected"`
-	Veth      string       `json:"veth,omitempty"`
-	OVSPort   int          `json:"ovsPort,omitempty"`
-	OVSLink   string       `json:"ovsLink,omitempty"`
-	Addresses []string     `json:"addresses,omitempty"`
-	PID       int          `json:"pid,omitempty"`
+	Revision         string       `json:"revision"`
+	OpenClash        string       `json:"openClash"`
+	LimitsConfigured bool         `json:"limitsConfigured"`
+	Config           InstanceSpec `json:"config"`
+	State            string       `json:"state"`
+	Connected        bool         `json:"connected"`
+	Veth             string       `json:"veth,omitempty"`
+	OVSPort          int          `json:"ovsPort,omitempty"`
+	OVSLink          string       `json:"ovsLink,omitempty"`
+	Addresses        []string     `json:"addresses,omitempty"`
+	PID              int          `json:"pid,omitempty"`
 }
 
 // Diagnose is a bounded, read-only explanation of why a managed container is
@@ -142,6 +184,8 @@ type InstallResult struct {
 }
 
 type Command struct {
+	Settings *Settings      `json:"settings,omitempty"`
+	SHA256   string         `json:"sha256,omitempty"`
 	Op       string         `json:"op"`
 	ID       string         `json:"id,omitempty"`
 	Action   string         `json:"action,omitempty"`
@@ -151,6 +195,7 @@ type Command struct {
 }
 
 type Result struct {
+	Storage   *Storage       `json:"storage,omitempty"`
 	OK        bool           `json:"ok"`
 	Error     string         `json:"error,omitempty"`
 	Bridges   []string       `json:"bridges,omitempty"`
@@ -257,9 +302,9 @@ func (c Client) OVSInfo(ctx context.Context) ([]BridgeInfo, error) {
 }
 
 // LXCList returns containers managed under the application's fixed LXC path.
-func (c Client) LXCList(ctx context.Context) ([]InstanceView, error) {
+func (c Client) LXCList(ctx context.Context) ([]InstanceView, *Storage, error) {
 	res, err := c.timed(ctx, Command{Op: "list"}, 60*time.Second)
-	return res.Instances, err
+	return res.Instances, res.Storage, err
 }
 
 // LXCCreate creates one stopped container from a verified cached rootfs.
@@ -319,9 +364,13 @@ func (c Client) LXCArchives(ctx context.Context, kind string) ([]Archive, error)
 	return res.Archives, err
 }
 
-// LXCDeleteSnapshot removes one stored snapshot.
-func (c Client) LXCDeleteSnapshot(ctx context.Context, name string) error {
-	_, err := c.timed(ctx, Command{Op: "snapshot-delete", Action: name}, 60*time.Second)
+// LXCDeleteArchive removes one stored backup or snapshot.
+func (c Client) LXCDeleteArchive(ctx context.Context, name, sha string, backup bool) error {
+	op := "snapshot-delete"
+	if backup {
+		op = "export-delete"
+	}
+	_, err := c.timed(ctx, Command{Op: op, Action: name, SHA256: sha}, 60*time.Second)
 	return err
 }
 
@@ -359,4 +408,12 @@ func (c Client) LXCDiagnose(ctx context.Context, id string) (Diagnose, error) {
 func (c Client) LXCAction(ctx context.Context, id, action string) (string, error) {
 	res, err := c.timed(ctx, Command{Op: "action", ID: id, Action: action}, 300*time.Second)
 	return res.State, err
+}
+
+func (c Client) LXCConfigure(ctx context.Context, id string, settings Settings) error {
+	res, err := c.timed(ctx, Command{Op: "configure", ID: id, Settings: &settings}, 60*time.Second)
+	if err == nil && res.State != "stopped" {
+		return errCommand
+	}
+	return err
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	goversion "go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,8 @@ import (
 type operations interface {
 	manager(string) (string, error)
 	containers() error
+	installationStopped() bool
+	prepareHost() error
 	quiet() bool
 	launch(record) (record, error)
 	running(record) bool
@@ -26,23 +30,48 @@ type operations interface {
 	release(record) error
 }
 
+func (c call) sameInstallation(i identity) bool {
+	return c.UID == i.UID && c.GID == i.GID && c.Dest == i.Dest && c.Data == i.Data
+}
+
+// Only a sealed upgrade proves both services were stopped and their
+// receipts released. A fresh install has no TRIM_OLD_APPVER, so bind the
+// recovery to the original account, both paths and a strictly newer build.
+func (c call) acceptsSetup(s record) bool {
+	if c.previous != "" {
+		return false
+	}
+	switch s.Phase {
+	case "upgrade":
+		old, next := "go"+s.Version, "go"+c.Version
+		return c.sameInstallation(s.identity) && goversion.IsValid(old) &&
+			goversion.IsValid(next) && goversion.Compare(next, old) > 0
+	case "retired":
+		return true
+	default:
+		return s == (record{}) || s == (record{identity: c.identity, Phase: "idle"})
+	}
+}
+
 func transition(c call, s record, h operations) error {
 	idle := record{identity: c.identity, Phase: "idle"}
 	switch c.action {
 	case "setup":
-		if c.previous != "" || (s.Phase != "" && s.Phase != "retired" && s != idle) || !h.quiet() {
-			return refused
+		if !c.acceptsSetup(s) {
+			return errors.New("安装记录不匹配。升级中断后请使用原账户、原存储空间和更高版本，保留原停机记录")
 		}
-		if err := h.containers(); err != nil {
-			return refused
+		if !h.quiet() || !h.installationStopped() {
+			return errors.New("无法确认服务和所有受管容器已停止，或有待核对的停机回执。已取消安装")
+		}
+		if err := h.prepareHost(); err != nil {
+			return err
 		}
 		if _, err := h.manager("setup"); err != nil {
-			return refused
+			return errors.New("管理器初始化失败，请核对应用数据权限和 .manager 停机记录")
 		}
 		return h.save(idle)
 	case "upgrade_callback":
-		if s.Phase != "upgrade" || s.Version != c.previous || s.UID != c.UID || s.GID != c.GID ||
-			s.Dest != c.Dest || s.Data != c.Data || !h.quiet() {
+		if s.Phase != "upgrade" || s.Version != c.previous || !c.sameInstallation(s.identity) || !h.quiet() {
 			return refused
 		}
 		return h.save(idle)
@@ -56,6 +85,10 @@ func transition(c call, s record, h operations) error {
 		return refused
 	}
 	if s.Phase == "upgrade" {
+		if c.action == "retire" && h.quiet() && h.installationStopped() {
+			idle.Phase = "retired"
+			return h.save(idle)
+		}
 		if (c.action == "stop" || c.action == "seal-upgrade") && h.quiet() {
 			return nil
 		}

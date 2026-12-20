@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -60,7 +61,10 @@ func (l *limitedText) Write(p []byte) (int, error) {
 }
 
 func managedState(info string, id string) string {
-	out, _ := runSystemTool(info, "-P", managedLXCStore, "-n", id, "-s")
+	out, err := runSystemTool(info, "-P", managedLXCStore, "-n", id, "-s")
+	if err != nil {
+		return "unknown"
+	}
 	line := strings.ToUpper(strings.TrimSpace(out))
 	if i := strings.Index(line, "STATE:"); i >= 0 {
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[i:]), "STATE:"))
@@ -132,3 +136,25 @@ func stopManagedContainers() error {
 }
 
 func (m machine) containers() error { return stopManagedContainers() }
+
+// Installation must never stop a guest to make a stale enrollment fit.
+func (m machine) installationStopped() bool {
+	names, err := m.dir.Readdirnames(2)
+	if (err != nil && err != io.EOF) || len(names) > 1 || (len(names) == 1 && names[0] != "enrollment") {
+		return false
+	}
+	entries, err := os.ReadDir(managedLXCStore)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	info := systemTool("lxc-info")
+	for _, e := range entries {
+		if managedLXC.MatchString(e.Name()) && (!e.IsDir() || info == "" || managedState(info, e.Name()) != "stopped") {
+			return false
+		}
+	}
+	return true
+}
