@@ -129,13 +129,13 @@ test('root backend status is scoped, invalidated on refresh failure, and never t
   assert.doesNotMatch($('#host').textContent, /已响应|可见|通过/)
 })
 
-test('LXC creation accepts a cached disk alone and blocks writes after expiry', () => {
+test('LXC creation accepts a cached disk alone and blocks writes after expiry', async () => {
   const ctx = { isLxc: () => true, minute: 60000, snapshotAge: () => ctx.age,
-    snapshot: { lxcControl: true }, age: 119999, api: () => 'sent' }
+    snapshot: { lxcControl: true }, age: 119999, api: async () => 'sent' }
   vm.runInNewContext(block('function requireFreshLxc(', 'function onForm(') +
     block('function isInstanceImage(', 'function renderArtifacts('), ctx)
   assert.deepEqual(['image', 'rootfs', 'package'].map(kind => ctx.isInstanceImage({ kind })), [true, true, false])
-  assert.equal(ctx.post('instances'), 'sent')
+  assert.equal(await ctx.post('instances'), 'sent')
   ctx.age++
   for (const path of ['instances', 'instances/test/remove', 'instances/test/restore', 'lxc/snapshots/delete', 'lxc/exports/delete'])
     assert.throws(() => ctx.post(path), /刷新/)

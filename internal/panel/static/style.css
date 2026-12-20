@@ -1607,3 +1607,97 @@ button.danger {
 .volume-card progress.bad {
   accent-color: var(--bad);
 }
+
+/* Feedback stays in view on long pages. Only the close button captures clicks. */
+.feedback {
+  position: fixed;
+  inset: auto max(16px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) auto;
+  z-index: 50;
+  width: min(26rem, calc(100vw - 32px));
+  display: grid;
+  gap: 9px;
+  pointer-events: none;
+}
+.signal, .inline-progress, .log-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.signal {
+  padding: 13px 16px;
+  background: var(--solid);
+  box-shadow: 0 8px 36px #11274d2b;
+  border-radius: 18px;
+  border: 1px solid var(--hair);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.signal > div {
+  flex: 1;
+  min-width: 0;
+  max-height: 24vh;
+  overflow: auto;
+}
+.signal button {
+  pointer-events: auto;
+  padding: 0;
+  min-height: 32px;
+  width: 32px;
+  font-size: 1.36rem;
+}
+.signal small { display: block; color: var(--muted); margin-top: 3px }
+.signal-icon, .counter {
+  display: inline-grid;
+  place-items: center;
+  color: var(--solid);
+  background: var(--good);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+}
+.counter { background: var(--accent); width: 20px; height: 20px }
+.signal.error .signal-icon { background: var(--bad) }
+.signal.error { color: var(--bad) }
+.spinner {
+  display: inline-block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .spinner { animation: working .85s linear infinite }
+  @keyframes working { to { transform: rotate(360deg) } }
+}
+.inline-progress, .signal.pending { color: var(--accent) }
+.inline-progress, .instance-card .hint { margin-top: 10px }
+.log-line { border-top: 1px solid var(--hair); padding-block: 15px; overflow-wrap: anywhere }
+.log-line strong { white-space: nowrap }
+.empty-log { text-align: center; padding: 32px; color: var(--muted) }
+.settings-grid {
+  display: grid;
+  padding: 0;
+  border: 0;
+  margin: 20px 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.settings-grid legend { font-weight: 650; padding-bottom: 10px }
+.settings-grid .wide { grid-column: 1 / -1 }
+.settings-grid label { min-width: 0 }
+#settings .actions { justify-content: flex-end; margin-top: 18px }
+#settings .notice { margin-top: 14px }
+.instance-card button.installed:disabled { color: var(--good); opacity: 1; background: var(--inset) }
+.instance-card .edit-settings { color: var(--accent); background: var(--tint) }
+.refresh { flex-wrap: wrap }
+@media (max-width: 540px) {
+  .refresh .activity-button svg { display: none }
+  .refresh #observed { flex-basis: 100% }
+  .settings-grid { grid-template-columns: 1fr }
+  #settings .actions { position: sticky; bottom: 0; background: var(--sheet); padding: 8px 0 }
+  #settings .actions button { width: 100% }
+  .log-line { flex-wrap: wrap; gap: 6px }
+  .log-line span { flex-basis: 100% }
+}

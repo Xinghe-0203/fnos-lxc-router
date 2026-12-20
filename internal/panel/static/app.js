@@ -1,41 +1,18 @@
 'use strict'
 const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
-// Only display choices use persistent storage. The separate one-shot review
-// can submit only with a per-tab lookup (see review.js).
-function setupDisplay() {
-  const themes = $$('#appearance [name=theme]')
-  const opaque = $('#opaque')
-  const dark = matchMedia('(prefers-color-scheme: dark)')
-  const solid = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)')
-  const storageKey = 'fnos-router.display'
-  let choice = 'auto', reduce = false
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey))
-    if (themes.some((el) => el.value === saved?.theme)) choice = saved.theme
-    reduce = saved?.opaque === true
-  } catch {}
-  const apply = () => {
-    document.documentElement.dataset.theme = choice === 'auto' ? (dark.matches ? 'dark' : 'light') : choice
-    document.documentElement.toggleAttribute('data-opaque', reduce)
-    themes.forEach((el) => { el.checked = el.value === choice })
-    opaque.checked = solid.matches || reduce
-    opaque.disabled = solid.matches
-  }
-  apply()
-  dark.addEventListener('change', apply)
-  solid.addEventListener('change', apply)
-  $('#display').addEventListener('click', () => $('#appearance').showModal())
-  $('#appearance').addEventListener('change', ({ target }) => {
-    if (target === opaque) reduce = opaque.checked
-    else if (themes.includes(target)) choice = target.value
-    apply()
+const ui = RouterPanel.mount({
+  go, run: runContainer, submit: saveContainer, importArchive, removeArchive,
+  download: name => notice('已请求下载 ' + name + '，请在浏览器中确认保存结果。'), error: text => notice(text, true),
+  async refresh() {
+    const finish = ui.begin('刷新面板')
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ theme: choice, opaque: reduce }))
-    } catch {}
-  })
-}
-setupDisplay()
+      await load()
+      if (key) notice(snapshot.instanceError || snapshot.bridgeError || snapshot.dependencyError || '已刷新面板',
+        !!(snapshot.instanceError || snapshot.bridgeError || snapshot.dependencyError))
+    } catch (err) { notice(err.message, true) } finally { finish() }
+  }
+})
 let key = ''
 let authMode = 'key'
 let session = 0
@@ -63,23 +40,21 @@ function node(tag, text, className) {
   return el
 }
 function notice(message, bad = false) {
-  const el = $('#modal').open ? $('#modalNotice') : $('#notice')
-  el.textContent = message
-  el.hidden = !message
-  el.classList.toggle('error', bad)
-  if (message && bad) el.scrollIntoView({ block: 'nearest' })
+  ui.notify(message, bad)
 }
 function button(text, listener, style = 'quiet') {
   const el = node('button', text, style)
   el.type = 'button'
   el.addEventListener('click', async () => {
     if (el.hasAttribute('aria-busy')) return
+    const finish = text === '确认删除容器' ? () => {} : ui.begin(text)
     el.setAttribute('aria-busy', 'true')
     try {
       await listener()
     } catch (e) {
       notice(e.message, true)
     } finally {
+      finish()
       el.removeAttribute('aria-busy')
     }
   })
@@ -96,18 +71,8 @@ function item(title, detail, actions = []) {
 }
 function go(section) {
   if (!key) return
-  $('#title').textContent = sections[section]
-  $('#trial-link').hidden = section === 'network'
-  $('#auto-label').hidden = section !== 'overview'
-  $('#title').focus({ preventScroll: true })
+  ui.go(section)
   window.scrollTo(0, 0)
-  $$('[data-section]').forEach((el) => {
-    el.hidden = el.dataset.section !== section
-  })
-  $$('.top [data-target]').forEach((el) => {
-    if (el.dataset.target === section) el.setAttribute('aria-current', 'page')
-    else el.removeAttribute('aria-current')
-  })
   scheduleDashboard()
 }
 function apiURL(path) {
@@ -205,10 +170,15 @@ function requireFreshLxc() {
 function post(path, value = {}) {
   if (isLxc() && (path === 'instances' || path.startsWith('instances/') || path === 'lxc/snapshots/delete' || path === 'lxc/exports/delete'))
     requireFreshLxc()
-  return api(path, {
+  const request = api(path, {
     method: 'POST',
     body: JSON.stringify(value),
     headers: { 'Content-Type': 'application/json' }
+  })
+  return request.catch(err => {
+    if (err instanceof TypeError || err.name === 'AbortError')
+      throw new Error('连接中断，操作结果未确认。请先刷新核对，避免重复提交。')
+    throw err
   })
 }
 function onForm(selector, handler) {
@@ -218,15 +188,21 @@ function onForm(selector, handler) {
     const form = e.currentTarget,
       submit = form.querySelector('button[type=submit]')
     if (submit.disabled) return
+    if (form.id === 'create' && [...jobs.values()].some(j => j.kind === 'create' && j.status === 'running')) {
+      notice('创建任务仍在进行，请在操作记录中查看进度。', true)
+      return
+    }
     const previewFocus = form.id === 'create' && isLxc() && submit.matches(':focus-visible')
     submit.disabled = true
     notice('')
+    const finish = ui.begin(submit.textContent.trim())
     submit.setAttribute('aria-busy', 'true')
     try {
       await handler(new FormData(form))
     } catch (err) {
       if (current === session) notice(err.message, true)
     } finally {
+      finish()
       submit.removeAttribute('aria-busy')
       if (form.id === 'loginform' || (snapshot && !snapshot.stale)) submit.disabled = false
       if (form.id === 'create' && !$('#create-note').hidden) submit.disabled = true
@@ -256,7 +232,6 @@ function active() {
 function hasArchives(status = info) {
   return status.runtime === 'kvm' && (status.demo || status.live)
 }
-const sections = { overview: '运行概览', network: '实例与网络', dependencies: '依赖', migration: '迁移' }
 let lastPlan,
   snapshot,
   generation = 0
@@ -403,46 +378,25 @@ function holdNote(c) {
   return c.hold ? '等待人工复核，不可启动' : ''
 }
 function renderAddresses() {
-  const el = $('#addresses')
-  const plans = entries
-  if (!plans.length) {
-    el.replaceChildren(
-      node('p', snapshot.instanceError ? '无法读取实例列表，请重新刷新。' : '尚未创建实例。')
-    )
-    return
-  }
-  el.replaceChildren(
-    ...plans.map(({ config: c, state, connected }) => {
-      const box = node('div', null, 'address-row'),
-        title = node('div', null, 'row'),
-        dl = node('dl')
+  ui.addresses.value = entries.map(row => {
+      const { config: c, state, connected } = row
       const known = (isLxc() ? snapshot.lxcControl : active()) && !snapshot.instanceError && state && state !== 'unknown'
       const link = known ? (connected ? '网桥已接入' : '网桥未接入') : '网卡未确认'
       const status = isLxc()
         ? (known ? stateLabel[state] || '未确认' : '未确认') + ' · ' + link
         : (info.demo ? '模拟 · ' : '') + (known ? stateLabel[state] || '未确认' : '未确认') + ' · ' + link
       const name = isLxc() ? c?.name || 'LXC 容器' : instanceName(c)
-      title.append(node('strong', name), node('span', status, 'tag'))
       const planned = c?.addressMode === 'dhcp' ? '上游 DHCP' : c?.address
-      const row = plans.find((p) => p.config === c) || {}
       const actual = (row.addresses || []).filter((a) => !a.includes(':'))
-      for (const [label, value] of [
+      return { id:c.id, name, status, hold:holdNote(c), fields:[
         ['配置 IP', planned || '未配置'],
         ['实际 IP', actual.length ? actual.join('、') : '未获取'],
         ['MAC', c?.mac || '未记录'],
         [c?.hold ? '源网桥（未映射）' : '目标网桥',
           (c?.bridge || '未选择') + (row.ovsPort > 0 ? '（OVS 端口 ' + row.ovsPort + '，链路 ' + (row.ovsLink || '未知') + '）' : '')],
         ['虚拟网卡', row.veth || '未记录']
-      ]) {
-        const cell = node('div')
-        cell.append(node('dt', label), node('dd', value))
-        dl.append(cell)
-      }
-      box.append(title, dl)
-      if (c?.hold) box.append(node('p', holdNote(c), 'wait'))
-      return box
-    })
-  )
+      ] }
+  })
 }
 function completedExports() {
   return [...jobs.values()].filter((j) => j.kind === 'export' && j.status === 'done')
@@ -487,31 +441,18 @@ function spaceState(c, reserve) {
 }
 function renderStorage() {
   const data = snapshot.storage
-  const box = node('section', null, 'volume-report')
-  box.append(node('h2', '存储空间'))
-  const cards = node('div', null, 'volume-grid')
-  for (const [key, title] of [['instances', '容器实例'], ['exports', '导出备份'], ['snapshots', '本机快照'], ['app', '应用数据']]) {
-    const c = data?.[key]
-    const state = spaceState(c, data?.reserve)
-    const card = node('div', null, 'volume-card')
-    card.append(node('h3', title))
-    if (state === 'unknown') card.append(node('p', '容量未核实', 'muted'))
-    else {
-      const tone = state === 'blocked' ? 'bad' : state === 'low' ? 'wait' : ''
-      const meter = node('progress')
-      meter.max = c.total
-      meter.value = c.total - c.available
-      meter.className = tone
-      meter.setAttribute('aria-label', title + '所在磁盘已用及预留比例')
-      card.append(node('strong', spaceText(c) + ' 可用', tone), meter,
-        node('p', '总计 ' + transfers.sizeLabel(c.total) +
-          (state === 'blocked' ? ' · 余量不足' : state === 'low' ? ' · 空间偏低' : ''), 'caption'))
-    }
-    cards.append(card)
+  return {
+    cards: [['instances', '容器实例'], ['exports', '导出备份'], ['snapshots', '本机快照'], ['app', '应用数据']].map(([id,title]) => {
+      const c = data?.[id], state = spaceState(c, data?.reserve)
+      if (state === 'unknown') return { title }
+      return { title, total:c.total, used:c.total-c.available, available:spaceText(c),
+        tone:state === 'blocked' ? 'bad' : state === 'low' ? 'wait' : '',
+        note:'总计 ' + transfers.sizeLabel(c.total) +
+          (state === 'blocked' ? ' · 余量不足' : state === 'low' ? ' · 空间偏低' : '') }
+    }),
+    note:'按目录所在磁盘统计。同一磁盘的可用空间不能相加。' +
+      (data?.reserve ? '大文件写入预留 ' + transfers.sizeLabel(data.reserve) + '，单份容器归档上限 ' + transfers.sizeLabel(data.maxArchive) + '。' : '')
   }
-  box.append(cards, node('p', '按目录所在磁盘统计。同一磁盘的可用空间不能相加。' +
-    (data?.reserve ? '大文件写入预留 ' + transfers.sizeLabel(data.reserve) + '，单份容器归档上限 ' + transfers.sizeLabel(data.maxArchive) + '。' : ''), 'caption'))
-  return box
 }
 function fileState() {
   if (!snapshot) return
@@ -761,102 +702,36 @@ function renderMoveChecklist() {
   renderMoveCache()
 }
 function renderLxcArchives() {
-  const host = $('#lxc-archives')
-  if (!host) return
-  host.hidden = !isLxc() || info.demo || !snapshot?.lxcControl
-  if (host.hidden) {
-    host.replaceChildren()
-    return
+  ui.archives.value = !isLxc() || info.demo || !snapshot.lxcControl ? null : {
+    ...renderStorage(), bridges,
+    groups: [['exports','容器备份','备份'],['snapshots','本机快照','快照']].map(([kind,title,label]) => {
+      const items = snapshot.lxcArchives?.[kind]
+      return {kind,label,failed:!items,title:title+' · '+archiveSummary(items),
+        files:[...(items || [])].sort((a,b)=>b.created-a.created).map(a => ({
+          ...a, detail:new Date(a.created).toLocaleString('zh-CN')+' · '+transfers.sizeLabel(a.size)
+        }))}
+    })
   }
-  const existing = $('#lxc-import')
-  const data = snapshot.lxcArchives
-  const section = (title, kind, items) => {
-    const box = node('div', null, 'list')
-    box.append(node('h3', title + ' · ' + archiveSummary(items), items ? '' : 'wait'))
-    if (!items?.length) return box
-    for (const a of [...items].sort((a, b) => b.created - a.created)) {
-      const link = node('a', '下载 ' + a.name)
-      link.href = 'api/v1/lxc/archives/' + kind + '/' + a.name
-      link.setAttribute('download', a.name)
-      const row = item(a.container, new Date(a.created).toLocaleString('zh-CN') + ' · ' + transfers.sizeLabel(a.size), [link])
-      const details = node('details')
-      details.append(node('summary', '查看 SHA-256'), node('code', a.sha256))
-      row.append(details)
-      const backup = kind === 'exports'
-      const label = backup ? '备份' : '快照'
-      const del = button('删除' + label, () => confirmRemoval(label, a.name, async () => {
-        const body = { [backup ? 'export' : 'snapshot']: a.name, sha256: a.sha256 }
-        const result = await post('lxc/' + kind + '/delete', body)
-        if (result?.ok !== true) throw new Error('删除结果未确认，请刷新核实。')
-        $('#modal').close()
-        notice('已删除' + label + ' ' + a.name)
-        await load()
-      }), 'quiet danger')
-      row.querySelector('.actions').append(del)
-      box.append(row)
-    }
-    return box
-  }
-  const lists = node('div')
-  lists.append(renderStorage())
-  if (data) lists.append(section('容器备份', 'exports', data.exports), section('本机快照', 'snapshots', data.snapshots))
-  else lists.append(node('p', '归档列表读取失败，请刷新核实。', 'wait'))
-  if (existing) {
-    host.firstElementChild.replaceWith(lists)
-    setChoices(existing.querySelector('select'), bridges.map((b) => [b, b]), '沿用备份网桥')
-    return
-  }
-  host.append(lists)
-  const form = node('form', null, 'fields')
-  form.id = 'lxc-import'
-  const file = node('input')
-  file.type = 'file'
-  file.accept = '.tar.gz'
-  file.required = true
-  const fileLabel = node('label', '选择备份文件 (.tar.gz)')
-  fileLabel.append(file)
-  const name = node('input')
-  name.maxLength = 60
-  name.placeholder = '沿用备份名称'
-  const nameLabel = node('label', '新容器名称')
-  nameLabel.append(name)
-  const bridge = node('select')
-  setChoices(bridge, bridges.map((b) => [b, b]), '沿用备份网桥')
-  const bridgeLabel = node('label', '目标 OVS 网桥')
-  bridgeLabel.append(bridge)
-  const mode = node('select')
-  mode.add(new Option('沿用备份设置', ''))
-  mode.add(new Option('静态 IPv4', 'static'))
-  mode.add(new Option('上游 DHCP', 'dhcp'))
-  const modeLabel = node('label', '地址模式')
-  modeLabel.append(mode)
-  const address = node('input')
-  address.placeholder = '例如 192.168.2.253/16'
-  const addressLabel = node('label', '导入后的地址（留空沿用备份内地址）')
-  addressLabel.append(address)
-  const gateway = node('input')
-  gateway.placeholder = '例如 192.168.2.1'
-  const gatewayLabel = node('label', '上游网关（可选覆盖）')
-  gatewayLabel.append(gateway)
-  const dns = node('input')
-  dns.placeholder = '1–3 个 IPv4，以逗号分隔'
-  const dnsLabel = node('label', 'DNS（可选覆盖）')
-  dnsLabel.append(dns)
-  const updateMode = () => {
-    for (const el of [address, gateway, dns]) el.disabled = mode.value === 'dhcp'
-  }
-  mode.addEventListener('change', updateMode)
-  const digest = node('input')
-  digest.placeholder = '可选：备份的 SHA-256，用于校验上传字节'
-  digest.pattern = '[a-fA-F0-9]{64}'
-  const digestLabel = node('label', '备份 SHA-256（建议填写）')
-  digestLabel.append(digest)
-  const submit = node('button', '导入为新容器', 'primary')
-  submit.type = 'submit'
-  form.append(fileLabel, digestLabel, nameLabel, bridgeLabel, modeLabel, addressLabel, gatewayLabel, dnsLabel, submit)
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault()
+}
+function removeArchive(kind, a) {
+  try {
+    const backup = kind === 'exports'
+    const label = backup ? '备份' : '快照'
+    confirmRemoval(label, a.name, async () => {
+      const body = { [backup ? 'export' : 'snapshot']: a.name, sha256: a.sha256 }
+      const result = await post('lxc/' + kind + '/delete', body)
+      if (result?.ok !== true) throw new Error('删除结果未确认，请刷新核实。')
+      $('#modal').close()
+      notice('已删除' + label + ' ' + a.name)
+      await reloadAfterWrite()
+    })
+  } catch(err) { notice(err.message,true) }
+}
+async function importArchive(form) {
+    const { file, name, bridge, mode, address, gateway, dns, digest } = form.elements
+    const submit = form.querySelector('button')
     if (submit.disabled || !file.files.length) return
+    const finish = ui.begin('上传并导入容器备份')
     const options = {}
     if (name.value.trim()) options.name = name.value.trim()
     if (bridge.value) options.bridge = bridge.value
@@ -885,16 +760,14 @@ function renderLxcArchives() {
       notice('已导入为新容器 ' + (result.config?.id || '') + '（SHA-256 ' + String(result.sha256 || '').slice(0, 16) +
         '…，默认保持停止，请核对网桥与地址后启动）。')
       form.reset()
-      updateMode()
-      await load()
+      mode.dispatchEvent(new Event('change'))
+      await reloadAfterWrite()
     } catch (err) {
       notice(err.message, true)
     } finally {
+      finish()
       submit.disabled = false
     }
-  })
-  host.append(node('h3', '导入备份为新容器'),
-    node('p', '归档未加密，可能含口令、密钥和订阅。只导入可信备份，建议核对完整摘要。新容器默认停止。', 'caption'), form)
 }
 function renderMoveCache() {
   if (!isLxc()) return
@@ -910,7 +783,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.0.2 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.0 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1052,7 +925,6 @@ async function verifyArtifact(a) {
       throw new Error('校验结果与清单不符，请刷新后复核。')
     const scope = structure ? '结构检查通过。' : '未检查插件包结构。'
     notice([a.name, a.version].filter(Boolean).join(' ') + '：本次读取的大小和 SHA-256 与清单一致。' + scope + '未验证发布者签名，不代表已安装或可运行。')
-    $('#notice').scrollIntoView({ block: 'nearest' })
   } catch (err) {
     if (checking === scan)
       throw scan.controller.signal.aborted ? new Error('校验超时，结果未确认。') : err
@@ -1152,7 +1024,6 @@ function ruby24Notice(report, members) {
   if (bad.length) message.push('不符或不可读：' + bad.join('、') + '。')
   message.push('未检查来宾兼容性，不代表已安装。')
   notice(message.join(''), bad.length > 0)
-  $('#notice').scrollIntoView({ block: 'nearest' })
 }
 async function ruby24Action(mode, members) {
   if (!snapshot || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute ||
@@ -1402,7 +1273,7 @@ function snapshotAge() {
   return Math.max(0, performance.now() - clock, Date.now() - wall)
 }
 function canRefreshDashboard() {
-  return key && automatic.checked && !document.hidden &&
+  return key && !ui.pending.value.length && automatic.checked && !document.hidden &&
     !$('dialog[open], button[aria-busy], #checks :focus-visible, #issues :focus-visible') &&
     !transfers.busy && !checking && !queued.size && !polling && ![...jobs.values()].some((j) => j.status === 'running') &&
     !entries.some((row) => row.config.trialUntil)
@@ -1568,7 +1439,7 @@ async function load(background = false) {
 }
 function modal(title, content) {
   $('#modalTitle').textContent = title
-  $('#modalNotice').hidden = true
+  notice('')
   $('#modalBody').replaceChildren(...content)
   if (!$('#modal').open) $('#modal').showModal()
   $('#modal').scrollTop = $('#modalBody').scrollTop = 0
@@ -1591,58 +1462,18 @@ function confirmRemoval(kind, target, remove) {
     actions
   ])
 }
-function instanceCard(row) {
-  const c = row.config
-  const root = node('article', null, 'address-row instance-card')
-  const title = node('div', null, 'row')
-  const running = row.state === 'running', stopped = row.state === 'stopped'
-  const tone = running ? 'good' : stopped ? 'muted' : 'wait'
-  title.append(node('h3', c.name || c.id), node('span', stateLabel[row.state] || '未确认', 'badge ' + tone))
-  const ipv4 = (row.addresses || []).filter((a) => !a.includes(':'))
-  const data = node('dl')
-  for (const [label, value] of [
-    ['实际 IPv4', ipv4.join('、') || (running ? '未获取' : '—')],
-    ['配置 IPv4', c.addressMode === 'dhcp' ? '上游 DHCP' : c.address],
-    ['MAC', c.mac],
-    ['目标网桥', c.bridge],
-    ['OVS 端口 / 链路', row.ovsPort > 0 ? row.ovsPort + ' / ' + (row.ovsLink || '未知') : '未接入'],
-    ['宿主 veth', row.veth],
-    [row.limitsConfigured ? '内存上限 / CPU 配额' : '计划内存 / CPU（限制未核实）', c.memoryMiB + ' MiB / ' + c.vcpus + ' 核'],
-    ['上游网关', c.gateway],
-    ['DNS', c.dns?.join('、')]
-  ]) {
-    const cell = node('div')
-    cell.append(node('dt', label), node('dd', value || '—'))
-    data.append(cell)
-  }
-  root.append(title, node('p', [c.id, c.imageId, row.pid && 'PID ' + row.pid].filter(Boolean).join(' · '), 'caption'), data)
-  if (snapshot.instanceError || !snapshot.lxcControl) {
-    root.append(node('p', snapshot.instanceError || '本机控制不可用', 'wait'))
-    return root
-  }
-  const actions = node('div', null, 'actions')
-  if (running) {
-    actions.append(button('停止', () => act(c, 'stop')), button('安装 OpenClash', () => installOpenClash(c)))
-  } else if (stopped) {
-    actions.append(button('启动', () => act(c, 'start'), 'primary'),
-      button('导出备份', () => exportContainer(c)), button('创建快照', () => snapshotContainer(c)),
-      button('恢复快照', () => restoreSnapshot(c)))
-  }
-  actions.append(button('网络诊断', () => diagnose(c)))
-  if (stopped) actions.append(button('删除容器', () =>
-    confirmRemoval('容器', c.name + ' · ' + c.id, () => act(c, 'remove')), 'quiet danger'))
-  root.append(actions)
-  return root
-}
 function renderInstances(rows) {
   entries = rows
-  const el = $('#instances')
+  const el = $('#other-instances')
   if (isLxc()) {
-    const empty = snapshot.lxcControl ? '尚未创建容器。请先准备 rootfs 或系统盘镜像，再填写下方配置。' : '未接入本机容器控制。'
-    if (rows.length) el.replaceChildren(...rows.map(instanceCard))
-    else el.replaceChildren(node('p', snapshot.instanceError || empty, 'muted'))
+    ui.containers.value = {
+      rows, bridges, enabled: snapshot.lxcControl, warning: snapshot.instanceError,
+      packages: [...snapshot.files.values()].filter(a => a.cached === true &&
+        ['openclash-ipk', 'openclash-apk'].includes(a.id))
+    }
     return
   }
+  ui.containers.value = null
   if (!rows.length) {
     el.replaceChildren(
       node('p', snapshot.instanceError || (snapshot.review ? '未直接管理容器。原生 LXC 的本机核对与网络计划、Incus 快照相互独立。' : '尚无实例。'), 'muted')
@@ -1761,6 +1592,13 @@ async function act(c, action, value) {
   const result = await post('instances/' + c.id + '/' + action, value)
   if (result?.ok !== true) throw new Error('操作结果未确认，请刷新核对，不要直接重复操作。')
   $('#modal').close()
+  if (isLxc()) {
+    const expected = { start:'running', stop:'stopped', remove:'removed' }[action]
+    if (result.state !== expected) throw new Error('未收到预期状态，请刷新核实。')
+    notice((c.name || c.id) + ({start:' 已启动，网络已就绪',stop:' 已停止，可以编辑配置',remove:' 已删除'})[action])
+    await reloadAfterWrite()
+    return
+  }
   notice('')
   await load()
   if (key && action === 'review') {
@@ -1770,53 +1608,65 @@ async function act(c, action, value) {
     notice('副本 ' + c.id + ' 已映射到 ' + value.bridge + '。请断网启动，核对来宾设置。')
   }
 }
-async function installOpenClash(c) {
-  if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
-  const cached = [...snapshot.files.values()].filter((a) => a.cached === true &&
-    (a.id === 'openclash-ipk' || a.id === 'openclash-apk'))
-  if (!cached.length) throw new Error('请先在「依赖」中下载 OpenClash 的 IPK 或 APK。')
-  const form = node('form', null, 'fields')
-  const label = node('label', '选择与来宾包管理器匹配的包')
-  const select = node('select')
-  for (const a of cached) select.add(new Option(a.name + ' · ' + a.version, a.id))
-  label.append(select)
-  const submit = node('button', '开始安装', 'primary')
-  submit.type = 'submit'
-  form.append(label, submit)
-  const done = (result) => {
-    $('#modal').close()
-    notice(result.installed
-      ? 'OpenClash 已安装到容器 ' + (c.name || c.id) + '（' + result.manager + '）。'
-      : '安装命令已执行，但未在来宾中确认到 OpenClash，请查看容器日志。', !result.installed)
-    return load()
+// A refresh failure is not a failed write. Never replay the action.
+async function reloadAfterWrite() {
+  try {
+    await load()
+    if (snapshot?.instanceError) throw new Error(snapshot.instanceError)
+  } catch (err) {
+    if (key) notice('操作已完成，但无法刷新实例状态。请稍后刷新核实。' + err.message, true)
   }
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault()
-    submit.disabled = true
-    try {
-      const result = await post('instances/' + c.id + '/install', { artifactId: select.value })
-      await done(result)
-    } catch (err) {
-      submit.disabled = false
-      notice(err.message, true)
-    }
-  })
-  modal('安装 OpenClash · ' + (c.name || c.id), [
-    node('p', '软件包由本机服务送入容器，并使用来宾自己的包管理器安装；依赖由来宾软件源解析。25 系列使用 APK，24 系列使用 IPK。', 'muted'),
-    form
-  ])
+}
+async function runContainer(row, action) {
+  const c = row.config
+  if (ui.pending.value.some(op => op.target === c.id)) return
+  const labels = {start:'启动并等待网络就绪',stop:'停止容器',export:'生成备份',snapshot:'创建快照',
+    'confirm-remove':'删除容器',restore:'读取快照',diagnose:'检查网络',remove:'删除容器'}
+  const finish = ui.begin(labels[action] + ' · ' + (c.name || c.id), c.id)
+  notice('')
+  try {
+    requireFreshLxc()
+    if (action === 'remove') {
+      confirmRemoval('容器', c.name + ' · ' + c.id, () => runContainer(row, 'confirm-remove'))
+    } else if (action === 'confirm-remove') await act(c, 'remove')
+    else if (action === 'start' || action === 'stop') await act(c,action)
+    else await ({ export:exportContainer, snapshot:snapshotContainer, restore:restoreSnapshot, diagnose })[action](c)
+  } catch (err) {
+    if (key) notice(err.message, true)
+    // A start may have succeeded while the network readiness check failed.
+    if (key && ['start','stop'].includes(action)) await load().catch(() => {})
+  } finally { finish() }
+}
+async function saveContainer(row, action, data, close) {
+  const c = row.config
+  requireFreshLxc()
+  const editing = action === 'configure'
+  const finish = ui.begin((editing ? '保存配置' : '安装并核实 OpenClash') + ' · ' + c.name, c.id)
+  notice('')
+  try {
+    const result = await post('instances/' + c.id + '/' + action, data)
+    if (editing && (result?.ok !== true || result.state !== 'stopped'))
+      throw new Error('未确认配置保存结果，请刷新核实。')
+    close()
+    if (editing) notice(data.name + ' 配置已保存，下次启动生效。')
+    else if (result?.installed === true) {
+      renderInstances(entries.map(item => item.config.id === c.id ? {...item,openClash:'installed'} : item))
+      notice(c.name + ' · OpenClash 已安装')
+    } else notice('安装命令已执行，来宾包数据库尚未确认安装。请刷新核实。', true)
+    await reloadAfterWrite()
+  } finally { finish() }
 }
 async function exportContainer(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
   const archive = await post('instances/' + c.id + '/export', {})
   notice('已生成备份 ' + archive.name + '（' + transfers.sizeLabel(archive.size) + '），可在「迁移」页下载。')
-  await load()
+  await reloadAfterWrite()
 }
 async function snapshotContainer(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
   const archive = await post('instances/' + c.id + '/snapshot', {})
   notice('已创建快照 ' + archive.name + '（' + transfers.sizeLabel(archive.size) + '）。')
-  await load()
+  await reloadAfterWrite()
 }
 async function restoreSnapshot(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
@@ -1833,16 +1683,18 @@ async function restoreSnapshot(c) {
   form.append(label, submit)
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
+    if (submit.disabled) return
     submit.disabled = true
+    const finish = ui.begin('正在从快照恢复 · ' + c.name, c.id)
     try {
       await post('instances/' + c.id + '/restore', { snapshot: select.value })
       $('#modal').close()
       notice('已从快照恢复容器 ' + (c.name || c.id) + '。')
-      await load()
+      await reloadAfterWrite()
     } catch (err) {
       submit.disabled = false
       notice(err.message, true)
-    }
+    } finally { finish() }
   })
   modal('恢复快照 · ' + (c.name || c.id), [
     node('p', '恢复会覆盖该容器当前的 rootfs 与配置，请先确认已停止并已备份重要数据。', 'wait'),
@@ -1947,7 +1799,9 @@ const jobNames = { create: '创建实例', download: '下载依赖', export: '�
 let pollTimer, polling = false
 const canPoll = (j) => j.status === 'running' && j.misses < 3
 function track(j, subject, artifact) {
+  if (!j?.id) throw new Error('未收到任务编号，请刷新确认提交结果。')
   jobs.set(j.id, { ...j, subject, artifact, misses: 0 })
+  notice([jobNames[j.kind] || j.kind, subject, '已提交，请查看后台任务'].filter(Boolean).join(' · '))
   renderJobs()
   schedulePoll()
 }
@@ -1968,11 +1822,15 @@ async function pollJobs() {
         if (next.id !== job.id || !['running', 'done', 'failed'].includes(next.status))
           throw new Error('任务状态不完整')
         jobs.set(job.id, { ...next, subject: job.subject, artifact: job.artifact, misses: 0 })
-        ended ||= next.status !== 'running'
+        if (next.status !== 'running') {
+          ended = true
+          notice([jobNames[job.kind] || job.kind, job.subject, next.status === 'done' ? '已完成' : next.error || '任务失败'].filter(Boolean).join(' · '), next.status === 'failed')
+        }
       } catch (err) {
         // A failed status lookup does not mean the server stopped its work.
         job.misses++
         job.readError = err.message
+        if (!canPoll(job)) notice('任务状态未确认，请在后台任务中重新查询。', true)
       }
     }))
     if (!key || current !== session) return
@@ -1989,31 +1847,20 @@ async function pollJobs() {
 function renderJobs() {
   fileState()
   updateDownloadButtons()
-  $('#jobsWrap').hidden = !jobs.size
-  $('#jobs').replaceChildren(
-    ...[...jobs.values()].reverse().map((j) => {
-      const label = [jobNames[j.kind] || j.kind, j.subject].filter(Boolean).join(' · ')
-      if (j.status === 'failed') return item(label, '失败：' + (j.error || '未提供原因'))
-      if (j.status === 'done') return item(label, j.kind === 'export' ? '已生成迁移包，电脑保存结果请另行核对。' : '已完成')
-      if (j.misses) {
-        const retry = button('重新查询', () => {
-          j.misses = 0
-          renderJobs()
-          schedulePoll()
-        })
-        return item(label, '状态未确认：' + j.readError + (canPoll(j) ? ' · 正在重试' : ''), canPoll(j) ? [] : [retry])
-      }
-      if (!(j.total > 0 && j.done >= 0)) return item(label, '处理中…')
-      const percent = Math.min(100, Math.floor(100 * j.done / j.total))
-      const row = item(label, percent === 100 ? '已传输，正在处理…' : '已传输 ' + percent + '%')
-      const progress = node('progress')
-      progress.max = 100
-      progress.value = percent
-      progress.setAttribute('aria-label', label)
-      row.firstChild.append(progress)
-      return row
-    })
-  )
+  ui.jobs.value = [...jobs.values()].reverse().map(j => {
+    const label = [jobNames[j.kind] || j.kind, j.subject].filter(Boolean).join(' · ')
+    const view = { id:j.id, label, status:j.status, detail:'处理中…' }
+    if (j.status === 'failed') view.detail = '失败：' + (j.error || '未提供原因')
+    else if (j.status === 'done') view.detail = j.kind === 'export' ? '已生成迁移包，电脑保存结果请另行核对。' : '已完成'
+    else if (j.misses) {
+      view.detail = '状态未确认：' + j.readError + (canPoll(j) ? ' · 正在重试' : '')
+      if (!canPoll(j)) view.retry = () => { j.misses = 0; renderJobs(); schedulePoll() }
+    } else if (j.total > 0 && j.done >= 0) {
+      view.percent = Math.min(100, Math.floor(100 * j.done / j.total))
+      view.detail = view.percent === 100 ? '已传输，正在处理…' : '已传输 ' + view.percent + '%'
+    }
+    return view
+  })
 }
 function renderExports() {
   const label = $('#export-index')
@@ -2106,7 +1953,6 @@ onForm('#artifactImport', async (d) => {
   if (result?.imported !== true) throw new Error('未收到入库确认，请刷新核实。')
   $('#artifactImport').reset()
   notice(isLxc() ? '摘要与结构检查通过，尚未验证启动。' : '镜像摘要核对通过，尚未验证启动。')
-  $('#notice').scrollIntoView({ block: 'nearest' })
   await load()
 })
 onForm('#import', async (d) => {
@@ -2125,7 +1971,6 @@ onForm('#import', async (d) => {
     throw new Error('已收到导入回执，未能核对新实例。请刷新，不要重复导入。')
   notice('已导入副本 ' + copy.id + '。' + holdNote(present.config))
 })
-$$('[data-target]').forEach((el) => el.addEventListener('click', () => go(el.dataset.target)))
 function lock(event) {
   key = ''
   session++
@@ -2151,13 +1996,13 @@ function lock(event) {
   snapshot = lastPlan = undefined
   metric('#guest', '')
   metric('#guest-note', '')
-  $('#jobsWrap').hidden = true
+  ui.reset()
   $('#lxc-migration').hidden = $('#kvm-migration').hidden = true
   $('#login').hidden = false
   $$('#workspace form').forEach((form) => form.reset())
   updateAddressFields()
-  $$('#modalBody, #jobs, #exports, #export-index, #move-host, #move-cache, #move-result, #move-scope, ' +
-     '#addresses, #lxc-archives, #instances, #checks, #issues, #artifacts, #host, ' +
+  $$('#modalBody, #exports, #export-index, #move-host, #move-cache, #move-result, #move-scope, ' +
+     '#other-instances, #checks, #issues, #artifacts, #host, ' +
      '#file-state, #bridge-names, .link-list, #create-note, #create [name=bridge], #create [name=imageId]').forEach(
     (el) => el.replaceChildren()
   )
@@ -2232,10 +2077,6 @@ async function bootstrap() {
 }
 bootstrap()
 $('#close').addEventListener('click', () => $('#modal').close())
-$('#refresh').addEventListener('click', () => {
-  notice('')
-  load().catch((e) => notice(e.message, true))
-})
 function updateAddressFields() {
   const dhcp = $('#create [name=addressMode]').value === 'dhcp'
   for (const field of $$('[data-static]')) {

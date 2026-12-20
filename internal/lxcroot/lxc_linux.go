@@ -73,7 +73,22 @@ type Storage struct {
 	MaxArchive int64     `json:"maxArchive"`
 }
 
+// Settings intentionally excludes identity, MAC, image and any host path.
+type Settings struct {
+	Revision    string   `json:"revision"`
+	Name        string   `json:"name"`
+	Bridge      string   `json:"bridge"`
+	MemoryMiB   int      `json:"memoryMiB"`
+	VCPUs       int      `json:"vcpus"`
+	AddressMode string   `json:"addressMode"`
+	Address     string   `json:"address,omitempty"`
+	Gateway     string   `json:"gateway,omitempty"`
+	DNS         []string `json:"dns,omitempty"`
+}
+
 type InstanceView struct {
+	Revision         string       `json:"revision"`
+	OpenClash        string       `json:"openClash"`
 	LimitsConfigured bool         `json:"limitsConfigured"`
 	Config           InstanceSpec `json:"config"`
 	State            string       `json:"state"`
@@ -169,6 +184,7 @@ type InstallResult struct {
 }
 
 type Command struct {
+	Settings *Settings      `json:"settings,omitempty"`
 	SHA256   string         `json:"sha256,omitempty"`
 	Op       string         `json:"op"`
 	ID       string         `json:"id,omitempty"`
@@ -392,4 +408,12 @@ func (c Client) LXCDiagnose(ctx context.Context, id string) (Diagnose, error) {
 func (c Client) LXCAction(ctx context.Context, id, action string) (string, error) {
 	res, err := c.timed(ctx, Command{Op: "action", ID: id, Action: action}, 300*time.Second)
 	return res.State, err
+}
+
+func (c Client) LXCConfigure(ctx context.Context, id string, settings Settings) error {
+	res, err := c.timed(ctx, Command{Op: "configure", ID: id, Settings: &settings}, 60*time.Second)
+	if err == nil && res.State != "stopped" {
+		return errCommand
+	}
+	return err
 }

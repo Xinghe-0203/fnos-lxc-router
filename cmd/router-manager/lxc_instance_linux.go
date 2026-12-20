@@ -88,12 +88,24 @@ func (s *Server) lxcInstanceAction(w http.ResponseWriter, r *http.Request) {
 	}
 	id, action := r.PathValue("id"), r.PathValue("action")
 	switch action {
-	case "start", "stop", "remove", "diagnose", "install", "export", "snapshot", "restore":
+	case "configure", "start", "stop", "remove", "diagnose", "install", "export", "snapshot", "restore":
 	default:
-		failure(w, 409, "LXC 仅支持启动、停止、删除、诊断、安装、导出、快照和恢复")
+		failure(w, 409, "LXC 仅支持配置、启动、停止、删除、诊断、安装、导出、快照和恢复")
 		return
 	}
 	switch action {
+	case "configure":
+		var settings lxcroot.Settings
+		if r.URL.RawQuery != "" || decode(w, r, &settings) != nil || len(settings.Revision) != 64 {
+			failure(w, 400, "配置无效，请刷新实例后重试")
+			return
+		}
+		if err := (lxcroot.Client{}).LXCConfigure(r.Context(), id, settings); err != nil {
+			failure(w, 409, err.Error())
+			return
+		}
+		jsonOut(w, 200, map[string]any{"ok": true, "state": "stopped"})
+		return
 	case "install":
 		s.lxcInstall(w, r, id)
 		return

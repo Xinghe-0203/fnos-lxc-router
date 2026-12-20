@@ -135,6 +135,12 @@ func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 			return res
 		}
 		res.OK, res.State = true, "stopped"
+	case "configure":
+		if err := configureLXC(ctx, cmd.ID, cmd.Settings); err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.OK, res.State = true, "stopped"
 	case "action":
 		state, err := actLXC(ctx, cmd.ID, cmd.Action)
 		if err != nil {
@@ -392,6 +398,7 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 		state, pid := lxcStatePID(ctx, id)
 		port, link := ovsPort(ctx, id)
 		items = append(items, lxcroot.InstanceView{
+			Revision: configRevision(meta), OpenClash: openClashState(filepath.Join(lxcStore, id, "rootfs")),
 			LimitsConfigured: limitsConfigured(filepath.Join(lxcStore, id), spec),
 			Config:           spec, State: state, Connected: state == "running" && link == "up",
 			Veth: vethName(id), OVSPort: port, OVSLink: link,
@@ -408,7 +415,7 @@ func lxcInfo(ctx context.Context, id string, flag string) string {
 		return ""
 	}
 	out, err := runFixed(ctx, info, "-P", lxcStore, "-n", id, flag)
-	if err != nil && out == "" {
+	if err != nil {
 		return ""
 	}
 	return out
@@ -913,7 +920,8 @@ func verifyExtractedRootFS(root string) error {
 // addressInUse reports a host-side conflict for a planned static guest
 // address: a complete ARP entry on the selected bridge, an address already
 // assigned on this host, or another managed container using the same IP.
-func addressInUse(bridge, ip string) bool {
+func addressInUse(bridge, ip string) bool { return addressConflict(bridge, ip, "") }
+func addressConflict(bridge, ip, exceptID string) bool {
 	if net.ParseIP(ip) == nil {
 		return false
 	}
@@ -966,7 +974,7 @@ func addressInUse(bridge, ip string) bool {
 			if json.Unmarshal(meta, &other) != nil {
 				continue
 			}
-			if other.AddressMode != "static" {
+			if entry.Name() == exceptID || other.AddressMode != "static" {
 				continue
 			}
 			if guestIP(other.Address) == ip {
@@ -1189,6 +1197,9 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 	}
 	switch action {
 	case "start":
+		if _, err := os.Lstat(filepath.Join(dir, ".configure")); !errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("上次配置未完成，请核对配置与备份后再启动")
+		}
 		state := lxcState(ctx, id)
 		if state == "running" {
 			return "running", nil

@@ -54,7 +54,7 @@ class Pair(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.dir = Path(td.name).resolve()
         self.bundle = self.dir / "external"
-        self.pair = {"app": "fnos-router", "version": "1.0.2", "target": "1.2.1202", "arch": "amd64",
+        self.pair = {"app": "fnos-router", "version": "1.1.0", "target": "1.2.1202", "arch": "amd64",
                      "packageSha256": sha("package"), "inputsSha256": sha("inputs"),
                      "binaries": {n: sha(n) for n in h.TOOLS}}
         self.files = {"pair.json": h.canonical(self.pair), h.OBSERVER: h.OBSERVER.encode(), h.REVIEW: h.REVIEW.encode()}
@@ -286,7 +286,7 @@ class Pair(unittest.TestCase):
                 mock.patch.object(h.shutil, "which", return_value="/trusted/go"), \
                 mock.patch.object(h, "command", side_effect=call), \
                 mock.patch.object(h, "package", return_value={"os_min_version":"1.1.3100",
-                                                            "appname":"fnos-router","version":"1.0.2"}):
+                                                            "appname":"fnos-router","version":"1.1.0"}):
             with self.assertRaisesRegex(h.Hold, "package_pin_mismatch"):
                 h.build(self.dir, "1"*40, "1.2.1202", package, sha("foreign"))
             with self.assertRaisesRegex(h.Hold, "invalid_build_pin"):

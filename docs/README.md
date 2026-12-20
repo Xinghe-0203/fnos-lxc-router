@@ -1,6 +1,6 @@
 # 飞牛旁路由管理器：使用与维护
 
-**1.0.2 快速入口**　[版本记录与升级步骤](../CHANGELOG.md) · [手动管理员包](../packaging/fpk/manual.zh-CN.md) · [迁移](migration.md) · [普通预览包](../packaging/fpk/README.md)
+**1.1.0 快速入口**　[版本记录与升级步骤](../CHANGELOG.md) · [手动管理员包](../packaging/fpk/manual.zh-CN.md) · [迁移](migration.md) · [普通预览包](../packaging/fpk/README.md)
 
 先从[项目首页](../README.md)核对能力和生产发布状态。尚无签名并通过完整验收的正式 FPK；隔离测试请先读[安装与升级边界](../packaging/fpk/README.md)，排障先看[实测记录](validation.zh-CN.md)和下方对应入口。
 

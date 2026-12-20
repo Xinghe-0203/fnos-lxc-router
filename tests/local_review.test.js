@@ -57,7 +57,7 @@ function fixture(...responses) {
 }
 
 test('the form is opt-in, and no hidden client field can select a target', () => {
-  const page = fs.readFileSync(path.join(dir, 'index.html'), 'utf8')
+  const page = fs.readFileSync(path.join(dir, 'index.html'), 'utf8') + fs.readFileSync(path.join(__dirname, '../frontend/App.html'), 'utf8')
   assert.match(page, /src="\.\/review\.js"[\s\S]*src="\.\/app\.js"/)
   const form = page.match(/<form id="review-form"[^>]+hidden>([\s\S]*?)<\/form>/)[1]
   assert.equal((form.match(/<input /g) || []).length, 1)

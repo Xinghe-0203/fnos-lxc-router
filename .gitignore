@@ -9,3 +9,4 @@ __pycache__/
 *.fpk.sha256
 fnos-router*-signer-input*.tar
 fnos-router*-signer-input*.tar.sha256
+/frontend/node_modules/

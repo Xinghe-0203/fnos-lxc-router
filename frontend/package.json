@@ -1,0 +1,12 @@
+{
+  "dependencies": {
+    "@vue/compiler-dom": "3.5.46",
+    "esbuild": "0.28.2",
+    "vue": "3.5.46"
+  },
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  }
+}

@@ -200,7 +200,7 @@ func TestManualLifecycle(t *testing.T) {
 		c.action = step.action
 		if c.action == "upgrade_callback" {
 			c.previous = c.Version
-			c.Version = "1.0.2"
+			c.Version = "1.1.0"
 			c.Service = strings.Repeat("e", 64)
 		}
 		if transition(c, m.saved, m) != nil || m.saved.Phase != step.phase {
@@ -297,7 +297,7 @@ func (m *model) prepareHost() error {
 func TestReinstallAfterInterruptedUpgrade(t *testing.T) {
 	old := record{identity: fixture(), Phase: "upgrade"}
 	c := call{identity: old.identity, action: "setup"}
-	c.Version = "1.0.2"
+	c.Version = "1.1.0"
 	c.Manager = strings.Repeat("e", 64)
 	c.Service = strings.Repeat("f", 64)
 	m := &model{saved: old}
