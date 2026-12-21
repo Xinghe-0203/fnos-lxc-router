@@ -1,6 +1,6 @@
 # 生产发布验收单
 
-**1.1.0 生产状态待验收。** 手动管理员包已包含真实 LXC 操作和归档管理，按[当前权限清单](manual-admin-acceptance.zh-CN.md)和[版本记录](../CHANGELOG.md)复测。以下带提交号的旧候选记录保留作追溯，其中的独立密钥与面板功能限制仅适用于对应旧构建。
+**1.1.1 生产状态待验收。** 手动管理员包已包含真实 LXC 操作和归档管理，按[当前权限清单](manual-admin-acceptance.zh-CN.md)和[版本记录](../CHANGELOG.md)复测。以下带提交号的旧候选记录保留作追溯，其中的独立密钥与面板功能限制仅适用于对应旧构建。
 
 **结论：不放行。** [候选 `6f5fef8`](https://github.com/Xinghe-0203/fnos-lxc-router/commit/6f5fef80ffbf45aabce6be35077daf2d9b99eef8) 的 [源代码 CI](https://github.com/Xinghe-0203/fnos-lxc-router/actions/runs/49370444149) 已通过；在云端以两种不同的构建权限掩码生成无签名 FPK，归档权限与助手载荷核对通过。这不是应用中心验签或飞牛安装结果。候选包含 [root 本机根盘准备工具](../cmd/router-lxc-seed/README.md)、[独立 root 核对入口](native-review.zh-CN.md)和 [OVS 只读预检](../internal/lxcnic/activation.zh-CN.md)。网页面板以普通包账户运行，预检不接网。飞牛上的原生启停、实际转发和换机恢复仍未验证；请勿把家庭网关或 DNS 指向候选地址。
 

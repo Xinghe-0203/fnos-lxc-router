@@ -6,21 +6,37 @@ set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset wizard_control_key TRIM_API_TOKEN BASH_ENV ENV CDPATH
-deny() { echo "@HOOK@ 第 $BASH_LINENO 行检查未通过，请核对安装身份、权限和本版确认词。" >&2; exit 1; }
+deny() {
+    echo "@HOOK@ 第 $BASH_LINENO 行检查未通过，${1:-请核对安装身份和程序权限。}" >&2
+    exit 1
+}
 [[ $UID == 0 && $EUID == 0 && ${TRIM_APPNAME:-} == fnos-router &&
    ${TRIM_RUN_UID:-} == 0 && ${TRIM_RUN_GID:-} == 0 ]] || deny
 # BEGIN reviewed wizard checks
 action='@HOOK@'
+confirm_upgrade() {
+    [[ ${TRIM_APP_STATUS:-} == UPGRADE ]] || deny '需要飞牛升级流程。'
+    [[ ${wizard_confirm_backup:-} == BACKUP &&
+       ${wizard_confirm_upgrade_@SUFFIX@:-} == UPDATE-@VERSION@ &&
+       ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ ]] ||
+        deny '升级确认不完整，请核对备份、更新和管理员模式三项确认。'
+}
 case "$action" in
     install_init|install_callback)
-        [[ ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} &&
-           ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ ]] || deny
+        # fnOS also invokes the incoming install hooks during replacement.
+        # Only upgrade_callback may consume the old controller's sealed record.
+        if [[ ${TRIM_APP_STATUS:-} == UPGRADE ]]; then
+            confirm_upgrade
+            exit 0
+        fi
+        [[ ${TRIM_APP_STATUS:-} == INSTALL && -z ${TRIM_OLD_APPVER:-} ]] ||
+            deny '无法确认独立安装，请核对应用中心的操作类型与旧版本。'
+        [[ ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ ]] ||
+            deny '请核对本版管理员模式确认词。'
         [[ $action != install_init ]] || exit 0
         action=setup ;;
     upgrade_init|upgrade_callback)
-        [[ ${TRIM_APP_STATUS:-} == UPGRADE && ${wizard_confirm_backup:-} == BACKUP &&
-           ${wizard_confirm_upgrade_@SUFFIX@:-} == UPDATE-@VERSION@ &&
-           ${wizard_local_root_@SUFFIX@:-} == LOCAL-ROOT-@VERSION@ ]] || deny ;;
+        confirm_upgrade ;;
     uninstall_init)
         if [[ ${TRIM_APP_STATUS:-} == UPGRADE && ${wizard_confirm_backup:-} == BACKUP ]]; then
             action=seal-upgrade

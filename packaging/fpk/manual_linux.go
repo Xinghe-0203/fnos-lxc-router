@@ -678,7 +678,7 @@ func run() error {
 		return refused
 	}
 	m := machine{c, dir}
-	if !setup {
+	if !setup && c.action != "upgrade_callback" {
 		if err := m.prepareHost(); err != nil {
 			return err
 		}

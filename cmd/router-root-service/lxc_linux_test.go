@@ -83,3 +83,53 @@ func TestVerifyExtractedRootFSRequiresFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLXCStateWithPID(t *testing.T) {
+	for _, v := range []struct {
+		raw, state string
+		pid        int
+	}{
+		{"State:          RUNNING\nPID:            1234\n", "running", 1234},
+		{"State: STOPPED\nPID: -1", "stopped", 0},
+		{"State: RUNNING\nPID: unknown", "running", 0},
+		{"PID: 1234", "unknown", 0},
+	} {
+		if state, pid := parseStatePID(v.raw); state != v.state || pid != v.pid {
+			t.Errorf("state=%s pid=%d", state, pid)
+		}
+	}
+}
+
+func TestBootLogMarkerAndRemoval(t *testing.T) {
+	dir := t.TempDir()
+	path := "rootfs/etc/fnos-boot.log"
+	for _, tc := range []struct {
+		raw  string
+		done bool
+	}{
+		{"rcS finished", false}, {"not boot driver: rcS finished", false},
+		{"startup warnings\nboot driver: rcS finished\n", true},
+	} {
+		if writeGuestFile(dir, path, []byte(tc.raw)) != nil || guestBootDone(dir) != tc.done {
+			t.Fatal(tc)
+		}
+	}
+	if clearBootLog(dir) != nil || guestBootDone(dir) || clearBootLog(dir) != nil {
+		t.Fatal("stale marker")
+	}
+	external := t.TempDir()
+	sentinel := filepath.Join(external, "fnos-boot.log")
+	if os.WriteFile(sentinel, []byte("boot driver: rcS finished\n"), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	etc := filepath.Join(dir, "rootfs", "etc")
+	if os.Rename(etc, etc+"-old") != nil || os.Symlink(external, etc) != nil {
+		t.Fatal("fixture")
+	}
+	if guestBootDone(dir) || clearBootLog(dir) == nil {
+		t.Fatal("followed guest link")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatal("modified outside file")
+	}
+}

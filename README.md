@@ -6,7 +6,7 @@
 
 上图是 1.0.0 面板，使用模拟数据演示多实例布局。[查看版本变化与升级步骤](CHANGELOG.md) · [手机迁移页示例](docs/images/v1-migration-mobile.png)
 
-> **1.1.0 手动管理员包 · 未签名构建供本地验证**
+> **1.1.1 手动管理员包 · 未签名构建供本地验证**
 >
 > 这是一个需要 root 权限、仅供自己在 fnOS 上手动安装的本地包，**不是正式发行包**。它不提供发行签名、iStoreOS/OpenClash 发布者签名的独立核验或生产验收结论；首次使用请在隔离网段验证，不要把家庭设备的网关或 DNS 直接指向计划地址。标准包仍是只读预览，两者应用 ID 相同，不能并装，也不能互相覆盖升级。
 
@@ -95,9 +95,9 @@
 
 ### 安装手动管理员包
 
-1. 构建或取得 `packaging/fpk/dist/fnos-router-1.1.0-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
+1. 构建或取得 `packaging/fpk/dist/fnos-router-1.1.1-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
 2. 以飞牛管理员身份进入「应用中心 → 手动安装 → 从电脑上传」，选择该 `.fpk`。
-3. 安装向导要求确认词 **`LOCAL-ROOT-1.1.0`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
+3. 安装向导要求确认词 **`LOCAL-ROOT-1.1.1`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
 4. 从飞牛管理员桌面打开「飞牛旁路由」。应用只通过统一网关校验管理员身份，不需要输入管理密钥。
 5. 停止、升级或卸载前，控制器会先停止本应用创建的全部 LXC 容器并核对已停止；升级或卸载前请先自行导出备份。
 
@@ -190,7 +190,7 @@ FNPACK=/path/to/fnpack-1.3.4 \
   bash packaging/fpk/build-manual.sh packaging/fpk/.work/router-manager --build-unsigned
 ```
 
-构建产物为 `packaging/fpk/dist/fnos-router-1.1.0-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
+构建产物为 `packaging/fpk/dist/fnos-router-1.1.1-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
 
 0.1.8 手动管理员包实测环境：fnOS x86-64、内核 `6.18.18.c1274-trim`、iStoreOS 25.12.6、OpenClash v0.48.002。实测仅说明该包在该机可用，不代表生产验收或签名放行。
 

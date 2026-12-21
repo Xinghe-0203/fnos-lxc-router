@@ -71,8 +71,17 @@ func transition(c call, s record, h operations) error {
 		}
 		return h.save(idle)
 	case "upgrade_callback":
-		if s.Phase != "upgrade" || s.Version != c.previous || !c.sameInstallation(s.identity) || !h.quiet() {
-			return refused
+		if s.Phase != "upgrade" || s.Version != c.previous {
+			return errors.New("未找到与升级前版本匹配的停机记录，请保留安装和备份")
+		}
+		if !c.sameInstallation(s.identity) {
+			return errors.New("升级前后的应用账户或存储路径不一致")
+		}
+		if !h.quiet() || !h.installationStopped() {
+			return errors.New("无法确认旧服务和所有受管容器已经停止，请保留停机记录")
+		}
+		if err := h.prepareHost(); err != nil {
+			return err
 		}
 		return h.save(idle)
 	}

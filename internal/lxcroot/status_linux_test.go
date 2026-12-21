@@ -105,3 +105,22 @@ func TestOwnerAndMode(t *testing.T) {
 		}
 	}
 }
+
+func TestOperationLogLabels(t *testing.T) {
+	for _, tc := range []struct{ op, action, want string }{
+		{"import", "/tmp/private", "import"}, {"action", "start", "start"}, {"action", "unknown", ""},
+		{"snapshot-delete", "private.tar.gz", "snapshot-delete"}, {"list", "", ""}, {"unrecognized", "", ""},
+	} {
+		if got := operationName(Command{Op: tc.op, Action: tc.action}); got != tc.want {
+			t.Fatalf("unexpected label: %q", got)
+		}
+	}
+	ctx := context.Background()
+	if operationResult(ctx, Result{Error: "guest output"}, io.EOF) != "service-error" ||
+		operationResult(ctx, Result{}, errUnavailable) != "service-unavailable" ||
+		operationResult(ctx, Result{OK: true, Install: &InstallResult{}}, nil) != "install-unconfirmed" ||
+		operationResult(ctx, Result{OK: true, Diagnose: &Diagnose{Problems: []string{"private"}}}, nil) != "diagnostic-findings" ||
+		operationResult(ctx, Result{OK: true}, nil) != "ok" {
+		t.Fatal("incorrect log classification")
+	}
+}

@@ -53,6 +53,20 @@ class ManualChecks(unittest.TestCase):
         # Old wizard key environment must be ignored, not required or validated.
         self.wizard("install_callback", "setup", {**env, "wizard_control_key": "ignored"})
 
+    def test_nested_install_hooks_leave_upgrade_sealed(self):
+        # Reproduce the install_init gate that failed during the 1.1.0 upgrade.
+        env = {"TRIM_APP_STATUS": "UPGRADE", "TRIM_OLD_APPVER": "1.1.0",
+               "wizard_confirm_backup": "BACKUP",
+               "wizard_confirm_upgrade_" + self.suffix: "UPDATE-" + self.version, **self.consent}
+        for hook in ("upgrade_init", "install_init", "install_callback", "upgrade_callback"):
+            self.wizard(hook, "" if hook.startswith("install_") else hook, env)
+            for field in env:
+                if field.startswith("wizard_"):
+                    self.wizard(hook, None, {**env, field: "wrong"})
+                    self.wizard(hook, None, {k: v for k, v in env.items() if k != field})
+            for op in ("INSTALL", "START", "UNINSTALL", ""):
+                self.wizard(hook, None, {**env, "TRIM_APP_STATUS": op})
+
     def test_destructive_gates(self):
         upgrade = {"TRIM_APP_STATUS": "UPGRADE", "wizard_confirm_backup": "BACKUP",
                    "wizard_confirm_upgrade_" + self.suffix: "UPDATE-" + self.version, **self.consent}

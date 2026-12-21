@@ -409,12 +409,13 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 	return items, nil
 }
 
-func lxcInfo(ctx context.Context, id string, flag string) string {
+func lxcInfo(ctx context.Context, id string, flags ...string) string {
 	info := toolPath("lxc-info")
 	if info == "" || !lxcID.MatchString(id) {
 		return ""
 	}
-	out, err := runFixed(ctx, info, "-P", lxcStore, "-n", id, flag)
+	args := append([]string{"-P", lxcStore, "-n", id}, flags...)
+	out, err := runFixed(ctx, info, args...)
 	if err != nil {
 		return ""
 	}
@@ -422,15 +423,15 @@ func lxcInfo(ctx context.Context, id string, flag string) string {
 }
 
 func lxcState(ctx context.Context, id string) string {
-	state, _ := lxcStatePID(ctx, id)
+	state, _ := parseStatePID(lxcInfo(ctx, id, "-s"))
 	return state
 }
 
 func lxcStatePID(ctx context.Context, id string) (string, int) {
-	out := lxcInfo(ctx, id, "-s")
-	if out == "" {
-		return "unknown", 0
-	}
+	return parseStatePID(lxcInfo(ctx, id, "-s", "-p"))
+}
+
+func parseStatePID(out string) (string, int) {
 	state, pid := "unknown", 0
 	for _, line := range strings.Split(out, "\n") {
 		key, value, ok := strings.Cut(line, ":")
@@ -455,6 +456,9 @@ func lxcStatePID(ctx context.Context, id string) (string, int) {
 				pid = n
 			}
 		}
+	}
+	if state != "running" {
+		pid = 0
 	}
 	return state, pid
 }
@@ -535,18 +539,36 @@ func pingSummary(ctx context.Context, bin string, args ...string) string {
 	return "unknown"
 }
 
-// guestBootDone reports whether the guest boot driver finished the rc.d
-// scripts. The marker lives in the guest rootfs, so the host can read it
-// without entering the container.
-func guestBootDone(id string) bool {
-	raw, err := os.ReadFile(filepath.Join(lxcStore, id, "rootfs", "etc", "fnos-boot.log"))
-	if err != nil || len(raw) > 64<<10 {
+// Never follow guest-provided links when reading or clearing the boot marker.
+func guestBootDone(dir string) bool {
+	raw, err := readGuestFile(dir, "rootfs/etc/fnos-boot.log", 64<<10)
+	if err != nil {
 		return false
 	}
-	return strings.Contains(string(raw), "rcS finished")
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if line == "boot driver: rcS finished" {
+			return true
+		}
+	}
+	return false
 }
 
-func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
+func clearBootLog(dir string) error {
+	fd, err := openInRoot(dir, "rootfs/etc", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0, false)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	err = syscall.Unlinkat(fd, "fnos-boot.log")
+	if errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	return err
+}
+
+// Startup polls only host observations. lxc-attach is expensive during
+// boot and the gateway result is not a condition of readiness.
+func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 	if !lxcID.MatchString(id) {
 		return lxcroot.Diagnose{}, errors.New("实例标识无效")
 	}
@@ -561,13 +583,15 @@ func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 	d.OVSPort, d.OVSLink = ovsPort(ctx, id)
 	d.VethState = vethState(d.Veth)
 	d.Addresses = lxcAddresses(ctx, id)
-	d.Gateway = meta.Gateway
-	if !guestBootDone(id) {
-		d.Problems = append(d.Problems, "来宾启动脚本尚未完成（ubusd/netifd/DNS 可能仍在启动）")
+	if meta.AddressMode == "static" {
+		d.Gateway = meta.Gateway
 	}
 	if d.State != "running" {
 		d.Problems = append(d.Problems, "容器未运行（当前状态："+d.State+"）")
 		return d, nil
+	}
+	if !guestBootDone(dir) {
+		d.Problems = append(d.Problems, "来宾启动脚本尚未完成（ubusd/netifd/DNS 可能仍在启动）")
 	}
 	if d.VethState == "" {
 		d.Problems = append(d.Problems, "宿主侧虚拟网卡 "+d.Veth+" 不存在，容器网络未建立")
@@ -579,9 +603,12 @@ func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 	}
 	ip := firstIPv4(d.Addresses)
 	if meta.AddressMode == "static" {
-		if planned := guestIP(meta.Address); planned != "" && !slices.Contains(d.Addresses, planned) {
+		planned := guestIP(meta.Address)
+		if planned == "" || !slices.Contains(d.Addresses, planned) {
 			d.Problems = append(d.Problems, "容器未使用规划的静态地址 "+planned+"（当前："+strings.Join(d.Addresses, "、")+"）")
+			return d, nil
 		}
+		ip = planned
 	}
 	if ip == "" {
 		d.Problems = append(d.Problems, "容器内没有 IPv4 地址（来宾网络服务未完成或 DHCP 未应答）")
@@ -591,14 +618,23 @@ func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 			d.Problems = append(d.Problems, "宿主无法 ping 通容器地址 "+ip)
 		}
 	}
-	if meta.AddressMode == "static" && meta.Gateway != "" {
+	return d, nil
+}
+
+// An explicit diagnosis also tests the guest's route to its gateway.
+func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
+	d, err := inspectNetwork(ctx, id)
+	if err != nil || d.State != "running" {
+		return d, err
+	}
+	if d.Gateway != "" {
 		attach := toolPath("lxc-attach")
 		if attach == "" {
 			d.GuestToGW = "unavailable"
 		} else {
-			d.GuestToGW = pingSummary(ctx, attach, "-P", lxcStore, "-n", id, "--", "ping", "-c", "1", "-W", "2", meta.Gateway)
+			d.GuestToGW = pingSummary(ctx, attach, "-P", lxcStore, "-n", id, "--", "ping", "-c", "1", "-W", "2", d.Gateway)
 			if d.GuestToGW != "ok" {
-				d.Problems = append(d.Problems, "容器内无法 ping 通上游网关 "+meta.Gateway)
+				d.Problems = append(d.Problems, "容器内无法 ping 通上游网关 "+d.Gateway)
 			}
 		}
 	}
@@ -1210,7 +1246,7 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		}
 		// The boot marker is per boot: drop the previous run's log so the
 		// readiness check cannot be satisfied by a stale "rcS finished".
-		if err := os.Remove(filepath.Join(dir, "rootfs", "etc", "fnos-boot.log")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := clearBootLog(dir); err != nil {
 			return "", errors.New("无法清理来宾启动记录")
 		}
 		out, err := runFixed(ctx, toolPath("lxc-start"), "-P", lxcStore, "-n", id,
@@ -1222,10 +1258,8 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		// address. Report the concrete reason instead of a bare "running".
 		deadline := time.Now().Add(150 * time.Second)
 		for {
-			d, derr := diagnoseLXC(ctx, id)
-			if derr == nil && d.State == "running" && d.OVSLink == "up" &&
-				firstIPv4(d.Addresses) != "" && guestBootDone(id) && d.HostToGuest == "ok" &&
-				(meta.AddressMode != "static" || guestIP(meta.Address) == "" || slices.Contains(d.Addresses, guestIP(meta.Address))) {
+			d, derr := inspectNetwork(ctx, id)
+			if derr == nil && d.State == "running" && len(d.Problems) == 0 {
 				return "running", nil
 			}
 			if time.Now().After(deadline) {

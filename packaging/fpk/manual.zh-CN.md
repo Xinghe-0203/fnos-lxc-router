@@ -4,6 +4,12 @@
 
 [飞牛应用模型](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/package-model.md)列出了包账户、脚本运行账户、生命周期与统一网关约定；[安全审查清单](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/security-review.md)要求控制特权范围。它们不是对任一具体系统版本可用性或安全性的承诺。构建成功也不代表应用中心会接受、保留额外文件并按预期分配权限。
 
+## 查看操作日志
+
+在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
+
+启动等待只从宿主侧检查网络和启动记录。手动诊断静态网关或安装插件仍可能调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+
 ## 安装后谁在做什么
 
 | 组件 | 身份与入口 | 能做什么 |
