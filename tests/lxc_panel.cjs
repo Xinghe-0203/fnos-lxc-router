@@ -38,6 +38,8 @@ async function test() {
       writes.push({path,body})
       if (path==='instances/'+id+'/install') {
         row.openClash='installed'
+        row.openClashCore='missing'
+        row.openClashSetting='disabled'
         return route.fulfill({json:{installed:true,manager:'apk'}})
       }
       if (path==='instances/'+id+'/stop') {
@@ -71,12 +73,19 @@ async function test() {
     await click('安装 OpenClash')
     await click('开始安装')
     await page.waitForSelector('.installed:disabled')
+    await page.getByText(/缺少 Meta 内核/).waitFor()
+    assert.match(await page.locator('.core-status').innerText(), /配置未启用/)
+    row.openClashCore='present'
+    row.openClashSetting='enabled'
     await page.reload()
     await click('实例与网络')
     await page.waitForSelector('.installed:disabled')
+    await page.getByText(/已检测到 Meta 内核文件/).waitFor()
+    assert.match(await page.locator('.core-status').innerText(), /配置已启用/)
     await click('停止')
     await page.waitForSelector('.inline-progress')
     assert(await page.getByRole('button',{name:'停止',exact:true}).isDisabled())
+    await page.getByText(/容器关机期间服务不可用/).waitFor()
     await click('编辑配置')
     assert.equal(await page.locator('#settings [name=address]').inputValue(),'192.168.1.8/24')
     await page.locator('#settings [name=memoryMiB]').fill('1024')

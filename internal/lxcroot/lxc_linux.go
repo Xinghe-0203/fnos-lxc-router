@@ -88,6 +88,8 @@ type Settings struct {
 }
 
 type InstanceView struct {
+	OpenClashCore    string       `json:"openClashCore,omitempty"`
+	OpenClashSetting string       `json:"openClashSetting,omitempty"`
 	Revision         string       `json:"revision"`
 	OpenClash        string       `json:"openClash"`
 	LimitsConfigured bool         `json:"limitsConfigured"`

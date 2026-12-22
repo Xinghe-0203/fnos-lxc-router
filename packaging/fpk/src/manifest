@@ -1,5 +1,5 @@
 appname = fnos-router
-version = 1.1.1
+version = 1.1.2
 display_name = 飞牛旁路由管理器
 desc = 飞牛 fnOS 的容器旁路由管理工具。当前包提供宿主检查、依赖缓存和网络规划，仅允许管理员访问，通过飞牛统一网关认证。安装不会自动下载依赖、启动容器或改变宿主网络。
 source = thirdparty

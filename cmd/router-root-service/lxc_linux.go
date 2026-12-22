@@ -397,8 +397,14 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 		}
 		state, pid := lxcStatePID(ctx, id)
 		port, link := ovsPort(ctx, id)
+		root := filepath.Join(lxcStore, id, "rootfs")
+		plugin := openClashState(root)
+		var core, setting string
+		if plugin == "installed" {
+			core, setting = openClashDetails(root)
+		}
 		items = append(items, lxcroot.InstanceView{
-			Revision: configRevision(meta), OpenClash: openClashState(filepath.Join(lxcStore, id, "rootfs")),
+			Revision: configRevision(meta), OpenClash: plugin, OpenClashCore: core, OpenClashSetting: setting,
 			LimitsConfigured: limitsConfigured(filepath.Join(lxcStore, id), spec),
 			Config:           spec, State: state, Connected: state == "running" && link == "up",
 			Veth: vethName(id), OVSPort: port, OVSLink: link,

@@ -128,3 +128,88 @@ func openClashState(root string) string {
 	}
 	return "unknown"
 }
+
+// Inspect persistent state only. A UCI switch is not a process health check.
+// Never evaluate guest configuration or return guest-provided text.
+func openClashDetails(root string) (core, setting string) {
+	raw, err := readGuestFile(root, "etc/config/openclash", 512<<10)
+	if err != nil {
+		return "unknown", "unknown"
+	}
+	setting = "unknown"
+	var main, seen, temporary, enabledSeen, storageSeen bool
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "config" {
+			main = len(fields) == 3 && fields[1] == "openclash" && uciToken(fields[2]) == "config"
+			if main && seen {
+				return "unknown", "unknown"
+			}
+			seen = seen || main
+			continue
+		}
+		if !main || fields[0] != "option" || len(fields) < 2 {
+			continue
+		}
+		name := uciToken(fields[1])
+		if name != "enable" && name != "small_flash_memory" {
+			continue
+		}
+		if len(fields) != 3 {
+			return "unknown", "unknown"
+		}
+		value := uciToken(fields[2])
+		if value != "0" && value != "1" {
+			return "unknown", "unknown"
+		}
+		if name == "small_flash_memory" {
+			if storageSeen {
+				return "unknown", "unknown"
+			}
+			storageSeen, temporary = true, value == "1"
+		} else {
+			if enabledSeen {
+				return "unknown", "unknown"
+			}
+			enabledSeen = true
+			setting = "disabled"
+			if value == "1" {
+				setting = "enabled"
+			}
+		}
+	}
+	if !seen {
+		return "unknown", "unknown"
+	}
+	if temporary {
+		return "temporary", setting
+	}
+	// O_PATH lets us inspect metadata without opening a device or blocking on a FIFO.
+	const oPath = 0x200000
+	fd, err := openInRoot(root, "etc/openclash/core/clash_meta", oPath|syscall.O_NOFOLLOW, 0, false)
+	if errors.Is(err, syscall.ENOENT) {
+		return "missing", setting
+	}
+	if err != nil {
+		return "unknown", setting
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return "unknown", setting
+	}
+	if st.Size == 0 || st.Mode&0111 == 0 {
+		return "invalid", setting
+	}
+	return "present", setting
+}
+
+func uciToken(s string) string {
+	if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') && s[len(s)-1] == s[0] {
+		return s[1 : len(s)-1]
+	}
+	return s
+}

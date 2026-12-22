@@ -783,7 +783,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.1.1 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.2 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1651,7 +1651,7 @@ async function saveContainer(row, action, data, close) {
     if (editing) notice(data.name + ' 配置已保存，下次启动生效。')
     else if (result?.installed === true) {
       renderInstances(entries.map(item => item.config.id === c.id ? {...item,openClash:'installed'} : item))
-      notice(c.name + ' · OpenClash 已安装')
+      notice(c.name + ' · OpenClash 已安装，请核对 Meta 内核和启用开关。')
     } else notice('安装命令已执行，来宾包数据库尚未确认安装。请刷新核实。', true)
     await reloadAfterWrite()
   } finally { finish() }

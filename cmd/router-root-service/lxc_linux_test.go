@@ -133,3 +133,42 @@ func TestBootLogMarkerAndRemoval(t *testing.T) {
 		t.Fatal("modified outside file")
 	}
 }
+
+func TestOpenClashDetails(t *testing.T) {
+	root := t.TempDir()
+	check := func(core, setting string) {
+		t.Helper()
+		got, state := openClashDetails(root)
+		if got != core || state != setting {
+			t.Fatalf("got %q %q, want %q %q", got, state, core, setting)
+		}
+	}
+	check("unknown", "unknown")
+	write := func(config string) {
+		t.Helper()
+		if err := writeGuestFile(root, "etc/config/openclash", []byte("config openclash 'config'\n"+config)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(" option enable '0'\nconfig server\n option enable '1'\n")
+	check("missing", "disabled")
+	write(" option enable '1'\n option small_flash_memory '1'")
+	check("temporary", "enabled")
+	write(" option enable 1\n option enable 0")
+	check("unknown", "unknown")
+	write(" option enable 1\n option small_flash_memory '0'")
+	const path = "etc/openclash/core/clash_meta"
+	if err := writeGuestFile(root, path, []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+	check("invalid", "enabled")
+	target := filepath.Join(root, path)
+	if os.Chmod(target, 0755) != nil {
+		t.Fatal("chmod")
+	}
+	check("present", "enabled")
+	if os.Rename(target, target+".old") != nil || os.Symlink(target+".old", target) != nil {
+		t.Fatal("link fixture")
+	}
+	check("unknown", "enabled")
+}
