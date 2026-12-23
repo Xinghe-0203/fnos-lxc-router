@@ -27,6 +27,13 @@
       <button class="quiet" :disabled="!!busy(row.config.id)" @click="ops.run(row,'diagnose')">网络诊断</button>
       <button v-if="row.state==='stopped'" class="quiet danger" :disabled="!!busy(row.config.id)" @click="ops.run(row,'remove')">删除容器</button>
     </div>
+    <p v-if="installed(row)" class="caption core-status" :class="{wait:['missing','invalid'].includes(row.openClashCore)}">
+      <strong>OpenClash · {{ row.openClashSetting === 'enabled' ? '配置已启用' : row.openClashSetting === 'disabled' ? '配置未启用' : '开关未确认' }}</strong>
+      <span v-if="row.openClashCore === 'missing'"> 缺少 Meta 内核。自动下载失败会导致启动中止，请在 LuCI 的 OpenClash 中下载或上传匹配的内核，再启用服务。</span>
+      <span v-else-if="row.openClashCore === 'invalid'"> Meta 内核文件为空或不可执行，请在 LuCI 中重新安装内核。</span>
+      <span v-else-if="row.openClashCore === 'present'"> 已检测到 Meta 内核文件。{{ row.state === 'stopped' ? '容器关机期间服务不可用。' : '请在 LuCI 中核对服务运行状态。' }}</span>
+      <span v-else>{{ row.openClashCore === 'temporary' ? ' 内核使用临时存储，重启后可能需要重新下载。' : ' 内核状态未确认。' }}请在 LuCI 中检查。</span>
+    </p>
     <p v-if="busy(row.config.id)" class="inline-progress" role="status"><span class="spinner"></span>{{ busy(row.config.id).text }}</p>
     <p v-else class="caption hint">
       {{ row.state === 'running' ? '停止容器后可编辑网络和资源配额。' : '' }}

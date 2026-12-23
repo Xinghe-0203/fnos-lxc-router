@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -200,7 +201,7 @@ func TestManualLifecycle(t *testing.T) {
 		c.action = step.action
 		if c.action == "upgrade_callback" {
 			c.previous = c.Version
-			c.Version = "1.1.0"
+			c.Version = "1.1.3"
 			c.Service = strings.Repeat("e", 64)
 		}
 		if transition(c, m.saved, m) != nil || m.saved.Phase != step.phase {
@@ -297,7 +298,7 @@ func (m *model) prepareHost() error {
 func TestReinstallAfterInterruptedUpgrade(t *testing.T) {
 	old := record{identity: fixture(), Phase: "upgrade"}
 	c := call{identity: old.identity, action: "setup"}
-	c.Version = "1.1.0"
+	c.Version = "1.1.3"
 	c.Manager = strings.Repeat("e", 64)
 	c.Service = strings.Repeat("f", 64)
 	m := &model{saved: old}
@@ -341,6 +342,82 @@ func TestRetireSealedUpgrade(t *testing.T) {
 		err := transition(c, s, m)
 		if fail == "" && (err != nil || m.saved.Phase != "retired") || fail != "" && (err == nil || m.saved != s) {
 			t.Errorf("retire %q: %v, phase %s", fail, err, m.saved.Phase)
+		}
+	}
+}
+
+func TestSealedUpgradeCallback(t *testing.T) {
+	old := fixture()
+	old.Version = "1.1.2"
+	sealed := record{identity: old, Phase: "upgrade"}
+	c := call{identity: old, action: "upgrade_callback", previous: old.Version}
+	c.Version = "1.1.3"
+	c.Manager = strings.Repeat("e", 64)
+	c.Service = strings.Repeat("f", 64)
+	for _, fail := range []string{"quiet", "stopped", "prepare", "write:idle", ""} {
+		m := &model{saved: sealed, fail: fail}
+		err := transition(c, sealed, m)
+		if fail == "" {
+			if err != nil || m.saved != (record{identity: c.identity, Phase: "idle"}) || !slices.Equal(m.events, []string{"quiet", "stopped", "prepare", "write:idle"}) {
+				t.Fatalf("upgrade did not complete: %v %v", err, m.events)
+			}
+		} else if err == nil || m.saved != sealed {
+			t.Fatalf("lost seal at %s", fail)
+		}
+	}
+	for _, prev := range []string{"", "1.0.2"} {
+		bad := c
+		bad.previous = prev
+		m := &model{saved: sealed}
+		if transition(bad, sealed, m) == nil || len(m.events) > 0 {
+			t.Fatal("accepted wrong source version")
+		}
+	}
+}
+
+func TestConcurrentStatusLocks(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *os.File {
+		f, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	first, second, writer := open(), open(), open()
+	if lifecycleLock(first, "status", 0) != nil || lifecycleLock(second, "status", 0) != nil {
+		t.Fatal("concurrent probes must both acquire read locks")
+	}
+	for _, op := range []string{"start", "stop", "restart", "seal-upgrade", "upgrade_callback", "setup", "retire"} {
+		if lifecycleLock(writer, op, 0) != syscall.EWOULDBLOCK {
+			t.Fatal("writer overlapped active probes", op)
+		}
+	}
+	first.Close()
+	second.Close()
+	if lifecycleLock(writer, "start", 0) != nil || lifecycleLock(open(), "status", 0) != syscall.EWOULDBLOCK {
+		t.Fatal("writer did not exclude a reader")
+	}
+}
+
+func TestStatusRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		stages  []string
+		healthy bool
+		log     string
+	}{
+		{[]string{""}, true, ""},
+		{[]string{"manager-probe", ""}, true, "manager-probe recovered"},
+		{[]string{"manager-probe", "manager-probe"}, false, "manager-probe unavailable"},
+		{[]string{"manager-probe", "manager-identity"}, false, "manager-identity unavailable"},
+		{[]string{"manager-identity"}, false, "manager-identity unavailable"},
+		{[]string{"service-receipt"}, false, "service-receipt unavailable"},
+	} {
+		i, logged := 0, ""
+		got := checkStatus(func() string { i++; return tc.stages[i-1] }, func(k, v string) { logged += k + " " + v })
+		if got != tc.healthy || logged != tc.log || i != len(tc.stages) {
+			t.Fatalf("unexpected probe result %v %q %d for %v", got, logged, i, tc.stages)
 		}
 	}
 }

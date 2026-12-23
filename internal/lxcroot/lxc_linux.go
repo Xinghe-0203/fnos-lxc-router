@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"strings"
@@ -87,6 +88,8 @@ type Settings struct {
 }
 
 type InstanceView struct {
+	OpenClashCore    string       `json:"openClashCore,omitempty"`
+	OpenClashSetting string       `json:"openClashSetting,omitempty"`
 	Revision         string       `json:"revision"`
 	OpenClash        string       `json:"openClash"`
 	LimitsConfigured bool         `json:"limitsConfigured"`
@@ -319,7 +322,48 @@ func (c Client) timed(ctx context.Context, cmd Command, limit time.Duration) (Re
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	return c.command(ctx, cmd)
+	started := time.Now()
+	res, err := c.command(ctx, cmd)
+	if op := operationName(cmd); op != "" {
+		log.Printf("lxc operation=%s result=%s elapsed_ms=%d", op, operationResult(ctx, res, err), time.Since(started).Milliseconds())
+	}
+	return res, err
+}
+
+// Never log arguments or raw errors: they may include guest output,
+// credentials, addresses, an archive filename or a local path. Exclude polls.
+func operationName(cmd Command) string {
+	switch cmd.Op {
+	case "create", "install", "configure", "diagnose", "export", "snapshot", "restore", "import", "snapshot-delete", "export-delete":
+		return cmd.Op
+	case "action":
+		switch cmd.Action {
+		case "start", "stop", "remove":
+			return cmd.Action
+		}
+	}
+	return ""
+}
+
+func operationResult(ctx context.Context, res Result, err error) string {
+	switch {
+	case err == nil && res.OK:
+		if res.Install != nil && !res.Install.Installed {
+			return "install-unconfirmed"
+		}
+		if res.Diagnose != nil && len(res.Diagnose.Problems) > 0 {
+			return "diagnostic-findings"
+		}
+		return "ok"
+	case ctx.Err() != nil:
+		return "interrupted"
+	case errors.Is(err, errUnavailable):
+		return "service-unavailable"
+	case res.Error != "":
+		return "service-error"
+	default:
+		return "unconfirmed"
+	}
 }
 
 // LXCInstall installs a verified package into a running container.

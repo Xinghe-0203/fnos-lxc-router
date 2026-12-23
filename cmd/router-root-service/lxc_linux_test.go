@@ -83,3 +83,92 @@ func TestVerifyExtractedRootFSRequiresFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLXCStateWithPID(t *testing.T) {
+	for _, v := range []struct {
+		raw, state string
+		pid        int
+	}{
+		{"State:          RUNNING\nPID:            1234\n", "running", 1234},
+		{"State: STOPPED\nPID: -1", "stopped", 0},
+		{"State: RUNNING\nPID: unknown", "running", 0},
+		{"PID: 1234", "unknown", 0},
+	} {
+		if state, pid := parseStatePID(v.raw); state != v.state || pid != v.pid {
+			t.Errorf("state=%s pid=%d", state, pid)
+		}
+	}
+}
+
+func TestBootLogMarkerAndRemoval(t *testing.T) {
+	dir := t.TempDir()
+	path := "rootfs/etc/fnos-boot.log"
+	for _, tc := range []struct {
+		raw  string
+		done bool
+	}{
+		{"rcS finished", false}, {"not boot driver: rcS finished", false},
+		{"startup warnings\nboot driver: rcS finished\n", true},
+	} {
+		if writeGuestFile(dir, path, []byte(tc.raw)) != nil || guestBootDone(dir) != tc.done {
+			t.Fatal(tc)
+		}
+	}
+	if clearBootLog(dir) != nil || guestBootDone(dir) || clearBootLog(dir) != nil {
+		t.Fatal("stale marker")
+	}
+	external := t.TempDir()
+	sentinel := filepath.Join(external, "fnos-boot.log")
+	if os.WriteFile(sentinel, []byte("boot driver: rcS finished\n"), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	etc := filepath.Join(dir, "rootfs", "etc")
+	if os.Rename(etc, etc+"-old") != nil || os.Symlink(external, etc) != nil {
+		t.Fatal("fixture")
+	}
+	if guestBootDone(dir) || clearBootLog(dir) == nil {
+		t.Fatal("followed guest link")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatal("modified outside file")
+	}
+}
+
+func TestOpenClashDetails(t *testing.T) {
+	root := t.TempDir()
+	check := func(core, setting string) {
+		t.Helper()
+		got, state := openClashDetails(root)
+		if got != core || state != setting {
+			t.Fatalf("got %q %q, want %q %q", got, state, core, setting)
+		}
+	}
+	check("unknown", "unknown")
+	write := func(config string) {
+		t.Helper()
+		if err := writeGuestFile(root, "etc/config/openclash", []byte("config openclash 'config'\n"+config)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(" option enable '0'\nconfig server\n option enable '1'\n")
+	check("missing", "disabled")
+	write(" option enable '1'\n option small_flash_memory '1'")
+	check("temporary", "enabled")
+	write(" option enable 1\n option enable 0")
+	check("unknown", "unknown")
+	write(" option enable 1\n option small_flash_memory '0'")
+	const path = "etc/openclash/core/clash_meta"
+	if err := writeGuestFile(root, path, []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+	check("invalid", "enabled")
+	target := filepath.Join(root, path)
+	if os.Chmod(target, 0755) != nil {
+		t.Fatal("chmod")
+	}
+	check("present", "enabled")
+	if os.Rename(target, target+".old") != nil || os.Symlink(target+".old", target) != nil {
+		t.Fatal("link fixture")
+	}
+	check("unknown", "enabled")
+}

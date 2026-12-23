@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	goversion "go/version"
 	"os"
@@ -71,8 +72,17 @@ func transition(c call, s record, h operations) error {
 		}
 		return h.save(idle)
 	case "upgrade_callback":
-		if s.Phase != "upgrade" || s.Version != c.previous || !c.sameInstallation(s.identity) || !h.quiet() {
-			return refused
+		if s.Phase != "upgrade" || s.Version != c.previous {
+			return errors.New("未找到与升级前版本匹配的停机记录，请保留安装和备份")
+		}
+		if !c.sameInstallation(s.identity) {
+			return errors.New("升级前后的应用账户或存储路径不一致")
+		}
+		if !h.quiet() || !h.installationStopped() {
+			return errors.New("无法确认旧服务和所有受管容器已经停止，请保留停机记录")
+		}
+		if err := h.prepareHost(); err != nil {
+			return err
 		}
 		return h.save(idle)
 	}
@@ -202,9 +212,51 @@ func (m machine) ready(s record) bool {
 	return ok && processFile(s.PID, "exe", binary) && processFile(s.PID, "fd/1", stateDir+"/"+s.Receipt) && receipt(s, "ready\n", true)
 }
 
+// Log only fixed stage and result labels, never paths, PIDs or raw errors.
+func statusLog(stage, result string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/logger", "-t", "fnos-router-status", "--", "check="+stage+" result="+result)
+	cmd.Env = []string{safePath, "LC_ALL=C"}
+	_ = cmd.Run()
+}
+
 func (m machine) running(s record) bool {
-	pid, err := m.manager("manager-pid")
-	return err == nil && pid == s.Peer && m.ready(s)
+	check := func() string {
+		pid, err := m.manager("manager-pid")
+		if err != nil {
+			return "manager-probe"
+		}
+		if pid != s.Peer {
+			return "manager-identity"
+		}
+		if !m.ready(s) {
+			return "service-receipt"
+		}
+		return ""
+	}
+	if m.action != "status" {
+		return check() == ""
+	}
+	return checkStatus(check, statusLog)
+}
+
+// Retry one failed manager probe. Never convert a lock failure, wrong
+// identity or missing privileged receipt into a positive status.
+func checkStatus(check func() string, report func(string, string)) bool {
+	stage := check()
+	if stage == "manager-probe" {
+		time.Sleep(150 * time.Millisecond)
+		if stage = check(); stage == "" {
+			report("manager-probe", "recovered")
+			return true
+		}
+	}
+	if stage != "" {
+		report(stage, "unavailable")
+		return false
+	}
+	return true
 }
 
 func (m machine) serviceCommand(peer string) *exec.Cmd {

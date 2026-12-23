@@ -4,6 +4,28 @@
 
 [飞牛应用模型](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/package-model.md)列出了包账户、脚本运行账户、生命周期与统一网关约定；[安全审查清单](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/security-review.md)要求控制特权范围。它们不是对任一具体系统版本可用性或安全性的承诺。构建成功也不代表应用中心会接受、保留额外文件并按预期分配权限。
 
+## 查看操作日志
+
+在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
+
+启动等待只从宿主侧检查网络和启动记录。手动诊断静态网关或安装插件仍可能调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+
+## 应用中心报崩溃时
+
+先保留现场，分别核实应用中心、进程、容器和来宾服务。飞牛记录的 `APP_CRASH` 可能来自一次失败的状态检查，单凭此事件无法确定进程退出。1.1.2 上已复现同时查询两次时一次返回 0、另一次返回 3。1.1.3 在两层启动器使用共享读锁，查询不再修复数据目录权限。启停和升级仍要求独占锁。
+
+在宿主机管理员终端按故障时间查询。只在本机查看日志，分享前请去除个人信息。
+
+```sh
+journalctl --since today -t TRIMEVENT -g fnos-router --no-pager
+journalctl --since today -t fnos-router-status --no-pager
+appcenter-cli status fnos-router
+ps -C router-manager,router-root-ser,lxc-start -o pid,lstart,comm
+lxc-ls -P /var/lib/fnos-router-lxc/instances --active
+```
+
+当 `result=recovered` 时，管理器第二次探测已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
+
 ## 安装后谁在做什么
 
 | 组件 | 身份与入口 | 能做什么 |
