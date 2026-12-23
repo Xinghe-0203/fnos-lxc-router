@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"fnos-router/internal/lxcroot"
 )
 
 const managedLXCStore = "/var/lib/fnos-router-lxc/instances"
@@ -41,6 +43,10 @@ func systemTool(name string) string {
 func runSystemTool(name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return runSystemToolContext(ctx, name, args...)
+}
+
+func runSystemToolContext(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{safePath, "LC_ALL=C"}
 	cmd.WaitDelay = time.Second
@@ -95,8 +101,11 @@ func stopManagedContainers() error {
 	}
 	ids := []string{}
 	for _, entry := range entries {
-		if !entry.IsDir() || !managedLXC.MatchString(entry.Name()) {
+		if !managedLXC.MatchString(entry.Name()) {
 			continue
+		}
+		if !entry.IsDir() {
+			return refused
 		}
 		ids = append(ids, entry.Name())
 	}
@@ -109,26 +118,16 @@ func stopManagedContainers() error {
 		return refused
 	}
 	for _, id := range ids {
-		state := managedState(info, id)
-		if state == "stopped" {
-			continue
+		err := lxcroot.GracefulStop(context.Background(), managedLXCStore, id, func() string { return managedState(info, id) }, func(ctx context.Context, args ...string) error {
+			_, err := runSystemToolContext(ctx, stop, args...)
+			return err
+		})
+		if err != nil {
+			return err
 		}
-		if _, err := runSystemTool(stop, "-P", managedLXCStore, "-n", id, "-k"); err != nil {
-			// A concurrent exit can make lxc-stop fail; verify below.
-			if managedState(info, id) == "stopped" {
-				continue
-			}
-			return refused
-		}
-		stopped := false
-		for i := 0; i < 80; i++ {
-			if managedState(info, id) == "stopped" {
-				stopped = true
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !stopped {
+	}
+	for _, id := range ids {
+		if managedState(info, id) != "stopped" {
 			return refused
 		}
 	}

@@ -362,7 +362,7 @@ setsid /bin/sh -c '
 	# iStoreOS and some images regenerate /etc/config/network on first boot
 	# (bridge + DHCP). Re-apply the planned side-router configuration and
 	# restart the network service so the address is the one the panel chose.
-	if [ -f /etc/fnos-router-network ]; then
+	if [ -f /etc/fnos-router-first-boot ] && rm /etc/fnos-router-first-boot; then
 		cp /etc/fnos-router-network /etc/config/network
 		cp /etc/fnos-router-dhcp /etc/config/dhcp
 		/etc/init.d/network restart >> /etc/fnos-boot.log 2>&1
@@ -559,13 +559,15 @@ func guestBootDone(dir string) bool {
 	return false
 }
 
-func clearBootLog(dir string) error {
+func clearBootLog(dir string) error { return removeGuestEtc(dir, "fnos-boot.log") }
+
+func removeGuestEtc(dir, name string) error {
 	fd, err := openInRoot(dir, "rootfs/etc", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0, false)
 	if err != nil {
 		return err
 	}
 	defer syscall.Close(fd)
-	err = syscall.Unlinkat(fd, "fnos-boot.log")
+	err = syscall.Unlinkat(fd, name)
 	if errors.Is(err, syscall.ENOENT) {
 		return nil
 	}
@@ -1089,6 +1091,9 @@ func createLXC(ctx context.Context, spec lxcroot.InstanceSpec) error {
 	if err := writeGuestFile(root, "etc/fnos-router-dhcp", []byte(dhcp)); err != nil {
 		return err
 	}
+	if err := writeGuestFile(root, "etc/fnos-router-first-boot", []byte("pending\n")); err != nil {
+		return err
+	}
 	// Only supply the missing sysinit runner; a distribution that ships its
 	// own /etc/init.d/rcS keeps it.
 	if _, err := os.Lstat(filepath.Join(root, "etc", "init.d", "rcS")); errors.Is(err, os.ErrNotExist) {
@@ -1239,8 +1244,8 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 	}
 	switch action {
 	case "start":
-		if _, err := os.Lstat(filepath.Join(dir, ".configure")); !errors.Is(err, os.ErrNotExist) {
-			return "", errors.New("上次配置未完成，请核对配置与备份后再启动")
+		if err := configurationComplete(dir); err != nil {
+			return "", err
 		}
 		state := lxcState(ctx, id)
 		if state == "running" {
@@ -1249,6 +1254,12 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		bridges, err := rootBridges(ctx)
 		if err != nil || !slices.Contains(bridges, meta.Bridge) {
 			return "", errors.New("所选 OVS 网桥当前不可见")
+		}
+		if state != "stopped" || lxcState(ctx, id) != "stopped" {
+			return "", errors.New("无法确认容器已停止")
+		}
+		if err := prepareGuestBoot(dir); err != nil {
+			return "", err
 		}
 		// The boot marker is per boot: drop the previous run's log so the
 		// readiness check cannot be satisfied by a stale "rcS finished".
@@ -1281,24 +1292,20 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 			}
 		}
 	case "stop":
-		if lxcState(ctx, id) == "stopped" {
-			cleanupVeth(ctx, id, meta.Bridge)
-			return "stopped", nil
+		if err := lxcroot.GracefulStop(ctx, lxcStore, id, func() string { return lxcState(ctx, id) }, func(ctx context.Context, args ...string) error {
+			_, err := runFixed(ctx, toolPath("lxc-stop"), args...)
+			return err
+		}); err != nil {
+			return "", err
 		}
-		if _, err := runFixed(ctx, toolPath("lxc-stop"), "-P", lxcStore, "-n", id, "-k"); err != nil {
-			return "", errors.New("停止 LXC 失败")
-		}
-		for i := 0; i < 60; i++ {
-			if lxcState(ctx, id) == "stopped" {
-				cleanupVeth(ctx, id, meta.Bridge)
-				return "stopped", nil
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		return "", errors.New("LXC 停止结果未确认")
+		cleanupVeth(ctx, id, meta.Bridge)
+		return "stopped", nil
 	case "remove":
 		if lxcState(ctx, id) != "stopped" {
 			return "", errors.New("请先停止容器再删除")
+		}
+		if err := configurationComplete(dir); err != nil {
+			return "", err
 		}
 		cleanupVeth(ctx, id, meta.Bridge)
 		if err := os.RemoveAll(dir); err != nil {

@@ -51,7 +51,7 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 - **内核模块与检查。** 启动时尝试加载所需的 `veth`、`nf_tables`、`nft_*` 模块，并创建 `/var/lib/fnos-router-lxc` 私有存储布局；概览的 LXC/OVS/TUN 与防火墙能力检查会结合当前内核配置和模块加载状态显示。模块加载不等于来宾已运行或流量已验证。
 - **来宾启动补齐。** 官方 OpenWrt 25.12.6 容器 rootfs 缺少 `/etc/init.d/rcS` 与可用的 ubus 引导，且 procd 在容器内以 `0077` umask 运行，会导致 ubusd/netifd/dnsmasq 全部起不来、网卡始终 DOWN。创建容器时会在来宾 rootfs 内写入三个小文件：`/etc/init.d/rcS`（按 `rc.d` 顺序启动脚本）、`/etc/fnos-router-init`（`umask 022` 后交回 `/sbin/init`）、`/etc/fnos-router-boot`（不阻塞启动的后台引导：确保 ubusd、等待 procd 发布 `service` 对象后执行 `rcS`）。同时在 LXC 配置中固定 `lxc.init.cmd`、`lxc.hook.start`、控制台日志与静态 IPv4/网关，使容器启动后即具备 netifd、DNS、LuCI 与 SSH。
 - **iStoreOS 整盘镜像转容器 rootfs。** 官方只发布 Legacy BIOS 整盘镜像（`istoreos-25.12.6-2026112721-x86-64-squashfs-combined.img.gz`，摘要 `da562d90…32f`），没有容器 rootfs。创建容器时若选择已缓存的系统盘镜像，root 服务会重新校验大小与 SHA-256，定位 MBR 中的 squashfs 根分区，解压为 rootfs 并按「镜像编号 + 摘要」缓存（`/var/lib/fnos-router-lxc/rootfs`），后续创建直接复用。依赖的 `squashfs-tools` 会在缺失时随 LXC 一起通过 apt 安装。转换后的 rootfs 没有镜像里的 overlay 分区，容器根目录直接可写，不能用 sysupgrade 升级；升级请重新下载新镜像再创建容器。
-- **来宾网络配置强制生效。** iStoreOS 首次启动会用自带生成配置覆盖 `/etc/config/network`（br-lan + DHCP）。创建时除写入 `/etc/config/network`、`/etc/config/dhcp` 外，还会在 `/etc/fnos-router-network`、`/etc/fnos-router-dhcp` 保留副本；引导脚本在 rc.d 启动完成后重新套用并重启网络服务，启动判定要求容器确实使用规划的静态地址。
+- **来宾网络保护。** 仅新建容器带有一次性首启标志。启动前核对网络和 DHCP 文件与初始化副本是否一致。不同则撤销回写。旧版原始引导脚本按摘要识别，在关机状态下通过面板启动时自动迁移，不为存量容器补设首启标志。遇到自定义引导脚本会保留原文件并阻止启动。
 - **安装 OpenClash 到容器。** 面板「安装 OpenClash」把已校验的 IPK/APK 送入容器，由来宾自己的 opkg/apk 安装并解析依赖（25 系列用 APK，24 系列用 IPK，格式不匹配会直接拒绝），安装后回读已装包名确认。本版固定 OpenClash v0.48.002。
 - **备份、快照与迁移。** 停止状态下可「导出备份」（tar.gz，含 rootfs、配置与实例记录，附大小与 SHA-256，可在「迁移」页下载）或「创建快照」（本机保存，可列表、恢复、删除）。「导入备份」会把上传的归档恢复为**新容器**（新 ID、新 MAC，可用 `X-Fnos-Import` 覆盖名称/网桥/地址），地址冲突时拒绝并说明。归档目录 `/var/lib/fnos-router-lxc-archives` 由 root 只读持有，容器存储 `/var/lib/fnos-router-lxc/instances` 不会被飞牛卸载应用时清除。
 - **启动就绪判定。** 启动操作会等待来宾真正完成引导：root 服务在启动前删除上一轮的 `/etc/fnos-boot.log`，只有当容器运行、OVS 端口链路为 up、容器获得 IPv4、宿主可 ping 通容器且引导记录出现 `rcS finished` 时才返回成功；超时则返回具体未就绪原因（容器仍保留运行，便于继续诊断）。
@@ -61,11 +61,17 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 - **停止与卸载。** 应用中心停止、升级或卸载本应用前，控制器会先停止由本应用创建的全部 LXC 容器，并核对容器已停止；容器停止时其 OVS 端口由 post-stop hook 移除，避免管理面板关闭后旁路由继续转发。
 - **范围。** 该包仍为本地未签名包，不提供 OpenClash 与 iStoreOS 的发布者签名核验、独立审批签名或生产验收结论；容器生命周期、OVS 接入、来宾插件安装与容器备份/恢复已可直接在面板操作，涉及真实家庭网络分流前请自行在隔离网段核对。
 
+## 1.1.4 停机和配置保护
+
+面板和应用中心均请求正常关机，使用 `lxc-stop --nokill -t 30`。命令失败、超时或未读到 STOPPED 时停止后续维护。请查看来宾关机日志，确认写盘完成后再重试。多实例场景中已关机的来宾不会自动重启。
+
+网络编辑只处理唯一的 `config interface 'lan'` 中变更的 `proto`、`ipaddr`、`netmask`、`gateway` 和 `dns`。切换地址方式时相应增删静态字段。保留设备绑定、VLAN、其他接口、路由、DHCP 和注释。仅支持可明确识别的单行 UCI 指令，歧义或不支持的格式会取消操作。请勿在保存期间从外部编辑文件。
+
 ## 1.1.0 停机编辑
 
 仅限本机手动管理员包。控制器按实例 ID 查找原记录，不接受客户端提供的镜像路径或 MAC。表单包含读取时的记录摘要。服务端拒绝旧表单、状态未知和正在运行的实例，提交前再次核对停机。网络参数变动时会复核网桥和静态地址冲突，不能排除离线设备或 DHCP 地址池中的冲突。
 
-配置写入前在实例目录下暂存，失败时反向恢复原文件。若断电或回退异常留下 `.configure`，面板会阻止启动。请先保留现场并核对原文件、实例记录和独立备份，勿直接删除目录。容器外部的 LXC 命令不受面板串行控制，编辑期间请勿从终端启停同一实例。
+配置写入前在实例目录下暂存，失败时反向恢复原文件。若断电或回退异常留下 `.configure`，面板会阻止启动、导出、快照、覆盖恢复和删除实例。请先保留现场并核对原文件、实例记录和独立备份，勿直接删除目录。容器外部的 LXC 命令不受面板串行控制，编辑期间请勿从终端启停同一实例。
 
 ## 1.0.1 实例资源
 

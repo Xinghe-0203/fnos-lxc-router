@@ -66,7 +66,7 @@
         <label>上游网关<input v-model.trim="draft.gateway" name="gateway" required placeholder="192.168.1.1" /></label>
         <label>DNS（逗号分隔）<input v-model="draft.dns" name="dns" required placeholder="1.1.1.1, 8.8.8.8" /></label>
       </template>
-      <p class="caption wide">更改地址、网关或 DNS 会替换来宾的 network 文件和启动副本。请先备份自定义设置。保存后保持关机，下次启动生效。</p>
+      <p class="caption wide">只更新 lan 接口中改动的地址、网关或 DNS，保留其他接口、VLAN 和路由。无法安全识别时取消保存。请先备份，保存后下次启动生效。</p>
     </fieldset>
     <template v-else>
       <p>选择与来宾包管理器匹配的插件。25 系列通常使用 APK，24 系列使用 IPK。</p>
