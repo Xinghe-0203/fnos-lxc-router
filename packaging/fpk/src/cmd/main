@@ -68,8 +68,15 @@ private() {
 $first || private "$record" || fail '启停记录缺失或损坏。旧版须单独核实停机和备份，不自动更新。'
 [[ ! -L $state/lock ]] && { [[ ! -e $state/lock ]] || private "$state/lock"; } ||
     fail '锁文件异常。'
-exec 9>>"$state/lock"
-flock -w 25 9 || fail '锁定管理器失败，请检查 util-linux 或稍后重试。'
+case "${1:-}" in
+    status|manager-pid)
+        private "$state/lock" || exit 3
+        exec 9<"$state/lock"
+        flock -s -w 1 9 || exit 3 ;;
+    *)
+        exec 9>>"$state/lock"
+        flock -w 25 9 || fail '锁定管理器失败，请检查 util-linux 或稍后重试。' ;;
+esac
 for file in "$pidfile" "$log" "$record" "$ack"; do
     [[ ! -L $file ]] && { [[ ! -e $file ]] || private "$file"; } ||
         fail '运行文件的类型、权限、归属或链接数异常。'

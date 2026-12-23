@@ -4,7 +4,7 @@ action=stop
 if [[ ${TRIM_APP_STATUS:-} != UPGRADE ]]; then
     action=reject-operation
 elif [[ ${wizard_confirm_backup:-} != BACKUP ||
-      ${wizard_confirm_upgrade_1_1_2:-} != UPDATE-1.1.2 ]]; then
+      ${wizard_confirm_upgrade_1_1_3:-} != UPDATE-1.1.3 ]]; then
     action=reject-upgrade
 fi
 exec "$(dirname -- "$0")/main" "$action"

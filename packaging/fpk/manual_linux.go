@@ -164,7 +164,11 @@ func (b *bounded) Write(p []byte) (int, error) {
 }
 
 func (c call) manager(action string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	limit := 55 * time.Second
+	if c.action == "status" {
+		limit = 2500 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd, err := c.managerCommand(ctx, action)
 	if err != nil {
@@ -235,7 +239,8 @@ func verifiedService() bool {
 
 // Flock the private directory itself so no lock file is created in an
 // untrusted tree. Never create missing storage outside explicit enrollment.
-func lock(setup bool) (*os.File, error) {
+func lock(action string) (*os.File, error) {
+	setup := action == "setup"
 	if !ancestors("/var/lib") {
 		return nil, refused
 	}
@@ -253,11 +258,28 @@ func lock(setup bool) (*os.File, error) {
 	if err != nil {
 		return nil, refused
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if lifecycleLock(f, action, time.Second) != nil {
 		f.Close()
 		return nil, refused
 	}
 	return f, nil
+}
+
+// Independent status readers must not make one another report a crash.
+// Keep all lifecycle mutations exclusive and tolerate short contention.
+func lifecycleLock(f *os.File, action string, budget time.Duration) error {
+	mode := syscall.LOCK_EX
+	if action == "status" {
+		mode = syscall.LOCK_SH
+	}
+	deadline := time.Now().Add(budget)
+	for {
+		err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
+		if err != syscall.EWOULDBLOCK || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 type record struct {
@@ -668,8 +690,11 @@ func run() error {
 		return refused
 	}
 	setup := c.action == "setup"
-	dir, err := lock(setup)
+	dir, err := lock(c.action)
 	if err != nil {
+		if c.action == "status" {
+			statusLog("lifecycle-lock", "unavailable")
+		}
 		return refused
 	}
 	defer dir.Close()
@@ -678,7 +703,7 @@ func run() error {
 		return refused
 	}
 	m := machine{c, dir}
-	if !setup && c.action != "upgrade_callback" {
+	if !setup && c.action != "upgrade_callback" && c.action != "status" {
 		if err := m.prepareHost(); err != nil {
 			return err
 		}

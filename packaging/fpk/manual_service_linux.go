@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	goversion "go/version"
 	"os"
@@ -211,9 +212,51 @@ func (m machine) ready(s record) bool {
 	return ok && processFile(s.PID, "exe", binary) && processFile(s.PID, "fd/1", stateDir+"/"+s.Receipt) && receipt(s, "ready\n", true)
 }
 
+// Log only fixed stage and result labels, never paths, PIDs or raw errors.
+func statusLog(stage, result string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/logger", "-t", "fnos-router-status", "--", "check="+stage+" result="+result)
+	cmd.Env = []string{safePath, "LC_ALL=C"}
+	_ = cmd.Run()
+}
+
 func (m machine) running(s record) bool {
-	pid, err := m.manager("manager-pid")
-	return err == nil && pid == s.Peer && m.ready(s)
+	check := func() string {
+		pid, err := m.manager("manager-pid")
+		if err != nil {
+			return "manager-probe"
+		}
+		if pid != s.Peer {
+			return "manager-identity"
+		}
+		if !m.ready(s) {
+			return "service-receipt"
+		}
+		return ""
+	}
+	if m.action != "status" {
+		return check() == ""
+	}
+	return checkStatus(check, statusLog)
+}
+
+// Retry one failed manager probe. Never convert a lock failure, wrong
+// identity or missing privileged receipt into a positive status.
+func checkStatus(check func() string, report func(string, string)) bool {
+	stage := check()
+	if stage == "manager-probe" {
+		time.Sleep(150 * time.Millisecond)
+		if stage = check(); stage == "" {
+			report("manager-probe", "recovered")
+			return true
+		}
+	}
+	if stage != "" {
+		report(stage, "unavailable")
+		return false
+	}
+	return true
 }
 
 func (m machine) serviceCommand(peer string) *exec.Cmd {
