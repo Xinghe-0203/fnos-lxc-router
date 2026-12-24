@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -39,7 +40,7 @@ func TestRejectUnknownFramesBeforeInspection(t *testing.T) {
 	valid := func() bool { return true }
 	for _, bad := range []string{"", "status", "status/v2", "status/v1\n", "status/v1\x00", "start", "stop", "ovs", "../", "status/v1:/tmp/target", strings.Repeat("x", 500)} {
 		c := &fakeChannel{raw: bad, anc: msg}
-		r.reply(c, valid)
+		r.reply(context.Background(), c, valid)
 		if calls != 0 || len(c.out) != 1 {
 			t.Fatalf("accepted %q", bad)
 		}
@@ -51,7 +52,7 @@ func TestRejectUnknownFramesBeforeInspection(t *testing.T) {
 		{anc: syscall.UnixCredentials(&syscall.Ucred{Pid: 702, Uid: 501, Gid: 503})},
 	} {
 		bad.raw = lxcroot.Request
-		r.reply(&bad, valid)
+		r.reply(context.Background(), &bad, valid)
 		if calls != 0 || len(bad.out) != 1 {
 			t.Fatal("accepted invalid proof")
 		}
@@ -60,14 +61,14 @@ func TestRejectUnknownFramesBeforeInspection(t *testing.T) {
 		t.Fatal("duplicate credentials accepted")
 	}
 	c := &fakeChannel{raw: lxcroot.Request, anc: msg}
-	r.reply(c, valid)
+	r.reply(context.Background(), c, valid)
 	if calls != 1 || strings.Join(c.out, "/") != "ready/v1/status/v1:010" {
 		t.Fatal(c.out, calls)
 	}
 	for _, when := range []int{1, 2} {
 		step := 0
 		c := &fakeChannel{raw: lxcroot.Request, anc: msg}
-		r.reply(c, func() bool { step++; return step != when })
+		r.reply(context.Background(), c, func() bool { step++; return step != when })
 		if len(c.out) != 1 {
 			t.Fatal("released report after identity change")
 		}
@@ -127,7 +128,7 @@ func TestAnonymousKernelRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := lxcroot.Status{StorageReady: true}
-	request{u, func() lxcroot.Status { return status }}.reply(a, func() bool { return true })
+	request{u, func() lxcroot.Status { return status }}.reply(context.Background(), a, func() bool { return true })
 	for _, want := range [][]byte{[]byte(lxcroot.Hello), status.Packet()} {
 		got, err := lxcreview.Packet(b, lxcreview.MaxReceipt)
 		if err != nil || !bytes.Equal(got, want) {

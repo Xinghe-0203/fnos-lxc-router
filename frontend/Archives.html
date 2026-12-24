@@ -13,15 +13,24 @@
   </div>
   <p class="caption">{{ model.note }}</p>
 </section>
-<div class="list" v-for="group in model.groups" :key="group.kind">
+<div class="list" v-for="group in model.groups" :key="group.kind" :data-archive-kind="group.kind" :aria-busy="!!loading[group.kind]">
   <h3 :class="{wait:group.failed}">{{ group.title }}</h3>
+  <div class="actions" v-if="group.pages>1">
+    <button class="quiet" :disabled="loading[group.kind] || group.page<=1" @click="page(group.kind,group.page-1)">上一页</button>
+    <span role="status">{{ loading[group.kind] ? '读取中…' : '第 '+group.page+' / '+group.pages+' 页' }}</span>
+    <button class="quiet" :disabled="loading[group.kind] || group.page>=group.pages" @click="page(group.kind,group.page+1)">下一页</button>
+  </div>
   <div class="item" v-for="a in group.files" :key="a.name">
     <div><strong>{{ a.container }}</strong><div class="caption">{{ a.detail }}</div></div>
     <div class="actions">
       <a :href="'api/v1/lxc/archives/'+group.kind+'/'+a.name" :download="a.name" @click="ops.download(a.name)">下载 {{ a.name }}</a>
       <button class="quiet danger" @click="ops.removeArchive(group.kind,a)">删除{{ group.label }}</button>
     </div>
-    <details><summary>查看 SHA-256</summary><code>{{ a.sha256 }}</code></details>
+    <div class="archive-hash">
+      <code v-if="sums[a.version]?.value">{{ sums[a.version].value }}</code>
+      <button v-else class="quiet" :disabled="sums[a.version]?.loading" @click="digest(group.kind,a)">{{ sums[a.version]?.loading ? '正在计算…' : '查看 SHA-256' }}</button>
+      <p v-if="sums[a.version]?.error" role="alert" class="bad">{{ sums[a.version].error }}</p>
+    </div>
   </div>
 </div>
 <h3>导入备份为新容器</h3>

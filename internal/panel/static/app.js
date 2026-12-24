@@ -3,6 +3,7 @@ const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
 const ui = RouterPanel.mount({
   go, run: runContainer, submit: saveContainer, importArchive, removeArchive,
+  archivePage, changePage, digest: archiveDigest,
   download: name => notice('已请求下载 ' + name + '，请在浏览器中确认保存结果。'), error: text => notice(text, true),
   async refresh() {
     const finish = ui.begin('刷新面板')
@@ -20,6 +21,9 @@ let info = {}
 let bridges = []
 let entries = []
 const jobs = new Map()
+// A manual retry after a lost acknowledgement must refer to the same
+// operation. Never automatically replay a write or store it across users.
+const archiveSubmissions = new Map()
 const network = networkView(node)
 const review = localReview({ $, api, fresh: () =>
   !!key && !!snapshot?.review && !snapshot.stale && !snapshot.outdated && snapshotAge() < 2 * minute
@@ -167,13 +171,13 @@ function requireFreshLxc() {
   if (!snapshot?.lxcControl || snapshot.instanceError || snapshot.stale || snapshot.outdated || snapshotAge() >= 2 * minute)
     throw new Error('本机容器状态待核实，请关闭弹窗并刷新后再操作。')
 }
-function post(path, value = {}) {
+function post(path, value = {}, headers = {}) {
   if (isLxc() && (path === 'instances' || path.startsWith('instances/') || path === 'lxc/snapshots/delete' || path === 'lxc/exports/delete'))
     requireFreshLxc()
   const request = api(path, {
     method: 'POST',
     body: JSON.stringify(value),
-    headers: { 'Content-Type': 'application/json' }
+    headers: { ...headers, 'Content-Type': 'application/json' }
   })
   return request.catch(err => {
     if (err instanceof TypeError || err.name === 'AbortError')
@@ -425,6 +429,7 @@ function openClashCache() {
   return '未见缓存'
 }
 function archiveSummary(items) {
+  if (Array.isArray(items?.items)) return items.total ? items.total + ' 份 · ' + transfers.sizeLabel(items.bytes) : '暂无记录'
   if (!Array.isArray(items)) return '读取失败，请刷新'
   const size = items.reduce((sum, a) => sum + a.size, 0)
   return items.length ? items.length + ' 份 · ' + transfers.sizeLabel(size) : '暂无记录'
@@ -701,31 +706,66 @@ function renderMoveChecklist() {
 
   renderMoveCache()
 }
+const pages = { exports: 1, snapshots: 1 }
+const digestPattern = /^[a-f0-9]{64}$/
+async function archivePage(kind, number, id = '') {
+  if (id) requireFreshLxc()
+  const page = await query('lxc/archives?kind=' + kind + '&page=' + number +
+    (id ? '&container=' + encodeURIComponent(id) : ''))
+  if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.page) || !Number.isSafeInteger(page.pages) ||
+      page.page < 1 || page.page > page.pages || !Number.isSafeInteger(page.total) || page.items.length > page.total ||
+      !Number.isSafeInteger(page.bytes) || page.items.some(a => !a || (id && a.container !== id) ||
+        !/^router-[a-f0-9]{10}-[0-9]{10,}\.tar\.gz$/.test(a.name) || !a.name.startsWith(a.container + '-') ||
+        !digestPattern.test(a.version))) throw new Error('归档列表不完整，请刷新核实。')
+  return { ...page, items: page.items.map(a => ({
+    ...a, detail: new Date(a.created).toLocaleString('zh-CN') + ' · ' + transfers.sizeLabel(a.size)
+  })) }
+}
+async function changePage(kind, number) {
+  const current = snapshot
+  const result = await archivePage(kind, number)
+  if (current !== snapshot) throw new Error('归档已刷新，请重新选择页码。')
+  snapshot.lxcArchives[kind] = result
+  pages[kind] = result.page
+  renderLxcArchives()
+}
+async function archiveDigest(kind, a) {
+  if (digestPattern.test(a.sha256)) return a.sha256
+  const data = await query('lxc/archives/' + kind + '/' + encodeURIComponent(a.name) +
+    '/digest?version=' + a.version, 180000)
+  if (data?.name !== a.name || data.version !== a.version || !digestPattern.test(data.sha256))
+    throw new Error('文件或摘要已变化，请刷新后重新核对。')
+  a.sha256 = data.sha256
+  return a.sha256
+}
 function renderLxcArchives() {
   ui.archives.value = !isLxc() || info.demo || !snapshot.lxcControl ? null : {
     ...renderStorage(), bridges,
     groups: [['exports','容器备份','备份'],['snapshots','本机快照','快照']].map(([kind,title,label]) => {
-      const items = snapshot.lxcArchives?.[kind]
-      return {kind,label,failed:!items,title:title+' · '+archiveSummary(items),
-        files:[...(items || [])].sort((a,b)=>b.created-a.created).map(a => ({
-          ...a, detail:new Date(a.created).toLocaleString('zh-CN')+' · '+transfers.sizeLabel(a.size)
-        }))}
+      const page = snapshot.lxcArchives?.[kind]
+      return { kind, label, failed:!page, title:title+' · '+archiveSummary(page),
+        page:page?.page, pages:page?.pages, files:page?.items || [] }
     })
   }
 }
-function removeArchive(kind, a) {
+async function removeArchive(kind, a) {
+  const target = 'delete-' + a.name
+  if (ui.pending.value.some(op => op.target === target)) return
+  const finish = ui.begin('核对归档摘要 · ' + a.name, target)
   try {
+    requireFreshLxc()
+    const sum = await archiveDigest(kind, a)
     const backup = kind === 'exports'
     const label = backup ? '备份' : '快照'
-    confirmRemoval(label, a.name, async () => {
-      const body = { [backup ? 'export' : 'snapshot']: a.name, sha256: a.sha256 }
+    confirmRemoval(label, a.name + " · SHA-256 " + sum, async () => {
+      const body = { [backup ? 'export' : 'snapshot']: a.name, sha256: sum }
       const result = await post('lxc/' + kind + '/delete', body)
       if (result?.ok !== true) throw new Error('删除结果未确认，请刷新核实。')
       $('#modal').close()
       notice('已删除' + label + ' ' + a.name)
       await reloadAfterWrite()
     })
-  } catch(err) { notice(err.message,true) }
+  } catch(err) { if (key) notice(err.message,true) } finally { finish() }
 }
 async function importArchive(form) {
     const { file, name, bridge, mode, address, gateway, dns, digest } = form.elements
@@ -783,7 +823,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.1.4 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.5 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1371,9 +1411,9 @@ async function load(background = false) {
     let lxcArchives
     const local = status.runtime === 'lxc' && !status.demo && i.value?.instanceControl === 'local'
     if (local) {
-      const lists = await Promise.allSettled(['exports', 'snapshots'].map((kind) => query('lxc/archives?kind=' + kind)))
+      const lists = await Promise.allSettled(['exports', 'snapshots'].map(kind => archivePage(kind, pages[kind])))
       if (obsolete()) return
-      const items = (v) => v.status === 'fulfilled' && Array.isArray(v.value) ? v.value : null
+      const items = (v) => v.status === 'fulfilled' ? v.value : null
       lxcArchives = { exports: items(lists[0]), snapshots: items(lists[1]) }
     }
     if (info.runtime !== status.runtime || info.demo !== status.demo) lastPlan = undefined
@@ -1406,6 +1446,7 @@ async function load(background = false) {
     renderMoveChecklist()
     renderInstances(i.status === 'fulfilled' ? i.value.instances || [] : [])
     renderLxcArchives()
+    if (isLxc()) recoverArchiveJobs(status.archiveJobs)
     renderTrials()
     overview()
     renderExports()
@@ -1595,6 +1636,7 @@ async function act(c, action, value) {
   if (isLxc()) {
     const expected = { start:'running', stop:'stopped', remove:'removed' }[action]
     if (result.state !== expected) throw new Error('未收到预期状态，请刷新核实。')
+    if (action === 'start' && result.networkReady !== true) throw new Error('容器已运行，网络就绪状态未确认，请执行网络诊断。')
     notice((c.name || c.id) + ({start:' 已启动，网络已就绪',stop:' 已停止，可以编辑配置',remove:' 已删除'})[action])
     await reloadAfterWrite()
     return
@@ -1621,7 +1663,7 @@ async function runContainer(row, action) {
   const c = row.config
   if (ui.pending.value.some(op => op.target === c.id)) return
   const labels = {start:'启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
-    'confirm-remove':'删除容器',restore:'读取快照',diagnose:'检查网络',remove:'删除容器'}
+    'confirm-remove':'删除容器',diagnose:'检查网络',remove:'删除容器'}
   const finish = ui.begin(labels[action] + ' · ' + (c.name || c.id), c.id)
   notice('')
   try {
@@ -1630,7 +1672,8 @@ async function runContainer(row, action) {
       confirmRemoval('容器', c.name + ' · ' + c.id, () => runContainer(row, 'confirm-remove'))
     } else if (action === 'confirm-remove') await act(c, 'remove')
     else if (action === 'start' || action === 'stop') await act(c,action)
-    else await ({ export:exportContainer, snapshot:snapshotContainer, restore:restoreSnapshot, diagnose })[action](c)
+    else if (action === 'diagnose') await diagnose(c)
+    else if (action === 'export' || action === 'snapshot') await submitArchive(c,action)
   } catch (err) {
     if (key) notice(err.message, true)
     // A start may have succeeded while the network readiness check failed.
@@ -1640,6 +1683,14 @@ async function runContainer(row, action) {
 async function saveContainer(row, action, data, close) {
   const c = row.config
   requireFreshLxc()
+  if (action === 'restore') {
+    const finish = ui.begin('提交恢复任务 · ' + c.name, c.id)
+    try {
+      await submitArchive(c,action,data)
+      close()
+    } finally { finish() }
+    return
+  }
   const editing = action === 'configure'
   const finish = ui.begin((editing ? '保存配置' : '安装并核实 OpenClash') + ' · ' + c.name, c.id)
   notice('')
@@ -1648,7 +1699,7 @@ async function saveContainer(row, action, data, close) {
     if (editing && (result?.ok !== true || result.state !== 'stopped'))
       throw new Error('未确认配置保存结果，请刷新核实。')
     close()
-    if (editing) notice(data.name + ' 配置已保存，下次启动生效。')
+    if (editing) notice(data.name + (data.applyLimits ? ' 配额已写入并回读核对，下次启动生效。' : ' 配置已保存，下次启动生效。'))
     else if (result?.installed === true) {
       renderInstances(entries.map(item => item.config.id === c.id ? {...item,openClash:'installed'} : item))
       notice(c.name + ' · OpenClash 已安装，请核对 Meta 内核和启用开关。')
@@ -1656,50 +1707,25 @@ async function saveContainer(row, action, data, close) {
     await reloadAfterWrite()
   } finally { finish() }
 }
-async function exportContainer(c) {
-  if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
-  const archive = await post('instances/' + c.id + '/export', {})
-  notice('已生成备份 ' + archive.name + '（' + transfers.sizeLabel(archive.size) + '），可在「迁移」页下载。')
-  await reloadAfterWrite()
-}
-async function snapshotContainer(c) {
-  if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
-  const archive = await post('instances/' + c.id + '/snapshot', {})
-  notice('已创建快照 ' + archive.name + '（' + transfers.sizeLabel(archive.size) + '）。')
-  await reloadAfterWrite()
-}
-async function restoreSnapshot(c) {
-  if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
-  const list = await query('lxc/archives?kind=snapshots')
-  const mine = (list || []).filter((a) => a.container === c.id)
-  if (!mine.length) throw new Error('该容器还没有快照。')
-  const form = node('form', null, 'fields')
-  const label = node('label', '选择要恢复的快照')
-  const select = node('select')
-  for (const a of mine) select.add(new Option(a.name + ' · ' + transfers.sizeLabel(a.size), a.name))
-  label.append(select)
-  const submit = node('button', '恢复并覆盖当前容器', 'primary')
-  submit.type = 'submit'
-  form.append(label, submit)
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault()
-    if (submit.disabled) return
-    submit.disabled = true
-    const finish = ui.begin('正在从快照恢复 · ' + c.name, c.id)
-    try {
-      await post('instances/' + c.id + '/restore', { snapshot: select.value })
-      $('#modal').close()
-      notice('已从快照恢复容器 ' + (c.name || c.id) + '。')
-      await reloadAfterWrite()
-    } catch (err) {
-      submit.disabled = false
-      notice(err.message, true)
-    } finally { finish() }
-  })
-  modal('恢复快照 · ' + (c.name || c.id), [
-    node('p', '恢复会覆盖该容器当前的 rootfs 与配置，请先确认已停止并已备份重要数据。', 'wait'),
-    form
-  ])
+async function submitArchive(c,action,data = {}) {
+  requireFreshLxc()
+  const selection = JSON.stringify([c.id, action, data.snapshot, data.sha256])
+  const nonce = archiveSubmissions.get(selection) ||
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('')
+  archiveSubmissions.set(selection, nonce)
+  let task
+  try {
+    task = await post('instances/' + c.id + '/' + action, data, {'X-Fnos-Operation':nonce})
+    if (!validArchiveJob(task) || task.kind !== 'lxc-' + action || task.target !== c.id)
+      throw new Error('归档任务未确认，请刷新后核对后台任务，避免重复提交。')
+  } catch (err) {
+    if (key) void load().catch(() => {})
+    throw err
+  }
+  archiveSubmissions.delete(selection)
+  if (action === 'export') pages.exports = 1
+  else pages.snapshots = 1
+  track(task, c.name || c.id)
 }
 async function diagnose(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
@@ -1795,13 +1821,42 @@ function connect(c) {
   wrap.append(one, two, next)
   modal('试接已有 OVS 网桥', [wrap])
 }
-const jobNames = { create: '创建实例', download: '下载依赖', export: '导出整机' }
+const jobNames = { create: '创建实例', download: '下载依赖', export: '导出整机',
+  'lxc-export':'导出备份', 'lxc-snapshot':'创建快照', 'lxc-restore':'恢复快照' }
+function validArchiveJob(j) {
+  if (!j?.id || !/^[a-zA-Z0-9_-]{1,64}$/.test(j.id) || !/^router-[a-f0-9]{10}$/.test(j.target) ||
+      !['lxc-export','lxc-snapshot','lxc-restore'].includes(j.kind) ||
+      !['running','done','failed','unconfirmed'].includes(j.status)) return false
+  return j.status !== 'done' || (j.archive?.container === j.target && /^router-[a-f0-9]{10}-[0-9]{10,}\.tar\.gz$/.test(j.archive.name) &&
+    j.archive.name.startsWith(j.target + '-') && digestPattern.test(j.archive.sha256) &&
+    Number.isSafeInteger(j.archive.size) && j.archive.size > 0)
+}
+function archiveResult(j) {
+  if (j.status === 'running') return j.kind === 'lxc-restore' ? '正在核对快照、备份当前容器并恢复…' : '正在生成并校验归档…'
+  const saved = j.archive?.name
+  const backup = saved && j.kind === 'lxc-restore' ? '恢复前快照 ' + saved : ''
+  if (j.status !== 'done') return [j.status === 'unconfirmed' ? '结果待核实' : '任务失败', j.error, backup].filter(Boolean).join(' · ')
+  return backup ? '已恢复，容器保持关机。' + backup :
+    '已生成 ' + saved + '（' + transfers.sizeLabel(j.archive.size) + '），可在「迁移」页下载。'
+}
+function recoverArchiveJobs(list) {
+  if (!Array.isArray(list)) return
+  for (const j of list) {
+    if (!validArchiveJob(j)) continue
+    const prior = jobs.get(j.id)
+    if (prior && prior.status !== 'running') continue
+    const subject = prior?.subject || entries.find(e => e.config.id === j.target)?.config.name || j.target
+    jobs.set(j.id, { ...j, subject, misses: 0 })
+  }
+  renderJobs()
+  schedulePoll()
+}
 let pollTimer, polling = false
 const canPoll = (j) => j.status === 'running' && j.misses < 3
 function track(j, subject, artifact) {
   if (!j?.id) throw new Error('未收到任务编号，请刷新确认提交结果。')
   jobs.set(j.id, { ...j, subject, artifact, misses: 0 })
-  notice([jobNames[j.kind] || j.kind, subject, '已提交，请查看后台任务'].filter(Boolean).join(' · '))
+  notice([jobNames[j.kind] || j.kind, subject, j.target && j.status !== 'running' ? archiveResult(j) : '已提交，请查看后台任务'].filter(Boolean).join(' · '), ['failed','unconfirmed'].includes(j.status))
   renderJobs()
   schedulePoll()
 }
@@ -1819,12 +1874,14 @@ async function pollJobs() {
       try {
         const next = await query('jobs/' + job.id, 10000)
         if (current !== session) return
-        if (next.id !== job.id || !['running', 'done', 'failed'].includes(next.status))
+        if (next.id !== job.id || (job.target ? !validArchiveJob(next) || next.target !== job.target || next.kind !== job.kind :
+          !['running','done','failed'].includes(next.status)))
           throw new Error('任务状态不完整')
         jobs.set(job.id, { ...next, subject: job.subject, artifact: job.artifact, misses: 0 })
         if (next.status !== 'running') {
           ended = true
-          notice([jobNames[job.kind] || job.kind, job.subject, next.status === 'done' ? '已完成' : next.error || '任务失败'].filter(Boolean).join(' · '), next.status === 'failed')
+          const detail = job.target ? archiveResult(next) : next.status === 'done' ? '已完成' : next.error || '任务失败'
+          notice([jobNames[job.kind] || job.kind, job.subject, detail].filter(Boolean).join(' · '), next.status !== 'done')
         }
       } catch (err) {
         // A failed status lookup does not mean the server stopped its work.
@@ -1849,8 +1906,12 @@ function renderJobs() {
   updateDownloadButtons()
   ui.jobs.value = [...jobs.values()].reverse().map(j => {
     const label = [jobNames[j.kind] || j.kind, j.subject].filter(Boolean).join(' · ')
-    const view = { id:j.id, label, status:j.status, detail:'处理中…' }
-    if (j.status === 'failed') view.detail = '失败：' + (j.error || '未提供原因')
+    const view = { id:j.id, label, target:j.target, status:j.status, detail:'处理中…' }
+    if (j.target && !j.misses) {
+      view.detail = archiveResult(j)
+      if (j.started) view.label += ' · ' + new Date(j.started).toLocaleString('zh-CN')
+    }
+    else if (j.status === 'failed') view.detail = '失败：' + (j.error || '未提供原因')
     else if (j.status === 'done') view.detail = j.kind === 'export' ? '已生成迁移包，电脑保存结果请另行核对。' : '已完成'
     else if (j.misses) {
       view.detail = '状态未确认：' + j.readError + (canPoll(j) ? ' · 正在重试' : '')
@@ -1859,6 +1920,7 @@ function renderJobs() {
       view.percent = Math.min(100, Math.floor(100 * j.done / j.total))
       view.detail = view.percent === 100 ? '已传输，正在处理…' : '已传输 ' + view.percent + '%'
     }
+    if (j.target) view.text = label + ' · ' + view.detail
     return view
   })
 }
@@ -1985,6 +2047,8 @@ function lock(event) {
   $('#trial-banner').hidden = true
   pollTimer = null
   jobs.clear()
+  archiveSubmissions.clear()
+  pages.exports = pages.snapshots = 1
   queued.clear()
   checking?.controller.abort()
   checking = null

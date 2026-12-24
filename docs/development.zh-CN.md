@@ -210,13 +210,20 @@ PY
 | `POST /lxc/plan` | 仅 LXC 模式，只读规划，须选择当前可见的 OVS 网桥。`imageId` 可省略或留空；非空需为清单中的 rootfs 编号，不执行镜像校验。不保存实例，不分配地址。 |
 | `GET /ovs/bridges` | 仅手动管理员包的非演示 LXC。返回每个 OVS 网桥的真实宿主状态：`status`、`operState`、`carrier`、`adminUp`、`mtu`、`mac`、`flags`、`addresses`，以及端口列表（`name`、`ofport`、`link`、`admin`、`type`、`mac`）。只读，不改网桥、端口或流表。 |
 | `POST /instances`（LXC） | 仅手动管理员包。异步创建停止状态的容器；`imageId` 可为已缓存的 rootfs 或系统盘镜像（系统盘由本机服务校验摘要后转换为 rootfs）。静态地址会先检查本机地址、网桥 ARP 与其他容器，冲突返回失败任务并说明原因。 |
-| `POST /instances/{id}/{action}`（LXC） | `start`（等待来宾真正就绪后才返回成功）、`stop`、`remove`、`diagnose`（只读返回状态、veth、OVS 端口、地址与连通性及问题列表）、`install`（`{"artifactId":"openclash-ipk|openclash-apk"}`，由来宾包管理器安装）、`export`、`snapshot`、`restore`（`{"snapshot":"…"}`）。 |
-| `GET /lxc/archives?kind=exports\|snapshots` | 列出容器导出备份或本机快照（`name`、`size`、`sha256`、`created`、`container`）。 |
+| `POST /instances/{id}/{action}`（LXC） | `start` 同时核对 `ok`、`state=running` 和 `networkReady=true`。已运行的实例也检查网络。`stop` 等待正常关机。`remove` 删除停机实例。`diagnose` 读取状态、veth、OVS、地址和问题列表。`install` 接受 `artifactId`，由来宾包管理器安装。 |
+| `POST /instances/{id}/configure`（LXC） | 仅关机状态，提交表单中的 `revision` 和可编辑配置。可指定 `applyLimits=true` 补写 CPU 与内存配额。保存成功须同时收到 `ok=true` 和 `state=stopped`。 |
+| `POST /instances/{id}/export`、`snapshot`、`restore`（LXC） | 前两者发送空对象。恢复必须提交 `{"snapshot":"本实例文件名","sha256":"64 位小写十六进制摘要"}`。返回 HTTP 202 和任务，查询结果见下文。 |
+| `GET /lxc/archives?kind=snapshots&page=1&container={id}` | `kind` 为 `exports` 或 `snapshots`，可省略容器筛选。返回 `page`、`pages`、`total`、`bytes` 和 `items`。每页最多 20 份，含文件名、大小、创建时间、实例及 `version`。兼容入口省略 `page` 时返回含摘要的数组。 |
+| `GET /lxc/archives/{kind}/{name}/digest?version={version}` | 文件版本标识仅供核对选择，不能当作内容摘要。按需计算并返回 `name`、`version`、`sha256`。文件已变化时须重新选择。 |
 | `GET /lxc/archives/{kind}/{name}` | 下载一个归档；`kind` 为 `exports` 或 `snapshots`。 |
 | `POST /lxc/snapshots/delete` | `{"snapshot":"…","sha256":"…"}`，删除一个本机快照。旧客户端可省略摘要。 |
 | `POST /lxc/exports/delete` | `{"export":"…","sha256":"…"}`，删除一个本机备份。文件名和 64 位小写十六进制摘要均必填。 |
 | `POST /lxc/import` | 上传容器备份（请求体为归档原始字节），恢复为**新容器**（新 ID、新 MAC）。可选请求头 `X-Fnos-Import` 为 JSON，可附加 `sha256`（64 位小写十六进制），非 ASCII 字符需使用 JSON Unicode 转义。可覆盖 `name`、`bridge`、`addressMode`、`address`、`gateway`、`dns`、`mac`。地址冲突时返回 409 并说明。 |
-| `GET /jobs/{id}` | 查询异步任务，使用返回的任务 ID。`202` 仅表示受理，须等 `status` 变为 `done` 或 `failed`。 |
+| `GET /jobs/{id}` | HTTP 202 仅代表已受理。`status` 从 `running` 变为 `done` 或 `failed`。LXC 归档另有 `unconfirmed`，需人工核查结果。 |
+
+**LXC 归档任务**由管理器接管，刷新后从 `GET /status` 的 `archiveJobs` 恢复跟踪。`kind` 分别为 `lxc-export`、`lxc-snapshot`、`lxc-restore`，`target` 是实例 ID。提交可附随机的 `X-Fnos-Operation`（32 位小写十六进制且非全零）。管理器保留记录期间，同一编号和同一请求会返回原任务，参数不一致会拒绝。记录仅在内存中保留，重启或记录淘汰后不可依赖该机制重试。
+
+同一时间只执行一项归档写入，操作期间拒绝对目标实例的其他写入。特权命令的 15 分钟预算含排队时间。收到 `done` 后检查 `archive` 的实例、名称、大小和摘要。恢复任务的 `archive` 表示**恢复前的自动快照**，后续步骤失败时也可能返回该快照。中断后应先只读查询任务及实例，勿自动重发。
 
 仅经启动校验的非演示 FPK 可以读取[管理员提供的同机快照](offline-incus.zh-CN.md#给面板提供一次来宾快照)。`GET /instances` 不接受查询参数和请求体。仅当 `guest.source=operator-snapshot`、`reason=observed` 时，`running` / `stopped` 表示采样时的状态。时间戳是服务器的毫秒时间；`checkedAtMs - observedAtMs` 必须在 [0, 30000) 内，前端还会扣去请求耗时并在到期后独立清除显示。`source=none` 时状态为 `unknown`：`not-configured` / `no-sample` 表示缺少登记或快照，`untrusted` / `invalid-or-expired` 表示来源、代号、格式或时效未核实，`standalone` / `demo` 不读这两个文件。没有任何返回值能启用容器操作。
 

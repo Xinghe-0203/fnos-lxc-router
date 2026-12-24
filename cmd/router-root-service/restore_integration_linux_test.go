@@ -78,11 +78,27 @@ func TestIsolatedLXCRecovery(t *testing.T) {
 	if err := verifyExtractedRootFS(root); err != nil {
 		t.Fatal(err)
 	}
-	cfg := "lxc.rootfs.path = dir:" + root + "\nlxc.net.0.type = empty\nlxc.init.cmd = /proof-init\nlxc.tty.max = 0\nlxc.console.path = none\n"
-	if err := writeGuestFile(dir, "config", []byte(cfg)); err != nil {
+	spec := lxcroot.InstanceSpec{ID: id, Name: "restore-test", Bridge: "isolated", AddressMode: "dhcp", VCPUs: 1, MemoryMiB: 256, MAC: "02:11:22:33:44:55", ImageID: "openwrt-rootfs-x86-64"}
+	network, err := validLXCNetwork(spec)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeGuestFile(dir, "meta.json", []byte(`{"id":"`+id+`","name":"restore-test","bridge":"isolated","addressMode":"dhcp","vcpus":1,"memoryMiB":256,"mac":"02:11:22:33:44:55","imageId":"openwrt-rootfs-x86-64"}`)); err != nil {
+	if err := writeContainerFiles(dir, dir, spec, network); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"etc/fnos-router-boot": guestBoot, "etc/fnos-router-init": guestInit, "etc/init.d/rcS": guestRCS} {
+		if err := writeGuestScript(root, name, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeGuestFile(root, "etc/config/network", []byte(originalNetwork)); err != nil {
+		t.Fatal(err)
+	}
+	// Only the isolated configuration is passed to lxc-start. Do not
+	// execute the archived OVS or guest hooks on a development NAS.
+	isolated := filepath.Join(work, "isolated.conf")
+	cfg := "lxc.rootfs.path = dir:" + root + "\nlxc.net.0.type = empty\nlxc.init.cmd = /proof-init\nlxc.tty.max = 0\nlxc.console.path = none\n"
+	if err := os.WriteFile(isolated, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeGuestScript(root, "proof-init", []byte(`#!/bin/sh
@@ -99,24 +115,36 @@ exit 1
 		}
 	}
 	stopped := func() bool { return state() == "stopped" }
-	cycle := func() {
+	cycle := func(want string) {
+		// Even fallback lookups by name must see an empty network and no
+		// host hooks. Restore the actual managed configuration only at rest.
+		path := filepath.Join(dir, "config")
+		managed, err := os.ReadFile(path)
+		if err != nil || os.WriteFile(path, []byte(cfg), 0600) != nil {
+			t.Fatal("cannot isolate LXC configuration")
+		}
+		defer func() {
+			if stopped() && os.WriteFile(path, managed, 0600) != nil {
+				t.Error("cannot restore fixture configuration")
+			}
+		}()
 		for _, leaf := range []string{"boot-proof", "shutdown-proof"} {
 			if err := os.Remove(filepath.Join(root, leaf)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
 		}
 		started = true
-		if msg, err := runFixed(ctx, toolPath("lxc-start"), "-P", store, "-n", id, "-d", "-o", filepath.Join(work, "test.log"), "-l", "WARN"); err != nil {
+		if msg, err := runFixed(ctx, toolPath("lxc-start"), "-f", isolated, "-P", store, "-n", id, "-d", "-o", filepath.Join(work, "test.log"), "-l", "WARN"); err != nil {
 			log, _ := os.ReadFile(filepath.Join(work, "test.log"))
 			t.Fatalf("isolated start: %s %s", msg, log)
 		}
 		for i := 0; i < 80; i++ {
-			if b, _ := readGuestFile(root, "boot-proof", 32); string(b) == "saved" {
+			if b, _ := readGuestFile(root, "boot-proof", 32); string(b) == want {
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		if b, _ := readGuestFile(root, "boot-proof", 32); string(b) != "saved" || state() != "running" {
+		if b, _ := readGuestFile(root, "boot-proof", 32); string(b) != want || state() != "running" {
 			t.Fatal("guest did not see original data")
 		}
 		if err := lxcroot.GracefulStop(ctx, store, id, state, func(child context.Context, args ...string) error {
@@ -131,18 +159,54 @@ exit 1
 		t.Log("guest read saved bytes, processed shutdown signal and reached STOPPED")
 	}
 	write("saved")
-	cycle()
+	cycle("saved")
 	archive, err := writeArchiveAt(ctx, store, id, out, 0, stopped)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if digest, n, err := digestFile(filepath.Join(out, archive.Name)); err != nil || digest != archive.SHA256 || n != archive.Size {
+	if digest, n, err := digestFile(ctx, filepath.Join(out, archive.Name)); err != nil || digest != archive.SHA256 || n != archive.Size {
 		t.Fatal("archive digest mismatch")
 	}
-	write("overwritten")
-	if err := restoreSnapshotAt(ctx, store, out, id, archive.Name, stopped); err != nil {
+	// Read the first snapshot through the same page API used by the panel,
+	// among enough newer entries to exceed the old 64 KiB response.
+	past := time.Now().Add(-time.Hour)
+	path := filepath.Join(out, archive.Name)
+	if err := os.Chtimes(path, past, past); err != nil {
 		t.Fatal(err)
 	}
+	for i := range 420 {
+		name := fmt.Sprintf("%s-%d.tar.gz", id, 1700000000+i)
+		if err := os.WriteFile(filepath.Join(out, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := listArchivePage(ctx, out, id, 22)
+	if err != nil || page.Total != 421 || len(page.Items) != 1 || page.Items[0].Name != archive.Name {
+		t.Fatalf("cannot select earliest snapshot: %v %v", page, err)
+	}
+	t.Log("selected oldest snapshot on page 22 of 421 entries")
+	write("overwritten")
+	rt := restoreTarget{store: store, snapshots: out, id: id, stopped: stopped, bridges: func(context.Context) ([]string, error) { return []string{"isolated"}, nil }, saveCurrent: func() (lxcroot.Archive, error) { return writeArchiveAt(ctx, store, id, out, 0, stopped) }}
+	saved, err := rt.restore(ctx, page.Items[0].Name, archive.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, _, err := extractArchive(ctx, filepath.Join(out, saved.Name), filepath.Join(work, "proof-backup"), saved.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := readGuestFile(previous, "rootfs/test-value", 128); err != nil || string(data) != "overwritten" {
+		t.Fatal("pre-restore snapshot missing displaced data")
+	}
+	if err := checkManagedTree(dir, dir, spec); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("verified displaced guest data from automatic pre-restore snapshot")
 	t.Logf("restored %d-byte verified snapshot after overwriting guest data", archive.Size)
-	cycle()
+	cycle("saved")
+	if _, err := rt.restore(ctx, saved.Name, saved.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	cycle("overwritten")
+	t.Log("restored automatic recovery point, verified displaced data after a third boot")
 }

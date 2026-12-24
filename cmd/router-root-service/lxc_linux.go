@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -99,16 +100,35 @@ func rootBridges(ctx context.Context) ([]string, error) {
 	return items, nil
 }
 
-func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
+func commandContext(parent context.Context, cmd lxcroot.Command) (context.Context, context.CancelFunc) {
 	limit := 120 * time.Second
 	switch cmd.Op {
 	case "create", "export", "snapshot", "restore", "import":
-		limit = 900 * time.Second
+		limit = lxcroot.ArchiveTimeout
 	case "install", "action":
 		limit = 300 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	deadline := time.UnixMilli(cmd.DeadlineMS)
+	// A queued command cannot outlive its caller. Reserve a margin for
+	// final sync, reporting and the last identity check.
+	margin := min(lxcroot.ReplyMargin, max(0, time.Until(deadline)/10))
+	if limit == lxcroot.ArchiveTimeout {
+		margin = lxcroot.ReplyMargin
+	}
+	return context.WithTimeout(parent, min(limit, time.Until(deadline)-margin))
+}
+
+func commandResult(parent context.Context, cmd lxcroot.Command, gid int) lxcroot.Result {
+	ctx, cancel := commandContext(parent, cmd)
 	defer cancel()
+	if ctx.Err() != nil {
+		return lxcroot.Result{Error: "操作已过期，未执行，请刷新核实"}
+	}
+	lease, err := lxcroot.BeginOperation(lxcroot.LifecycleDirectory)
+	if err != nil {
+		return lxcroot.Result{Error: "应用正在维护或无法核实维护状态，未执行操作，请稍后刷新"}
+	}
+	defer lease.Close()
 	var res lxcroot.Result
 	switch cmd.Op {
 	case "bridges":
@@ -148,6 +168,7 @@ func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 			return res
 		}
 		res.OK, res.State = true, state
+		res.NetworkReady = cmd.Action == "start" && state == "running"
 	case "install":
 		out, err := installGuestPackage(ctx, cmd.ID, cmd.Package)
 		if err != nil {
@@ -156,46 +177,36 @@ func commandResult(cmd lxcroot.Command, gid int) lxcroot.Result {
 		}
 		res.OK, res.Install = true, &out
 	case "export":
-		a, err := writeArchive(ctx, cmd.ID, exportDir, gid)
-		if err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		res.OK, res.Archive = true, &a
+		return archiveResult(writeArchive(ctx, cmd.ID, exportDir, gid))
 	case "snapshot":
-		a, err := writeArchive(ctx, cmd.ID, snapshotDir, gid)
-		if err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		res.OK, res.Archive = true, &a
+		return archiveResult(writeArchive(ctx, cmd.ID, snapshotDir, gid))
 	case "archives":
 		dir := exportDir
 		if cmd.Action == "snapshots" {
 			dir = snapshotDir
 		}
-		items, err := archiveLists.list(dir)
+		if cmd.Action != "exports" && cmd.Action != "snapshots" {
+			res.Error = "归档类型无效"
+			return res
+		}
+		page, err := listArchivePage(ctx, dir, cmd.ID, cmd.Page)
 		if err != nil {
 			res.Error = err.Error()
 			return res
 		}
-		res.OK, res.Archives = true, items
+		res.OK, res.Page = true, &page
 	case "snapshot-delete", "export-delete":
 		dir := snapshotDir
 		if cmd.Op == "export-delete" {
 			dir = exportDir
 		}
-		if err := deleteArchive(dir, cmd.Action, cmd.SHA256); err != nil {
+		if err := deleteArchive(ctx, dir, cmd.Action, cmd.SHA256); err != nil {
 			res.Error = err.Error()
 			return res
 		}
 		res.OK = true
 	case "restore":
-		if err := restoreSnapshot(ctx, cmd.ID, cmd.Action); err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		res.OK = true
+		return archiveResult(restoreSnapshot(ctx, cmd.ID, cmd.Action, cmd.SHA256, gid))
 	case "import":
 		opts := lxcroot.ImportOptions{}
 		if cmd.Options != nil {
@@ -293,29 +304,9 @@ const openWrtRootFSPin = "55e52bb34de582a1ebe56bd50f94ff54ac7c77f5bca9cae807656d
 // working ubus bootstrap for procd, and procd runs with a 0077 umask in this
 // environment. These three small files make the stock rootfs boot as a
 // managed side router. They are written into the guest rootfs only.
-const guestRCS = `#!/bin/sh
-# Minimal OpenWrt rcS: the official container rootfs omits this file while
-# /etc/inittab still references it.
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-[ -f /tmp/.fnos-rcs-done ] && exit 0
-: > /tmp/.fnos-rcs-done
-
-run_scripts() {
-	for i in /etc/rc.d/$1*; do
-		[ -x "$i" ] || continue
-		case "$i" in
-			*.sh) . "$i" ;;
-			*) "$i" "$2" ;;
-		esac
-	done
-}
-
-case "$1" in
-	S) run_scripts S boot ;;
-	K) rm -f /tmp/.fnos-rcs-done; run_scripts K shutdown ;;
-	*) echo "usage: $0 [S|K]" >&2 ;;
-esac
-`
+//
+//go:embed guest/rcS.sh
+var guestRCS string
 
 const guestInit = `#!/bin/sh
 # Container PID 1 wrapper: use the default umask so services create readable
@@ -324,54 +315,8 @@ umask 022
 exec /sbin/init
 `
 
-const guestBoot = `#!/bin/sh
-# Runs in the container namespace before init and must not block start.
-# It waits until preinit has mounted the guest /tmp tmpfs (an earlier ubusd
-# would otherwise bind a socket that the tmpfs hides), makes sure ubusd runs on
-# the libubus default path, waits for procd to publish its "service" object and
-# then runs the rc.d boot scripts.
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-setsid /bin/sh -c '
-	umask 022
-	i=0
-	while [ $i -lt 60 ]; do
-		if grep -q " /tmp tmpfs" /proc/mounts 2>/dev/null; then
-			break
-		fi
-		sleep 1
-		i=$((i + 1))
-	done
-	mkdir -p /var/run/ubus 2>/dev/null
-	if [ ! -S /var/run/ubus/ubus.sock ] && [ -x /sbin/ubusd ]; then
-		setsid /sbin/ubusd >/etc/fnos-ubusd.log 2>&1 &
-	fi
-	i=0
-	while [ $i -lt 120 ]; do
-		if ubus list 2>/dev/null | grep -q "^service$"; then
-			break
-		fi
-		sleep 1
-		i=$((i + 1))
-	done
-	echo "boot driver: service object after ${i}s" >> /etc/fnos-boot.log
-	if ubus list 2>/dev/null | grep -q "^network$"; then
-		echo "boot driver: guest services already started by procd" >> /etc/fnos-boot.log
-	else
-		/etc/init.d/rcS S boot >> /etc/fnos-boot.log 2>&1
-	fi
-	# iStoreOS and some images regenerate /etc/config/network on first boot
-	# (bridge + DHCP). Re-apply the planned side-router configuration and
-	# restart the network service so the address is the one the panel chose.
-	if [ -f /etc/fnos-router-first-boot ] && rm /etc/fnos-router-first-boot; then
-		cp /etc/fnos-router-network /etc/config/network
-		cp /etc/fnos-router-dhcp /etc/config/dhcp
-		/etc/init.d/network restart >> /etc/fnos-boot.log 2>&1
-		echo "boot driver: planned network configuration re-applied" >> /etc/fnos-boot.log
-	fi
-	echo "boot driver: rcS finished" >> /etc/fnos-boot.log
-' >/dev/null 2>&1 &
-exit 0
-`
+//go:embed guest/boot.sh
+var guestBoot string
 
 func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 	entries, err := os.ReadDir(lxcStore)
@@ -547,16 +492,8 @@ func pingSummary(ctx context.Context, bin string, args ...string) string {
 
 // Never follow guest-provided links when reading or clearing the boot marker.
 func guestBootDone(dir string) bool {
-	raw, err := readGuestFile(dir, "rootfs/etc/fnos-boot.log", 64<<10)
-	if err != nil {
-		return false
-	}
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		if line == "boot driver: rcS finished" {
-			return true
-		}
-	}
-	return false
+	done, _ := bootStatus(dir)
+	return done
 }
 
 func clearBootLog(dir string) error { return removeGuestEtc(dir, "fnos-boot.log") }
@@ -598,7 +535,10 @@ func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 		d.Problems = append(d.Problems, "容器未运行（当前状态："+d.State+"）")
 		return d, nil
 	}
-	if !guestBootDone(dir) {
+	if done, reason := bootStatus(dir); reason != "" {
+		d.BootError = reason
+		d.Problems = append(d.Problems, reason)
+	} else if !done {
 		d.Problems = append(d.Problems, "来宾启动脚本尚未完成（ubusd/netifd/DNS 可能仍在启动）")
 	}
 	if d.VethState == "" {
@@ -952,11 +892,9 @@ func verifyExtractedRootFS(root string) error {
 		return errors.New("rootfs 缺少有效的 x86_64 OpenWrt/iStoreOS 发行标识")
 	}
 	for _, rel := range []string{"bin/sh", "sbin/init"} {
-		fd, err := openInRoot(root, rel, oPathLinux|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0, false)
-		if err != nil {
-			return errors.New("rootfs 缺少 Shell 或启动文件")
+		if !executableIn(root, rel, true) {
+			return errors.New("rootfs 缺少可执行的 Shell 或启动文件")
 		}
-		_ = syscall.Close(fd)
 	}
 	return nil
 }
@@ -966,6 +904,9 @@ func verifyExtractedRootFS(root string) error {
 // assigned on this host, or another managed container using the same IP.
 func addressInUse(bridge, ip string) bool { return addressConflict(bridge, ip, "") }
 func addressConflict(bridge, ip, exceptID string) bool {
+	return addressConflictAt(lxcStore, bridge, ip, exceptID)
+}
+func addressConflictAt(store, bridge, ip, exceptID string) bool {
 	if net.ParseIP(ip) == nil {
 		return false
 	}
@@ -977,20 +918,23 @@ func addressConflict(bridge, ip, exceptID string) bool {
 		}
 	}
 	own := map[string]bool{}
-	if entries, err := os.ReadDir(lxcStore); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() || !lxcID.MatchString(entry.Name()) {
-				continue
-			}
-			meta, err := os.ReadFile(filepath.Join(lxcStore, entry.Name(), "meta.json"))
-			if err != nil || len(meta) > 8192 {
-				continue
-			}
-			var spec lxcroot.InstanceSpec
-			if json.Unmarshal(meta, &spec) == nil {
-				own[strings.ToLower(spec.MAC)] = true
-			}
+	entries, err := os.ReadDir(store)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !lxcID.MatchString(entry.Name()) {
+			continue
 		}
+		raw, err := readGuestFile(filepath.Join(store, entry.Name()), "meta.json", 8192)
+		var other lxcroot.InstanceSpec
+		if err != nil || json.Unmarshal(raw, &other) != nil || other.ID != entry.Name() {
+			return true
+		}
+		if entry.Name() != exceptID && other.AddressMode == "static" && guestIP(other.Address) == ip {
+			return true
+		}
+		own[strings.ToLower(other.MAC)] = true
 	}
 	raw, err := os.ReadFile("/proc/net/arp")
 	if err == nil {
@@ -1001,27 +945,6 @@ func addressConflict(bridge, ip, exceptID string) bool {
 			}
 			flags, err := strconv.ParseUint(fields[2], 0, 32)
 			if err == nil && flags&0x2 != 0 && !own[strings.ToLower(fields[3])] {
-				return true
-			}
-		}
-	}
-	if entries, err := os.ReadDir(lxcStore); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() || !lxcID.MatchString(entry.Name()) {
-				continue
-			}
-			meta, err := os.ReadFile(filepath.Join(lxcStore, entry.Name(), "meta.json"))
-			if err != nil || len(meta) > 8192 {
-				continue
-			}
-			var other lxcroot.InstanceSpec
-			if json.Unmarshal(meta, &other) != nil {
-				continue
-			}
-			if entry.Name() == exceptID || other.AddressMode != "static" {
-				continue
-			}
-			if guestIP(other.Address) == ip {
 				return true
 			}
 		}
@@ -1113,6 +1036,9 @@ func createLXC(ctx context.Context, spec lxcroot.InstanceSpec) error {
 	if err := writeContainerFiles(tmp, final, spec, net); err != nil {
 		return err
 	}
+	if err := checkManagedTree(tmp, final, spec); err != nil {
+		return err
+	}
 	if err := os.Rename(tmp, final); err != nil {
 		return errors.New("无法发布容器目录")
 	}
@@ -1157,7 +1083,7 @@ func mustDHCP(n guest.Network) string {
 
 // writeContainerFiles regenerates the LXC configuration, OVS hooks and the
 // instance record for a container directory that already holds a rootfs.
-func writeContainerFiles(dir, final string, spec lxcroot.InstanceSpec, net guest.Network) error {
+func managedOVSHooks(spec lxcroot.InstanceSpec) (string, string) {
 	veth := vethName(spec.ID)
 	up := fmt.Sprintf(`#!/bin/bash -p
 set -eu
@@ -1171,6 +1097,12 @@ set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 ovs-vsctl --timeout=4 --if-exists del-port %q %q >/dev/null 2>&1 || true
 `, spec.Bridge, veth)
+	return up, down
+}
+
+func writeContainerFiles(dir, final string, spec lxcroot.InstanceSpec, net guest.Network) error {
+	veth := vethName(spec.ID)
+	up, down := managedOVSHooks(spec)
 	if err := os.WriteFile(filepath.Join(dir, "ovs-up"), []byte(up), 0700); err != nil {
 		return errors.New("无法写入 OVS 接入钩子")
 	}
@@ -1223,6 +1155,16 @@ func guestIP(cidr string) string {
 	return ip.String()
 }
 
+func runningNetworkResult(d lxcroot.Diagnose, err error) (string, error) {
+	if err != nil || d.State != "running" {
+		return "", errors.New("无法确认容器运行和网络状态，请刷新诊断")
+	}
+	if len(d.Problems) > 0 {
+		return "", errors.New("容器已运行但网络未就绪：" + strings.Join(d.Problems, "；"))
+	}
+	return "running", nil
+}
+
 func actLXC(ctx context.Context, id, action string) (string, error) {
 	if !lxcID.MatchString(id) {
 		return "", errors.New("实例标识无效")
@@ -1249,11 +1191,13 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		}
 		state := lxcState(ctx, id)
 		if state == "running" {
-			return "running", nil
+			return runningNetworkResult(inspectNetwork(ctx, id))
 		}
-		bridges, err := rootBridges(ctx)
-		if err != nil || !slices.Contains(bridges, meta.Bridge) {
-			return "", errors.New("所选 OVS 网桥当前不可见")
+		if err := checkManagedTree(dir, dir, meta); err != nil {
+			return "", err
+		}
+		if err := checkManagedNetwork(ctx, lxcStore, meta, rootBridges); err != nil {
+			return "", err
 		}
 		if state != "stopped" || lxcState(ctx, id) != "stopped" {
 			return "", errors.New("无法确认容器已停止")
@@ -1273,11 +1217,14 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		}
 		// The guest needs procd, ubus and netifd before the NIC carries an
 		// address. Report the concrete reason instead of a bare "running".
-		deadline := time.Now().Add(150 * time.Second)
+		deadline := time.Now().Add(240 * time.Second)
 		for {
 			d, derr := inspectNetwork(ctx, id)
+			if derr == nil && d.BootError != "" {
+				return "", errors.New("容器运行中，" + d.BootError)
+			}
 			if derr == nil && d.State == "running" && len(d.Problems) == 0 {
-				return "running", nil
+				return runningNetworkResult(d, nil)
 			}
 			if time.Now().After(deadline) {
 				if derr == nil && len(d.Problems) > 0 {

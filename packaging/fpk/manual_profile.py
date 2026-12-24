@@ -53,7 +53,7 @@ def derive(stock, controller, service):
             pages[0]["items"][0]["helpText"] = (
                 "本应用通过飞牛统一网关仅向管理员显示，无需设置或保存管理密钥。"
                 "若升级中断后已卸载，请选原存储空间并先核验备份。安装时仅检查容器停机状态。"
-                "缺少运行依赖时会通过 apt 安装软件，并关闭 lxc-net 默认网络。请先核实其他容器不依赖该网络。")
+                "缺少依赖时使用 apt 安装，仅停用本次新装带来的 lxc-net。已有 LXC 网络且工具不全时，请先在宿主补齐工具。")
         pages.append(enrollment(version))
         out[name] = json_bytes(pages)
     hook = (ROOT / "manual_hook.sh").read_text()

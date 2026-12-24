@@ -5,12 +5,36 @@ import { render as renderLxc } from './LxcPanel.html'
 
 const Archives = {
   render: renderArchives, props: ['model', 'ops'],
-  setup() { return { mode: ref('') } }
+  setup(props) {
+    const sums = reactive({})
+    const loading = reactive({})
+    async function digest(kind, item) {
+      if (sums[item.version]?.loading) return
+      sums[item.version] = { loading: true }
+      try {
+        sums[item.version] = { value: await props.ops.digest(kind, item) }
+      } catch (err) {
+        sums[item.version] = { error: err.message }
+      }
+    }
+    async function page(kind, number) {
+      if (loading[kind]) return
+      loading[kind] = true
+      try {
+        await props.ops.changePage(kind, number)
+      } catch (err) {
+        props.ops.error(err.message)
+      } finally {
+        loading[kind] = false
+      }
+    }
+    return { mode: ref(''), sums, digest, page, loading }
+  }
 }
 
 const LxcPanel = {
   render: renderLxc,
-  props: ['model', 'ops', 'pending'],
+  props: ['model', 'ops', 'pending', 'jobs'],
   setup(props) {
     const dialog = ref(null)
     const selected = shallowRef(null)
@@ -19,7 +43,47 @@ const LxcPanel = {
     const artifact = ref('')
     const failure = ref('')
     const saving = ref(false)
-    const busy = id => props.pending.find(op => op.target === id)
+    const busy = id => props.pending.find(op => op.target === id) ||
+      props.jobs.find(j => j.target === id && j.status === 'running')
+    const titles = { configure:'编辑容器配置', limits:'写入资源配额', install:'安装 OpenClash', restore:'恢复快照' }
+    const actions = { configure:'保存配置', limits:'确认写入', install:'开始安装', restore:'恢复并覆盖当前容器' }
+    const snapshots = shallowRef(null)
+    const choice = ref('')
+    const selection = shallowRef(null)
+    const reading = ref('')
+    let request = 0
+    const readPage = async number => {
+      const ticket = ++request
+      reading.value = '正在读取快照…'
+      failure.value = choice.value = ''
+      selection.value = snapshots.value = null
+      try {
+        const result = await props.ops.archivePage('snapshots', number, selected.value.config.id)
+        if (ticket === request) snapshots.value = result
+      } catch (err) {
+        if (ticket === request) failure.value = err.message
+      } finally {
+        if (ticket === request) reading.value = ''
+      }
+    }
+    const chooseSnapshot = async name => {
+      const ticket = ++request
+      choice.value = name
+      selection.value = null
+      failure.value = ''
+      const item = snapshots.value?.items.find(a => a.name === name)
+      if (!item) { reading.value = ''; return }
+      reading.value = '正在核对所选快照的 SHA-256…'
+      try {
+        const sha256 = await props.ops.digest('snapshots', item)
+        if (ticket === request) selection.value = { snapshot: name, sha256 }
+      } catch (err) {
+        if (ticket === request) failure.value = err.message
+      } finally {
+        if (ticket === request) reading.value = ''
+      }
+    }
+    const dismiss = () => { ++request; selection.value = snapshots.value = null; reading.value = '' }
     const labels = { running: '运行中', stopped: '已关机', starting: '启动中', stopping: '关机中' }
     const installed = row => row.openClash === 'installed'
     const open = async (row, purpose) => {
@@ -36,12 +100,16 @@ const LxcPanel = {
       }
       await nextTick()
       dialog.value.showModal()
+      if (purpose === 'restore') await readPage(1)
     }
     const submit = async () => {
-      if (saving.value) return
-      const row = selected.value, c = row.config
-      const edit = mode.value === 'configure'
-      const data = edit ? { ...draft.value } : { artifactId: artifact.value }
+      if (saving.value || reading.value || busy(selected.value.config.id)) return
+      const row = selected.value
+      const edit = mode.value === 'configure' || mode.value === 'limits'
+      const restoring = mode.value === 'restore'
+      if (restoring && !selection.value) return
+      const data = edit ? { ...draft.value } : restoring ? selection.value : { artifactId: artifact.value }
+      if (mode.value === 'limits') data.applyLimits = true
       if (edit) {
         if (data.addressMode === 'dhcp') {
           delete data.address
@@ -52,7 +120,7 @@ const LxcPanel = {
       saving.value = true
       failure.value = ''
       try {
-        await props.ops.submit(row, mode.value, data, () => dialog.value?.close())
+        await props.ops.submit(row, edit ? 'configure' : mode.value, data, () => dialog.value?.close())
       } catch (err) {
         failure.value = err.message
         props.ops.error(err.message)
@@ -72,7 +140,8 @@ const LxcPanel = {
         ['宿主 veth', row.veth]
       ]
     }
-    return { dialog, selected, draft, mode, artifact, failure, saving, busy, labels, installed, open, submit, facts }
+    return { dialog, selected, draft, mode, artifact, failure, saving, busy, labels, installed, open, submit, facts,
+      titles, actions, snapshots, choice, selection, reading, readPage, chooseSnapshot, dismiss }
   }
 }
 

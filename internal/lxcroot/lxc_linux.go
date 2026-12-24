@@ -8,7 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,11 +24,12 @@ const (
 	MaxResponse   = 64 << 10
 )
 
-var errCommand = errors.New("本机服务请求未确认")
+var ErrUnconfirmed = errors.New("本机操作结果未确认，请刷新核对，勿重复提交")
 
 // The root service handles one connection at a time. Serialize client calls so
 // parallel panel reads queue instead of timing out against each other.
-var commandMu sync.Mutex
+var commandSlot = make(chan struct{}, 1)
+var archiving atomic.Bool
 
 type InstanceSpec struct {
 	ID          string   `json:"id"`
@@ -76,6 +77,7 @@ type Storage struct {
 
 // Settings intentionally excludes identity, MAC, image and any host path.
 type Settings struct {
+	ApplyLimits bool     `json:"applyLimits,omitempty"`
 	Revision    string   `json:"revision"`
 	Name        string   `json:"name"`
 	Bridge      string   `json:"bridge"`
@@ -106,6 +108,7 @@ type InstanceView struct {
 // Diagnose is a bounded, read-only explanation of why a managed container is
 // not reachable. It never changes host or guest state.
 type Diagnose struct {
+	BootError   string   `json:"bootError,omitempty"`
 	ID          string   `json:"id"`
 	State       string   `json:"state"`
 	PID         int      `json:"pid,omitempty"`
@@ -172,6 +175,7 @@ type ImportOptions struct {
 
 // Archive describes one container export or snapshot on disk.
 type Archive struct {
+	Version   string `json:"version,omitempty"`
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
 	SHA256    string `json:"sha256"`
@@ -187,28 +191,32 @@ type InstallResult struct {
 }
 
 type Command struct {
-	Settings *Settings      `json:"settings,omitempty"`
-	SHA256   string         `json:"sha256,omitempty"`
-	Op       string         `json:"op"`
-	ID       string         `json:"id,omitempty"`
-	Action   string         `json:"action,omitempty"`
-	Instance *InstanceSpec  `json:"instance,omitempty"`
-	Package  *PackageSpec   `json:"package,omitempty"`
-	Options  *ImportOptions `json:"options,omitempty"`
+	Page       int            `json:"page,omitempty"`
+	DeadlineMS int64          `json:"deadlineMs"`
+	Settings   *Settings      `json:"settings,omitempty"`
+	SHA256     string         `json:"sha256,omitempty"`
+	Op         string         `json:"op"`
+	ID         string         `json:"id,omitempty"`
+	Action     string         `json:"action,omitempty"`
+	Instance   *InstanceSpec  `json:"instance,omitempty"`
+	Package    *PackageSpec   `json:"package,omitempty"`
+	Options    *ImportOptions `json:"options,omitempty"`
 }
 
 type Result struct {
-	Storage   *Storage       `json:"storage,omitempty"`
-	OK        bool           `json:"ok"`
-	Error     string         `json:"error,omitempty"`
-	Bridges   []string       `json:"bridges,omitempty"`
-	Instances []InstanceView `json:"instances"`
-	State     string         `json:"state,omitempty"`
-	Diagnose  *Diagnose      `json:"diagnose,omitempty"`
-	OVS       []BridgeInfo   `json:"ovs,omitempty"`
-	Install   *InstallResult `json:"install,omitempty"`
-	Archive   *Archive       `json:"archive,omitempty"`
-	Archives  []Archive      `json:"archives,omitempty"`
+	Unconfirmed  bool           `json:"unconfirmed,omitempty"`
+	NetworkReady bool           `json:"networkReady,omitempty"`
+	Storage      *Storage       `json:"storage,omitempty"`
+	OK           bool           `json:"ok"`
+	Error        string         `json:"error,omitempty"`
+	Bridges      []string       `json:"bridges,omitempty"`
+	Instances    []InstanceView `json:"instances"`
+	State        string         `json:"state,omitempty"`
+	Diagnose     *Diagnose      `json:"diagnose,omitempty"`
+	OVS          []BridgeInfo   `json:"ovs,omitempty"`
+	Install      *InstallResult `json:"install,omitempty"`
+	Archive      *Archive       `json:"archive,omitempty"`
+	Page         *ArchivePage   `json:"page,omitempty"`
 }
 
 func readPacket(c interface {
@@ -217,7 +225,7 @@ func readPacket(c interface {
 	buf := make([]byte, limit+1)
 	n, oobn, flags, _, err := c.ReadMsgUnix(buf, nil)
 	if err != nil || n <= 0 || n > limit || oobn != 0 || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
-		return nil, errCommand
+		return nil, ErrUnconfirmed
 	}
 	return buf[:n], nil
 }
@@ -226,14 +234,31 @@ func (Client) command(ctx context.Context, cmd Command) (Result, error) {
 	if ctx == nil || ctx.Err() != nil || lxcreview.SelfAccount() != lxcreview.ReviewAccount {
 		return Result{}, errUnavailable
 	}
-	commandMu.Lock()
-	defer commandMu.Unlock()
+	if archiving.Load() {
+		return Result{}, errors.New("正在处理容器归档，请在后台任务中查看进度")
+	}
+	select {
+	case commandSlot <- struct{}{}:
+		defer func() { <-commandSlot }()
+	case <-ctx.Done():
+		return Result{}, errUnavailable
+	}
+	switch cmd.Op {
+	case "export", "snapshot", "restore":
+		archiving.Store(true)
+		defer archiving.Store(false)
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return Result{}, errUnavailable
+	}
+	cmd.DeadlineMS = deadline.UnixMilli()
 	if ctx.Err() != nil {
 		return Result{}, errUnavailable
 	}
 	raw, err := json.Marshal(cmd)
 	if err != nil || len(raw)+len(CommandPrefix) > MaxRequest {
-		return Result{}, errCommand
+		return Result{}, ErrUnconfirmed
 	}
 	gid := uint32(os.Getegid())
 	pin, ok := Observe(gid)
@@ -256,8 +281,11 @@ func (Client) command(ctx context.Context, cmd Command) (Result, error) {
 	if after, valid := Observe(gid); !valid || after != pin {
 		return Result{}, errUnavailable
 	}
-	deadline, _ := dialCtx.Deadline()
-	_ = conn.SetDeadline(deadline)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return Result{}, errUnavailable
+	}
+	disarm := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer disarm()
 	greeting, err := readPacket(conn, lxcreview.MaxReceipt)
 	if err != nil || string(greeting) != Hello {
 		return Result{}, errUnavailable
@@ -267,20 +295,23 @@ func (Client) command(ctx context.Context, cmd Command) (Result, error) {
 	}
 	request := CommandPrefix + string(raw)
 	if n, err := conn.Write([]byte(request)); err != nil || n != len(request) {
-		return Result{}, errCommand
+		return Result{}, ErrUnconfirmed
 	}
 	response, err := readPacket(conn, MaxResponse)
 	if err != nil || !strings.HasPrefix(string(response), CommandPrefix) {
-		return Result{}, errCommand
+		return Result{}, ErrUnconfirmed
 	}
 	after, valid := Observe(gid)
 	again, peerErr := lxcreview.Peer(conn)
 	if !valid || after != pin || peerErr != nil || again != peer {
-		return Result{}, errCommand
+		return Result{}, ErrUnconfirmed
 	}
 	var out Result
 	if json.Unmarshal([]byte(strings.TrimPrefix(string(response), CommandPrefix)), &out) != nil {
-		return Result{}, errCommand
+		return Result{}, ErrUnconfirmed
+	}
+	if out.Unconfirmed {
+		return out, errors.Join(ErrUnconfirmed, errors.New(out.Error))
 	}
 	if !out.OK {
 		if out.Error == "" {
@@ -312,7 +343,7 @@ func (c Client) LXCList(ctx context.Context) ([]InstanceView, *Storage, error) {
 
 // LXCCreate creates one stopped container from a verified cached rootfs.
 func (c Client) LXCCreate(ctx context.Context, spec InstanceSpec) error {
-	_, err := c.timed(ctx, Command{Op: "create", Instance: &spec}, 900*time.Second)
+	_, err := c.timed(ctx, Command{Op: "create", Instance: &spec}, ArchiveWait)
 	return err
 }
 
@@ -359,6 +390,8 @@ func operationResult(ctx context.Context, res Result, err error) string {
 		return "interrupted"
 	case errors.Is(err, errUnavailable):
 		return "service-unavailable"
+	case errors.Is(err, ErrUnconfirmed):
+		return "unconfirmed"
 	case res.Error != "":
 		return "service-error"
 	default:
@@ -373,39 +406,46 @@ func (c Client) LXCInstall(ctx context.Context, id string, pkg PackageSpec) (Ins
 		return InstallResult{}, err
 	}
 	if res.Install == nil {
-		return InstallResult{}, errCommand
+		return InstallResult{}, ErrUnconfirmed
 	}
 	return *res.Install, nil
 }
 
 // LXCExport archives a stopped container for download or migration.
 func (c Client) LXCExport(ctx context.Context, id string) (Archive, error) {
-	res, err := c.timed(ctx, Command{Op: "export", ID: id}, 600*time.Second)
+	res, err := c.timed(ctx, Command{Op: "export", ID: id}, ArchiveWait)
 	if err != nil {
 		return Archive{}, err
 	}
 	if res.Archive == nil {
-		return Archive{}, errCommand
+		return Archive{}, ErrUnconfirmed
 	}
 	return *res.Archive, nil
 }
 
 // LXCSnapshot stores a server-side snapshot of a stopped container.
 func (c Client) LXCSnapshot(ctx context.Context, id string) (Archive, error) {
-	res, err := c.timed(ctx, Command{Op: "snapshot", ID: id}, 600*time.Second)
+	res, err := c.timed(ctx, Command{Op: "snapshot", ID: id}, ArchiveWait)
 	if err != nil {
 		return Archive{}, err
 	}
 	if res.Archive == nil {
-		return Archive{}, errCommand
+		return Archive{}, ErrUnconfirmed
 	}
 	return *res.Archive, nil
 }
 
-// LXCArchives lists exports or snapshots.
-func (c Client) LXCArchives(ctx context.Context, kind string) ([]Archive, error) {
-	res, err := c.timed(ctx, Command{Op: "archives", Action: kind}, 120*time.Second)
-	return res.Archives, err
+// LXCArchives fetches one bounded metadata page. File contents are read only
+// when a user requests a digest, a download, deletion or restoration.
+func (c Client) LXCArchives(ctx context.Context, kind, id string, page int) (ArchivePage, error) {
+	res, err := c.timed(ctx, Command{Op: "archives", Action: kind, ID: id, Page: page}, 120*time.Second)
+	if err != nil {
+		return ArchivePage{}, err
+	}
+	if res.Page == nil || res.Page.Page < 1 || res.Page.Pages < res.Page.Page || len(res.Page.Items) > ArchivePageSize {
+		return ArchivePage{}, ErrUnconfirmed
+	}
+	return *res.Page, nil
 }
 
 // LXCDeleteArchive removes one stored backup or snapshot.
@@ -419,19 +459,25 @@ func (c Client) LXCDeleteArchive(ctx context.Context, name, sha string, backup b
 }
 
 // LXCRestore replaces a stopped container with one of its snapshots.
-func (c Client) LXCRestore(ctx context.Context, id, name string) error {
-	_, err := c.timed(ctx, Command{Op: "restore", ID: id, Action: name}, 600*time.Second)
-	return err
+func (c Client) LXCRestore(ctx context.Context, id, name, sum string) (Archive, error) {
+	res, err := c.timed(ctx, Command{Op: "restore", ID: id, Action: name, SHA256: sum}, ArchiveWait)
+	if res.Archive != nil {
+		return *res.Archive, err
+	}
+	if err == nil {
+		err = ErrUnconfirmed
+	}
+	return Archive{}, err
 }
 
 // LXCImport restores an uploaded archive as a new container.
 func (c Client) LXCImport(ctx context.Context, path string, opts ImportOptions) (InstanceSpec, error) {
-	res, err := c.timed(ctx, Command{Op: "import", Action: path, Options: &opts}, 900*time.Second)
+	res, err := c.timed(ctx, Command{Op: "import", Action: path, Options: &opts}, ArchiveWait)
 	if err != nil {
 		return InstanceSpec{}, err
 	}
 	if len(res.Instances) != 1 {
-		return InstanceSpec{}, errCommand
+		return InstanceSpec{}, ErrUnconfirmed
 	}
 	return res.Instances[0].Config, nil
 }
@@ -443,21 +489,21 @@ func (c Client) LXCDiagnose(ctx context.Context, id string) (Diagnose, error) {
 		return Diagnose{}, err
 	}
 	if res.Diagnose == nil {
-		return Diagnose{}, errCommand
+		return Diagnose{}, ErrUnconfirmed
 	}
 	return *res.Diagnose, nil
 }
 
 // LXCAction controls one managed container: start, stop or remove.
-func (c Client) LXCAction(ctx context.Context, id, action string) (string, error) {
+func (c Client) LXCAction(ctx context.Context, id, action string) (string, bool, error) {
 	res, err := c.timed(ctx, Command{Op: "action", ID: id, Action: action}, 300*time.Second)
-	return res.State, err
+	return res.State, res.NetworkReady, err
 }
 
 func (c Client) LXCConfigure(ctx context.Context, id string, settings Settings) error {
 	res, err := c.timed(ctx, Command{Op: "configure", ID: id, Settings: &settings}, 60*time.Second)
 	if err == nil && res.State != "stopped" {
-		return errCommand
+		return ErrUnconfirmed
 	}
 	return err
 }

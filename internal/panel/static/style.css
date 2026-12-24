@@ -1549,13 +1549,13 @@ button.danger {
 #lxc-archives .list {
   margin-bottom: 22px;
 }
-#lxc-archives details {
+#lxc-archives .archive-hash {
   grid-column: 1 / -1;
 }
-#lxc-archives code {
+#lxc-archives code, .restore-form code {
   user-select: all;
 }
-#lxc-archives summary, #lxc-archives a {
+#lxc-archives a {
   color: var(--accent);
   cursor: pointer;
 }
@@ -1687,7 +1687,26 @@ button.danger {
 .settings-grid legend { font-weight: 650; padding-bottom: 10px }
 .settings-grid .wide { grid-column: 1 / -1 }
 .settings-grid label { min-width: 0 }
-#settings .actions { justify-content: flex-end; margin-top: 18px }
+#settings[open], #settings > form { display: flex; flex-direction: column }
+#settings > form { min-width: 0; min-height: 0 }
+#settings .dialog-header, #settings > form > .actions { flex: none }
+#settings .settings-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
+  padding: 6px;
+  margin: -6px;
+}
+#settings .settings-grid { margin-bottom: 0 }
+#settings > form > .actions { justify-content: flex-end; margin-top: 18px }
+.restore-form { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); margin-top: 12px }
+.restore-form .actions { justify-content: space-between }
+.restore-form label, .restore-form select, #jobs .item > div { min-width: 0; max-width: 100% }
+.restore-form select { width: 100% }
+.restore-form .caption, #jobs .caption, #modalBody strong { overflow-wrap: anywhere }
+.restore-form code { display: block; margin-top: 6px; color: var(--accent) }
+#jobs progress { max-width: 100% }
 #settings .notice { margin-top: 14px }
 .instance-card button.installed:disabled { color: var(--good); opacity: 1; background: var(--inset) }
 .instance-card .edit-settings { color: var(--accent); background: var(--tint) }
@@ -1696,8 +1715,9 @@ button.danger {
   .refresh .activity-button svg { display: none }
   .refresh #observed { flex-basis: 100% }
   .settings-grid { grid-template-columns: 1fr }
-  #settings .actions { position: sticky; bottom: 0; background: var(--sheet); padding: 8px 0 }
-  #settings .actions button { width: 100% }
+  #settings { padding: 18px }
+  #settings > form > .actions { margin-top: 14px }
+  #settings > form > .actions button { width: 100% }
   .log-line { flex-wrap: wrap; gap: 6px }
   .log-line span { flex-basis: 100% }
 }

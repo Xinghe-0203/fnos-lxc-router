@@ -238,7 +238,7 @@
             <article class="pane">
               <div class="row"><h2>旁路由实例</h2></div>
               <div id="instances" class="list">
-                <LxcPanel v-if="containers" :model="containers" :ops="ops" :pending="pending" />
+                <LxcPanel v-if="containers" :model="containers" :ops="ops" :pending="pending" :jobs="jobs" />
                 <div id="other-instances" class="list" :hidden="!!containers"></div>
               </div>
               <details id="links" hidden>
@@ -447,7 +447,9 @@
               <div class="item" v-for="j in jobs" :key="j.id">
                 <div>
                   <strong>{{ j.label }}</strong>
-                  <div class="caption" :class="{bad:j.status==='failed',good:j.status==='done'}">{{ j.detail }}</div>
+                  <div v-if="j.target" class="caption">任务编号 <code>{{ j.id }}</code></div>
+                  <div class="caption" :class="{bad:j.status==='failed'||j.status==='unconfirmed',good:j.status==='done'}">{{ j.detail }}</div>
+                  <progress v-if="j.target && j.status==='running'" :aria-label="j.label"></progress>
                   <progress v-if="j.percent != null" max="100" :value="j.percent" :aria-label="j.label"></progress>
                 </div>
                 <button v-if="j.retry" class="quiet" @click="j.retry">重新查询</button>

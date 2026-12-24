@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"fnos-router/internal/lxcroot"
 )
 
 func fixture() identity {
@@ -169,7 +171,8 @@ func (m *model) containers() error {
 	}
 	return nil
 }
-func (m *model) quiet() bool { return m.event("quiet") }
+func (m *model) containersStopped() bool { return m.event("rescan") }
+func (m *model) quiet() bool             { return m.event("quiet") }
 func (m *model) save(s record) error {
 	if !m.event("write:" + s.Phase) {
 		return refused
@@ -201,7 +204,7 @@ func TestManualLifecycle(t *testing.T) {
 		c.action = step.action
 		if c.action == "upgrade_callback" {
 			c.previous = c.Version
-			c.Version = "1.1.4"
+			c.Version = "1.1.5"
 			c.Service = strings.Repeat("e", 64)
 		}
 		if transition(c, m.saved, m) != nil || m.saved.Phase != step.phase {
@@ -226,7 +229,7 @@ func TestManualFailureSeals(t *testing.T) {
 	idle := record{identity: f, Phase: "idle"}
 	active := record{identity: f, Phase: "active", Peer: "5678", PID: 4567, Receipt: "reply.23456"}
 	for _, a := range []string{"stop", "restart", "seal-upgrade", "retire"} {
-		for _, fail := range []string{"containers", "stop", "drain", "quiet", "write:drained", "write:idle", "release"} {
+		for _, fail := range []string{"containers", "stop", "drain", "rescan", "quiet", "write:drained", "write:idle", "release"} {
 			m := &model{saved: active, fail: fail}
 			if transition(call{identity: f, action: a}, active, m) == nil || m.saved.Phase == "retired" || m.saved.Phase == "upgrade" || slices.Contains(m.events, "spawn") {
 				t.Fatalf("action %s accepted failure %s", a, fail)
@@ -298,7 +301,7 @@ func (m *model) prepareHost() error {
 func TestReinstallAfterInterruptedUpgrade(t *testing.T) {
 	old := record{identity: fixture(), Phase: "upgrade"}
 	c := call{identity: old.identity, action: "setup"}
-	c.Version = "1.1.4"
+	c.Version = "1.1.5"
 	c.Manager = strings.Repeat("e", 64)
 	c.Service = strings.Repeat("f", 64)
 	m := &model{saved: old}
@@ -348,10 +351,10 @@ func TestRetireSealedUpgrade(t *testing.T) {
 
 func TestSealedUpgradeCallback(t *testing.T) {
 	old := fixture()
-	old.Version = "1.1.3"
+	old.Version = "1.1.4"
 	sealed := record{identity: old, Phase: "upgrade"}
 	c := call{identity: old, action: "upgrade_callback", previous: old.Version}
-	c.Version = "1.1.4"
+	c.Version = "1.1.5"
 	c.Manager = strings.Repeat("e", 64)
 	c.Service = strings.Repeat("f", 64)
 	for _, fail := range []string{"quiet", "stopped", "prepare", "write:idle", ""} {
@@ -399,6 +402,39 @@ func TestConcurrentStatusLocks(t *testing.T) {
 	if lifecycleLock(writer, "start", 0) != nil || lifecycleLock(open(), "status", 0) != syscall.EWOULDBLOCK {
 		t.Fatal("writer did not exclude a reader")
 	}
+}
+
+func TestMaintenanceExcludesNewAndInFlightCommands(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	inflight, err := lxcroot.BeginOperation(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lifecycleLock(writer, "stop", 0) != syscall.EWOULDBLOCK {
+		t.Fatal("maintenance accepted an in-flight command")
+	}
+	inflight.Close()
+	if err := lifecycleLock(writer, "seal-upgrade", 0); err != nil {
+		t.Fatal(err)
+	}
+	if op, err := lxcroot.BeginOperation(dir); err == nil {
+		op.Close()
+		t.Fatal("accepted start during upgrade")
+	}
+	writer.Close()
+	op, err := lxcroot.BeginOperation(dir)
+	if err != nil {
+		t.Fatal("stuck gate", err)
+	}
+	op.Close()
 }
 
 func TestStatusRecheck(t *testing.T) {

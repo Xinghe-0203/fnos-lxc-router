@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -23,14 +22,7 @@ func configureLXC(ctx context.Context, id string, edit *lxcroot.Settings) error 
 	}
 	dir := filepath.Join(lxcStore, id)
 	return configureAt(dir, id, *edit, func() bool { return ctx.Err() == nil && lxcState(ctx, id) == "stopped" }, func(next lxcroot.InstanceSpec) error {
-		bridges, err := rootBridges(ctx)
-		if err != nil || !slices.Contains(bridges, next.Bridge) {
-			return errors.New("目标 OVS 网桥当前不可见")
-		}
-		if next.AddressMode == "static" && addressConflict(next.Bridge, guestIP(next.Address), id) {
-			return errors.New("该地址已被宿主、网桥上的设备或其他实例占用")
-		}
-		return nil
+		return checkManagedNetwork(ctx, lxcStore, next, rootBridges)
 	})
 }
 
@@ -75,9 +67,18 @@ func configureAt(dir, id string, edit lxcroot.Settings, stopped func() bool, che
 		return err
 	}
 	var files []string
-	// A DNS-only edit has no corresponding LXC directive. Do not
-	// regenerate the host configuration or drop custom LXC settings.
-	if old.AddressMode != next.AddressMode || old.Address != next.Address || old.Gateway != next.Gateway || old.MemoryMiB != next.MemoryMiB || old.VCPUs != next.VCPUs {
+	// An unchanged save repairs pre-quota instances. Other edits preserve the
+	// old limits unless the user explicitly asked to apply them.
+	limits := edit.ApplyLimits || old.MemoryMiB != next.MemoryMiB || old.VCPUs != next.VCPUs ||
+		(!changeLAN && old.Name == next.Name && old.Bridge == next.Bridge && !limitsConfigured(dir, old))
+	if limits || old.AddressMode != next.AddressMode || old.Address != next.Address || old.Gateway != next.Gateway {
+		data, err := mergeHostConfig(dir, old, next, limits)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(stage, "config"), data, 0600); err != nil {
+			return errors.New("无法暂存 LXC 配置")
+		}
 		files = append(files, "config")
 	}
 	if old.Bridge != next.Bridge {
@@ -97,13 +98,13 @@ func configureAt(dir, id string, edit lxcroot.Settings, stopped func() bool, che
 		}
 	}
 	files = append(files, "meta.json")
-	keep, err = commitSettings(dir, stage, files, stopped)
+	keep, err = commitSettings(dir, stage, files, stopped, func() bool { return !limits || limitsConfigured(dir, next) })
 	return err
 }
 
 // Pin all parent directories without following guest symlinks. Move originals
 // to a host-only directory, rolling back in reverse order on any failed rename.
-func commitSettings(dir, stage string, paths []string, stopped func() bool) (keep bool, err error) {
+func commitSettings(dir, stage string, paths []string, stopped, verified func() bool) (keep bool, err error) {
 	scratch, e := os.Open(stage)
 	if e != nil {
 		return false, errors.New("无法读取暂存配置")
@@ -150,6 +151,9 @@ func commitSettings(dir, stage string, paths []string, stopped func() bool) (kee
 		}
 		parts = append(parts, part{fd, name})
 	}
+	if scratch.Sync() != nil || syncDirectory(dir) != nil {
+		return false, errors.New("无法持久化配置暂存目录")
+	}
 	if !stopped() {
 		return false, errors.New("容器状态已变化，已取消保存")
 	}
@@ -159,6 +163,9 @@ func commitSettings(dir, stage string, paths []string, stopped func() bool) (kee
 			break
 		}
 		moved++
+		if err = scratch.Sync(); err != nil {
+			break
+		}
 		if err = syscall.Renameat(tmp, p.name, p.fd, p.name); err != nil {
 			break
 		}
@@ -166,7 +173,7 @@ func commitSettings(dir, stage string, paths []string, stopped func() bool) (kee
 			break
 		}
 	}
-	if err == nil {
+	if err == nil && verified() {
 		return false, nil
 	}
 	for i := moved - 1; i >= 0; i-- {
@@ -184,65 +191,6 @@ func commitSettings(dir, stage string, paths []string, stopped func() bool) (kee
 func configurationComplete(dir string) error {
 	if _, err := os.Lstat(filepath.Join(dir, ".configure")); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("检测到未完成的配置事务 .configure，已阻止操作，请保留现场并核对原配置和备份")
-	}
-	return nil
-}
-
-// Upgrade only the exact pre-1.1.4 boot hook. Never restore stale copies
-// over a guest that has already booted, or a customized first-boot image.
-func prepareGuestBoot(dir string) error {
-	const hook = "rootfs/etc/fnos-router-boot"
-	raw, err := readGuestFile(dir, hook, 64<<10)
-	if err != nil {
-		return errors.New("无法读取来宾启动脚本")
-	}
-	if string(raw) != guestBoot {
-		if configRevision(raw) != "351742bbb61785e69c6b4f6bb898eafe1f1ca13d54d72abb33da334a7495d64f" {
-			return errors.New("来宾引导脚本已自定义，请核对网络回写逻辑，未覆盖原脚本")
-		}
-		if err := removeGuestEtc(dir, "fnos-router-first-boot"); err != nil {
-			return err
-		}
-		// Pin the guest parent, then atomically replace the known hook.
-		fd, err := openInRoot(dir, "rootfs/etc", syscall.O_DIRECTORY|syscall.O_RDONLY|syscall.O_NOFOLLOW, 0, false)
-		if err != nil {
-			return err
-		}
-		defer syscall.Close(fd)
-		tmp, err := os.CreateTemp(dir, ".boot-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(tmp.Name())
-		_, err = tmp.WriteString(guestBoot)
-		if err == nil {
-			err = tmp.Chmod(0755)
-		}
-		if err == nil {
-			err = tmp.Sync()
-		}
-		closeErr := tmp.Close()
-		parent, e := os.Open(dir)
-		if e != nil {
-			return e
-		}
-		defer parent.Close()
-		if err != nil || closeErr != nil || syscall.Renameat(int(parent.Fd()), filepath.Base(tmp.Name()), fd, "fnos-router-boot") != nil || syscall.Fsync(fd) != nil {
-			return errors.New("更新旧版引导脚本失败，已取消启动")
-		}
-		return nil
-	}
-	// A fresh image may regenerate the LAN during its first boot. Only
-	// consume the seed when both live files still match their saved copies.
-	if marker, err := readGuestFile(dir, "rootfs/etc/fnos-router-first-boot", 32); err != nil || string(marker) != "pending\n" {
-		return removeGuestEtc(dir, "fnos-router-first-boot")
-	}
-	for _, name := range []string{"network", "dhcp"} {
-		live, e1 := readGuestFile(dir, "rootfs/etc/config/"+name, 1<<20)
-		seed, e2 := readGuestFile(dir, "rootfs/etc/fnos-router-"+name, 1<<20)
-		if e1 != nil || e2 != nil || string(live) != string(seed) {
-			return removeGuestEtc(dir, "fnos-router-first-boot")
-		}
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -33,8 +34,9 @@ const (
 )
 
 var (
-	archiveName  = regexp.MustCompile(`^router-[a-f0-9]{10}-[0-9]{10,}\.tar\.gz$`)
-	importPathRE = regexp.MustCompile(`^/vol[0-9]+/@appdata/fnos-router/imports/[a-f0-9]{32}\.tar\.gz$`)
+	temporaryName = regexp.MustCompile(`^\.archive-[0-9]{1,10}$`)
+	archiveName   = regexp.MustCompile(`^router-[a-f0-9]{10}-[0-9]{10,}\.tar\.gz$`)
+	importPathRE  = regexp.MustCompile(`^/vol[0-9]+/@appdata/fnos-router/imports/[a-f0-9]{32}\.tar\.gz$`)
 )
 
 // Only the enrolled application group may traverse the archive tree.
@@ -61,12 +63,51 @@ func protectArchives(root string, gid int) error {
 		if err != nil {
 			return err
 		}
+		if err := recoverLinkedPublication(dir, entries, gid); err != nil {
+			return err
+		}
 		for _, entry := range entries {
 			if !archiveName.MatchString(entry.Name()) {
 				continue
 			}
 			if err := protectArchiveFile(filepath.Join(dir, entry.Name()), gid); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+// 1.1.4 published by link then unlink. Only retire the redundant temporary
+// name of an exact root-owned, same-directory two-link publication. The
+// normal ownership/link-count checks below still reject every other pair.
+func recoverLinkedPublication(dir string, entries []os.DirEntry, gid int) error {
+	type identity struct{ dev, ino uint64 }
+	temps := map[identity]string{}
+	for _, entry := range entries {
+		if !temporaryName.MatchString(entry.Name()) {
+			continue
+		}
+		var st syscall.Stat_t
+		path := filepath.Join(dir, entry.Name())
+		if syscall.Lstat(path, &st) == nil && st.Uid == 0 && int(st.Gid) == gid && st.Mode == syscall.S_IFREG|0640 && st.Nlink == 2 {
+			temps[identity{st.Dev, st.Ino}] = path
+		}
+	}
+	if len(temps) == 0 {
+		return nil
+	}
+	for _, entry := range entries {
+		if !archiveName.MatchString(entry.Name()) {
+			continue
+		}
+		var st syscall.Stat_t
+		if syscall.Lstat(filepath.Join(dir, entry.Name()), &st) != nil || st.Nlink != 2 {
+			continue
+		}
+		if tmp, ok := temps[identity{st.Dev, st.Ino}]; ok {
+			if os.Remove(tmp) != nil || syncDirectory(dir) != nil {
+				return errors.New("上次发布的临时归档名称清理失败，请核对")
 			}
 		}
 	}
@@ -84,14 +125,26 @@ func protectArchiveFile(path string, gid int) error {
 	return os.Chmod(path, 0640)
 }
 
-func digestFile(path string) (string, int64, error) {
-	f, err := os.Open(path)
+type archiveReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r archiveReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(b)
+}
+
+func digestFile(ctx context.Context, path string) (string, int64, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, archiveReader{ctx, f})
 	if err != nil {
 		return "", 0, err
 	}
@@ -126,9 +179,6 @@ func writeArchiveAt(ctx context.Context, store, id, dir string, gid int, stopped
 	if err := checkStoppedTree(source, stopped); err != nil {
 		return lxcroot.Archive{}, err
 	}
-	if err := verifyExtractedRootFS(filepath.Join(source, "rootfs")); err != nil {
-		return lxcroot.Archive{}, err
-	}
 	raw, err := readGuestFile(source, "meta.json", 8192)
 	var spec lxcroot.InstanceSpec
 	if err != nil || json.Unmarshal(raw, &spec) != nil || spec.ID != id {
@@ -138,7 +188,10 @@ func writeArchiveAt(ctx context.Context, store, id, dir string, gid int, stopped
 	if tar == "" {
 		return lxcroot.Archive{}, errors.New("系统缺少 tar")
 	}
-	name := id + "-" + strconv.FormatInt(time.Now().Unix(), 10) + ".tar.gz"
+	if err := checkManagedTree(source, source, spec); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	name := id + "-" + strconv.FormatInt(time.Now().UnixMilli(), 10) + ".tar.gz"
 	out := filepath.Join(dir, name)
 	if err := requireSpace(dir, 0); err != nil {
 		return lxcroot.Archive{}, err
@@ -154,7 +207,7 @@ func writeArchiveAt(ctx context.Context, store, id, dir string, gid int, stopped
 	// publishing either kind of backup. Free space is checked on restore.
 	if err == nil {
 		if _, err = f.Seek(0, 0); err == nil {
-			err = validateArchive(ctx, f, 1<<62)
+			err = verifyArchive(ctx, f, 1<<62, sum)
 		}
 	}
 	closeErr := f.Close()
@@ -170,14 +223,21 @@ func writeArchiveAt(ctx context.Context, store, id, dir string, gid int, stopped
 	if err := checkStoppedTree(source, stopped); err != nil {
 		return lxcroot.Archive{}, err
 	}
+	if err := checkManagedTree(source, source, spec); err != nil {
+		return lxcroot.Archive{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return lxcroot.Archive{}, err
 	}
-	// A second export in the same second must never overwrite a prior backup.
-	if err := os.Link(tmp, out); err != nil {
+	// Publish with one rename: a crash must not leave two names on one inode.
+	if err := atomicRename(tmp, out, noReplace); err != nil {
 		return lxcroot.Archive{}, errors.New("无法发布归档，请检查重名或磁盘空间")
 	}
-	return lxcroot.Archive{Name: name, Size: size, SHA256: sum, Created: time.Now().UnixMilli(), Container: id}, nil
+	a := lxcroot.Archive{Name: name, Size: size, SHA256: sum, Created: time.Now().UnixMilli(), Container: id}
+	if err := syncDirectory(dir); err != nil {
+		return a, publishedError("归档已发布，但目录未能同步，请刷新核对")
+	}
+	return a, nil
 }
 
 // LXC supplies /dev at boot. A Docker backing device belongs to the
@@ -213,53 +273,58 @@ func compressArchive(ctx context.Context, tar, store, id string, f *os.File) (st
 	return hex.EncodeToString(hash.Sum(nil)), writer.written, nil
 }
 
-// The root service handles one command at a time. Reuse hashes only for
-// listing, never for import verification. Each scan evicts removed files.
-type archiveDigest struct {
-	stat syscall.Stat_t
-	sum  string
-}
-type archiveIndex map[string]map[string]archiveDigest
-
-var archiveLists = make(archiveIndex)
-
-func (index archiveIndex) list(dir string) ([]lxcroot.Archive, error) {
+// Only stat entries on the serial root channel. Hashing a directory full of
+// multi-GiB archives on every cold start would block every container command.
+func listArchivePage(ctx context.Context, dir, id string, page int) (lxcroot.ArchivePage, error) {
+	out := lxcroot.ArchivePage{Page: 1, Pages: 1, Items: []lxcroot.Archive{}}
+	if page < 1 || (id != "" && !lxcID.MatchString(id)) {
+		return out, errors.New("归档分页或容器标识无效")
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return []lxcroot.Archive{}, nil
+		return out, nil
 	}
 	if err != nil {
-		return nil, errors.New("无法读取归档目录")
+		return out, errors.New("无法读取归档目录")
 	}
-	items := []lxcroot.Archive{}
-	next := make(map[string]archiveDigest)
+	var all []lxcroot.Archive
 	for _, entry := range entries {
-		if entry.IsDir() || !archiveName.MatchString(entry.Name()) {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		name := entry.Name()
+		if entry.IsDir() || !archiveName.MatchString(name) || (id != "" && !strings.HasPrefix(name, id+"-")) {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("无法核实归档文件")
+		info, err := entry.Info()
+		if err != nil {
+			return out, errors.New("归档已变化，请刷新核实")
 		}
-		st := *info.Sys().(*syscall.Stat_t)
-		prior := index[dir][path]
-		sum := prior.sum
-		if sum == "" || prior.stat.Dev != st.Dev || prior.stat.Ino != st.Ino || prior.stat.Size != st.Size || prior.stat.Mtim != st.Mtim || prior.stat.Ctim != st.Ctim {
-			sum, _, err = digestFile(path)
-			if err != nil {
-				return nil, errors.New("无法读取归档摘要")
-			}
+		version := lxcroot.ArchiveVersion(info)
+		if version == "" {
+			return out, errors.New("无法核实归档文件")
 		}
-		next[path] = archiveDigest{stat: st, sum: sum}
-		id, _, _ := strings.Cut(strings.TrimPrefix(entry.Name(), "router-"), "-")
-		items = append(items, lxcroot.Archive{Name: entry.Name(), Size: info.Size(), SHA256: sum, Created: info.ModTime().UnixMilli(), Container: "router-" + id})
+		out.Bytes += info.Size()
+		all = append(all, lxcroot.Archive{Name: name, Container: name[:len("router-0123456789")], Version: version, Created: info.ModTime().UnixMilli(), Size: info.Size()})
 	}
-	index[dir] = next
-	return items, nil
+	slices.SortFunc(all, func(a, b lxcroot.Archive) int {
+		if a.Created > b.Created {
+			return -1
+		}
+		if a.Created < b.Created {
+			return 1
+		}
+		return strings.Compare(b.Name, a.Name)
+	})
+	out.Total = len(all)
+	out.Pages = max(1, (len(all)+lxcroot.ArchivePageSize-1)/lxcroot.ArchivePageSize)
+	out.Page = min(page, out.Pages)
+	start := (out.Page - 1) * lxcroot.ArchivePageSize
+	out.Items = append(out.Items, all[start:min(start+lxcroot.ArchivePageSize, len(all))]...)
+	return out, nil
 }
 
-func deleteArchive(dir, name, expected string) error {
+func deleteArchive(ctx context.Context, dir, name, expected string) error {
 	if !archiveName.MatchString(name) {
 		return errors.New("归档名称无效")
 	}
@@ -267,18 +332,41 @@ func deleteArchive(dir, name, expected string) error {
 	if dir == exportDir && expected == "" {
 		return errors.New("删除备份需要 SHA-256")
 	}
+	info, err := os.Lstat(path)
+	if err != nil || lxcroot.ArchiveVersion(info) == "" {
+		return errors.New("归档不存在或类型异常")
+	}
 	if expected != "" {
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("归档不存在或类型异常")
-		}
-		sum, _, err := digestFile(path)
+		sum, _, err := digestFile(ctx, path)
 		if err != nil || sum != expected {
 			return errors.New("归档摘要已变化或无法读取，请刷新核实")
 		}
 	}
+	if after, err := os.Lstat(path); err != nil || lxcroot.ArchiveVersion(after) != lxcroot.ArchiveVersion(info) {
+		return errors.New("归档已更换，未删除，请刷新核实")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.Remove(path); err != nil {
 		return errors.New("删除归档失败")
+	}
+	if err := syncDirectory(dir); err != nil {
+		return errors.New("归档已删除，但目录同步失败，请刷新核对")
+	}
+	return nil
+}
+
+// Hash the same compressed stream that passed structural validation. This
+// avoids an extra full read on restore and verifies the actual stored bytes
+// against the compressor's digest before a new archive can be published.
+func verifyArchive(ctx context.Context, f *os.File, budget int64, expected string) error {
+	h := sha256.New()
+	if err := validateArchive(ctx, io.TeeReader(f, h), budget); err != nil {
+		return err
+	}
+	if expected != "" && hex.EncodeToString(h.Sum(nil)) != expected {
+		return errors.New("归档与选定的 SHA-256 不符，文件可能已更换，请刷新核对")
 	}
 	return nil
 }
@@ -286,14 +374,15 @@ func deleteArchive(dir, name, expected string) error {
 // validateArchive streams the archive headers and rejects absolute paths,
 // parent traversal and archives that are not this application's container
 // layout. It never extracts and never buffers the member list.
-func validateArchive(ctx context.Context, f *os.File, budget int64) error {
-	gz, err := gzip.NewReader(f)
+func validateArchive(ctx context.Context, f io.Reader, budget int64) error {
+	raw := bufio.NewReader(archiveReader{ctx, f})
+	gz, err := gzip.NewReader(raw)
 	if err != nil {
 		return errors.New("归档不是有效的 tar.gz")
 	}
 	defer gz.Close()
 	gz.Multistream(false)
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(archiveReader{ctx, gz})
 	hasMeta, hasRoot := false, false
 	var id string
 	for entries := 0; ; entries++ {
@@ -359,6 +448,9 @@ func validateArchive(ctx context.Context, f *os.File, budget int64) error {
 	if n, err := io.Copy(io.Discard, io.LimitReader(gz, 1<<20)); err != nil || n == 1<<20 {
 		return errors.New("归档尾部损坏")
 	}
+	if _, err := raw.ReadByte(); err != io.EOF {
+		return errors.New("归档包含多余的压缩数据")
+	}
 	if !hasMeta || !hasRoot {
 		return errors.New("归档不是本应用的容器备份")
 	}
@@ -388,20 +480,15 @@ func extractArchive(ctx context.Context, path, dest, expected string) (string, l
 	if err != nil || !os.SameFile(info, st) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return "", lxcroot.InstanceSpec{}, errors.New("归档文件发生变化")
 	}
-	if expected != "" {
-		h := sha256.New()
-		if n, err := io.Copy(h, io.LimitReader(f, lxcroot.MaxArchiveBytes+1)); err != nil || n != info.Size() || hex.EncodeToString(h.Sum(nil)) != expected {
-			return "", lxcroot.InstanceSpec{}, errors.New("导入文件摘要与提供的 SHA-256 不符")
-		}
-		if _, err := f.Seek(0, 0); err != nil {
-			return "", lxcroot.InstanceSpec{}, errors.New("无法重读归档")
-		}
+	version := lxcroot.ArchiveVersion(st)
+	if version == "" || lxcroot.ArchiveVersion(info) != version {
+		return "", lxcroot.InstanceSpec{}, errors.New("归档文件发生变化")
 	}
 	budget, err := spaceBudget(dest)
 	if err != nil {
 		return "", lxcroot.InstanceSpec{}, err
 	}
-	if err := validateArchive(ctx, f, budget); err != nil {
+	if err := verifyArchive(ctx, f, budget, expected); err != nil {
 		return "", lxcroot.InstanceSpec{}, err
 	}
 	if _, err := f.Seek(0, 0); err != nil {
@@ -414,13 +501,16 @@ func extractArchive(ctx context.Context, path, dest, expected string) (string, l
 		}
 		return "", lxcroot.InstanceSpec{}, fmt.Errorf("解压归档失败：%s", firstLine(o))
 	}
+	if after, err := os.Lstat(path); err != nil || lxcroot.ArchiveVersion(after) != version {
+		return "", lxcroot.InstanceSpec{}, errors.New("解包期间归档已变化，未提交")
+	}
 	entries, err := os.ReadDir(dest)
 	if err != nil || len(entries) != 1 || !entries[0].IsDir() || !lxcID.MatchString(entries[0].Name()) {
 		return "", lxcroot.InstanceSpec{}, errors.New("归档结构不符合容器备份格式")
 	}
 	dir := filepath.Join(dest, entries[0].Name())
-	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
-	if err != nil || len(raw) > 8192 {
+	raw, err := readGuestFile(dir, "meta.json", 8192)
+	if err != nil {
 		return "", lxcroot.InstanceSpec{}, errors.New("归档缺少实例记录")
 	}
 	var spec lxcroot.InstanceSpec
@@ -516,70 +606,20 @@ func importContainer(ctx context.Context, path string, opts lxcroot.ImportOption
 	if err := writeContainerFiles(dir, final, spec, net); err != nil {
 		return lxcroot.InstanceSpec{}, err
 	}
+	if err := upgradeRCS(dir); err != nil {
+		return lxcroot.InstanceSpec{}, err
+	}
+	if err := checkManagedTree(dir, final, spec); err != nil {
+		return lxcroot.InstanceSpec{}, err
+	}
+	if err := prepareGuestBoot(dir); err != nil {
+		return lxcroot.InstanceSpec{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return lxcroot.InstanceSpec{}, err
+	}
 	if err := os.Rename(dir, final); err != nil {
 		return lxcroot.InstanceSpec{}, errors.New("无法发布导入的容器")
 	}
 	return spec, nil
-}
-
-// restoreSnapshot replaces a stopped container with one of its snapshots.
-func restoreSnapshot(ctx context.Context, id, name string) error {
-	return restoreSnapshotAt(ctx, lxcStore, snapshotDir, id, name, func() bool { return lxcState(ctx, id) == "stopped" })
-}
-
-func restoreSnapshotAt(ctx context.Context, store, snapshots, id, name string, stopped func() bool) error {
-	if !lxcID.MatchString(id) || !archiveName.MatchString(name) || !strings.HasPrefix(name, id+"-") {
-		return errors.New("快照名称无效")
-	}
-	target := filepath.Join(store, id)
-	if err := checkStoppedTree(target, stopped); err != nil {
-		return err
-	}
-	path := filepath.Join(snapshots, name)
-	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
-		return errors.New("快照不存在")
-	}
-	tmp, err := os.MkdirTemp(store, ".restore-")
-	if err != nil {
-		return errors.New("无法创建恢复目录")
-	}
-	defer os.RemoveAll(tmp)
-	dir, spec, err := extractArchive(ctx, path, tmp, "")
-	if err != nil {
-		return err
-	}
-	if spec.ID != id {
-		return errors.New("快照不属于该容器")
-	}
-	if err := verifyExtractedRootFS(filepath.Join(dir, "rootfs")); err != nil {
-		return err
-	}
-	if err := checkStoppedTree(target, stopped); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return replaceStoppedContainer(target, dir)
-}
-
-func replaceStoppedContainer(target, dir string) error {
-	stash := target + ".restore-old"
-	if _, err := os.Lstat(stash); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("检测到上次恢复的暂存目录，请先由管理员核对，未覆盖原数据")
-	}
-	if err := os.Rename(target, stash); err != nil {
-		return errors.New("无法暂存旧容器目录")
-	}
-	if err := os.Rename(dir, target); err != nil {
-		// Roll back so a failed restore never leaves the container missing.
-		if err := os.Rename(stash, target); err != nil {
-			return errors.New("恢复与回滚均未完成，原容器保留在 .restore-old 目录，请停止操作并核对")
-		}
-		return errors.New("无法恢复容器目录，已保留原容器")
-	}
-	if err := os.RemoveAll(stash); err != nil {
-		return errors.New("容器已恢复，但旧目录清理失败，请手动核对 " + stash)
-	}
-	return nil
 }

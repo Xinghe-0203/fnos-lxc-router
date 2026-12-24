@@ -56,6 +56,11 @@ type Instance struct {
 }
 
 type Job struct {
+	Target     string           `json:"target,omitempty"`
+	Started    int64            `json:"started,omitempty"`
+	Archive    *lxcroot.Archive `json:"archive,omitempty"`
+	operation  string
+	selection  string
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
 	Status     string `json:"status"`
@@ -75,6 +80,7 @@ type Server struct {
 	mu         sync.Mutex
 	write      sync.Mutex
 	jobs       map[string]*Job
+	lxcWrites  map[string]bool
 	jobContext context.Context
 	cancelJobs context.CancelFunc
 	demoStates map[string]runtimevm.Status
@@ -134,6 +140,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /api/v1/ovs/bridges", s.ovsBridges)
 	s.mux.HandleFunc("GET /api/v1/lxc/archives", s.lxcArchives)
 	s.mux.HandleFunc("GET /api/v1/lxc/archives/{kind}/{name}", s.lxcArchiveFile)
+	s.mux.HandleFunc("GET /api/v1/lxc/archives/{kind}/{name}/digest", s.lxcArchiveDigest)
 	s.mux.HandleFunc("POST /api/v1/lxc/snapshots/delete", s.lxcArchiveDelete)
 	s.mux.HandleFunc("POST /api/v1/lxc/exports/delete", s.lxcArchiveDelete)
 	s.mux.HandleFunc("POST /api/v1/lxc/import", s.lxcImport)
@@ -268,6 +275,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	result := map[string]any{
 		"demo": s.cfg.Demo, "live": s.cfg.Live, "runtime": s.cfg.Runtime, "report": report,
 		"observedAt": observedAt.UTC(), "managerUptimeSeconds": int64(observedAt.Sub(s.startedAt) / time.Second),
+	}
+	if s.cfg.Runtime == "lxc" && s.cfg.fpk && !s.cfg.Demo {
+		result["archiveJobs"] = s.archiveJobs()
 	}
 	if probe := s.observeRoot(r); probe != nil {
 		result["localBackend"] = probe
@@ -428,10 +438,34 @@ func (s *Server) importArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) launch(kind string, run func(context.Context, *Job) (string, error)) (Job, error) {
+	return s.launchJob(Job{Kind: kind}, run)
+}
+
+func (s *Server) launchJob(spec Job, run func(context.Context, *Job) (string, error)) (Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jobContext.Err() != nil {
 		return Job{}, errors.New("管理器正在停止，未启动新任务")
+	}
+	if spec.Target != "" {
+		if spec.operation != "" {
+			for _, j := range s.jobs {
+				if j.operation == spec.operation {
+					if j.Target != spec.Target || j.Kind != spec.Kind || j.selection != spec.selection {
+						return Job{}, errors.New("操作编号已用于其他请求，请刷新核实")
+					}
+					return *j, nil
+				}
+			}
+		}
+		if s.lxcWrites[spec.Target] {
+			return Job{}, errors.New("该容器正在执行操作，请稍后刷新")
+		}
+		for _, j := range s.jobs {
+			if j.Target != "" && j.Status == "running" {
+				return Job{}, errors.New("已有归档任务，请等待完成后再操作")
+			}
+		}
 	}
 	const maxRememberedJobs = 80
 	running := 0
@@ -452,7 +486,11 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 		}
 		delete(s.jobs, oldest.ID)
 	}
-	j := &Job{ID: randID(12), Kind: kind, Status: "running", finished: make(chan struct{})}
+	j := &spec
+	j.ID, j.Status, j.finished = randID(12), "running", make(chan struct{})
+	if j.Target != "" {
+		j.Started = time.Now().UnixMilli()
+	}
 	s.jobs[j.ID] = j
 	initial := *j
 	go func() {
@@ -468,6 +506,9 @@ func (s *Server) launch(kind string, run func(context.Context, *Job) (string, er
 		j.finishedAt = time.Now()
 		if e != nil {
 			j.Status = "failed"
+			if j.Target != "" && errors.Is(e, lxcroot.ErrUnconfirmed) {
+				j.Status = "unconfirmed"
+			}
 			j.Error = e.Error()
 		} else {
 			j.Status = "done"

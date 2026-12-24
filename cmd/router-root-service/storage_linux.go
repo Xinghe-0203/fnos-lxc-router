@@ -8,8 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
 
 	"fnos-router/internal/lxcroot"
@@ -135,26 +133,4 @@ func (w *archiveWriter) Write(p []byte) (int, error) {
 	w.written += int64(count)
 	w.untilCheck -= int64(count)
 	return count, err
-}
-
-// Only report what was configured. The kernel may enforce a tighter limit.
-func resourceDirectives(spec lxcroot.InstanceSpec) string {
-	return fmt.Sprintf("lxc.cgroup2.memory.max = %d\nlxc.cgroup2.cpu.max = %d 100000\n", int64(spec.MemoryMiB)<<20, spec.VCPUs*100000)
-}
-
-func limitsConfigured(dir string, spec lxcroot.InstanceSpec) bool {
-	f, err := os.OpenFile(filepath.Join(dir, "config"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 64<<10 {
-		return false
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(data), "\n"+resourceDirectives(spec))
 }

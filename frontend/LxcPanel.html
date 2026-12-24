@@ -10,17 +10,18 @@
   <dl>
     <div v-for="[label,value] in facts(row)" :key="label"><dt>{{ label }}</dt><dd>{{ value || '—' }}</dd></div>
   </dl>
-  <p v-if="!row.limitsConfigured" class="wait caption">内存与 CPU 仅为计划值。关机后保存配置，可将配额写入 LXC。</p>
+  <p v-if="!row.limitsConfigured" class="wait caption">内存与 CPU 仅为计划值。请在关机后写入资源配额，并在下次启动后核对。</p>
   <p v-if="model.warning || !model.enabled" class="wait">{{ model.warning || '本机控制不可用' }}</p>
   <template v-else>
     <div class="actions">
       <button v-if="row.state==='running'" class="quiet" :disabled="!!busy(row.config.id)" @click="ops.run(row,'stop')">停止</button>
       <template v-if="row.state==='stopped'">
         <button class="primary" :disabled="!!busy(row.config.id)" @click="ops.run(row,'start')">启动</button>
+        <button v-if="!row.limitsConfigured" class="quiet" :disabled="!!busy(row.config.id)" @click="open(row,'limits')">写入资源配额</button>
         <button class="quiet edit-settings" :disabled="!!busy(row.config.id)" @click="open(row,'configure')">编辑配置</button>
         <button class="quiet" :disabled="!!busy(row.config.id)" @click="ops.run(row,'export')">导出备份</button>
         <button class="quiet" :disabled="!!busy(row.config.id)" @click="ops.run(row,'snapshot')">创建快照</button>
-        <button class="quiet" :disabled="!!busy(row.config.id)" @click="ops.run(row,'restore')">恢复快照</button>
+        <button class="quiet" :disabled="!!busy(row.config.id)" @click="open(row,'restore')">恢复快照</button>
       </template>
       <button v-if="installed(row)" type="button" class="quiet installed" disabled>✓ OpenClash 已安装</button>
       <button v-else-if="row.state==='running'" class="quiet" :disabled="!!busy(row.config.id)" @click="open(row,'install')">安装 OpenClash</button>
@@ -41,48 +42,71 @@
     </p>
   </template>
 </article>
-<dialog ref="dialog" id="settings" aria-labelledby="settings-title" @cancel="saving && $event.preventDefault()">
+<dialog ref="dialog" id="settings" @close="dismiss" aria-labelledby="settings-title" @cancel="saving && $event.preventDefault()">
   <form v-if="selected" @submit.prevent="submit">
     <div class="row dialog-header">
-      <h2 id="settings-title">{{ mode==='configure' ? '编辑容器配置' : '安装 OpenClash' }}</h2>
+      <h2 id="settings-title">{{ titles[mode] }}</h2>
       <button class="quiet" type="button" :disabled="saving" @click="dialog.close()">取消</button>
     </div>
-    <p class="caption">{{ selected.config.name }} · {{ selected.config.id }}</p>
-    <fieldset v-if="mode==='configure'" :disabled="saving" class="settings-grid">
-      <legend>基本信息与配额</legend>
-      <label>容器名称<input v-model.trim="draft.name" name="name" required maxlength="60" /></label>
-      <label>OVS 网桥<select v-model="draft.bridge" name="bridge" required>
-        <option v-for="b in model.bridges" :key="b" :value="b">{{ b }}</option>
-      </select></label>
-      <label>内存上限（MiB）<input name="memoryMiB" type="number" v-model.number="draft.memoryMiB" min="128" max="8192" required /></label>
-      <label>CPU 配额（核）<input name="vcpus" type="number" v-model.number="draft.vcpus" min="1" max="8" required /></label>
-      <p class="caption wide">内存 128–8192 MiB，CPU 1–8 核，按 CPU 时间限额执行。</p>
-      <h3 class="wide">网络设置</h3>
-      <label>地址方式<select name="addressMode" v-model="draft.addressMode">
-        <option value="static">静态 IPv4</option><option value="dhcp">上游 DHCP</option>
-      </select></label>
-      <template v-if="draft.addressMode==='static'">
-        <label>IPv4 地址（CIDR）<input v-model.trim="draft.address" name="address" required placeholder="192.168.1.2/24" /></label>
-        <label>上游网关<input v-model.trim="draft.gateway" name="gateway" required placeholder="192.168.1.1" /></label>
-        <label>DNS（逗号分隔）<input v-model="draft.dns" name="dns" required placeholder="1.1.1.1, 8.8.8.8" /></label>
+    <div class="settings-body">
+      <p class="caption">{{ selected.config.name }} · {{ selected.config.id }}</p>
+      <fieldset v-if="mode==='configure'" :disabled="saving" class="settings-grid">
+        <legend>基本信息与配额</legend>
+        <label>容器名称<input v-model.trim="draft.name" name="name" required maxlength="60" /></label>
+        <label>OVS 网桥<select v-model="draft.bridge" name="bridge" required>
+          <option v-for="b in model.bridges" :key="b" :value="b">{{ b }}</option>
+        </select></label>
+        <label>内存上限（MiB）<input name="memoryMiB" type="number" v-model.number="draft.memoryMiB" min="128" max="8192" required /></label>
+        <label>CPU 配额（核）<input name="vcpus" type="number" v-model.number="draft.vcpus" min="1" max="8" required /></label>
+        <p class="caption wide">内存 128–8192 MiB，CPU 1–8 核，按 CPU 时间限额执行。</p>
+        <h3 class="wide">网络设置</h3>
+        <label>地址方式<select name="addressMode" v-model="draft.addressMode">
+          <option value="static">静态 IPv4</option><option value="dhcp">上游 DHCP</option>
+        </select></label>
+        <template v-if="draft.addressMode==='static'">
+          <label>IPv4 地址（CIDR）<input v-model.trim="draft.address" name="address" required placeholder="192.168.1.2/24" /></label>
+          <label>上游网关<input v-model.trim="draft.gateway" name="gateway" required placeholder="192.168.1.1" /></label>
+          <label>DNS（逗号分隔）<input v-model="draft.dns" name="dns" required placeholder="1.1.1.1, 8.8.8.8" /></label>
+        </template>
+        <p class="caption wide">只更新 lan 接口中改动的地址、网关或 DNS，保留其他接口、VLAN 和路由。无法安全识别时取消保存。请先备份，保存后下次启动生效。</p>
+      </fieldset>
+      <template v-else-if="mode==='limits'">
+        <p>将内存上限设为 {{ draft.memoryMiB }} MiB，CPU 配额设为 {{ draft.vcpus }} 核。保留其他 LXC 配置，下次启动生效。</p>
       </template>
-      <p class="caption wide">只更新 lan 接口中改动的地址、网关或 DNS，保留其他接口、VLAN 和路由。无法安全识别时取消保存。请先备份，保存后下次启动生效。</p>
-    </fieldset>
-    <template v-else>
-      <p>选择与来宾包管理器匹配的插件。25 系列通常使用 APK，24 系列使用 IPK。</p>
-      <label v-if="model.packages.length">已缓存的插件
-        <select v-model="artifact" required :disabled="saving">
-          <option v-for="pkg in model.packages" :key="pkg.id" :value="pkg.id">{{ pkg.name }} · {{ pkg.version }} · {{ pkg.format }}</option>
-        </select>
-      </label>
-      <p class="wait" v-else>请先到「依赖」下载 OpenClash 的 IPK 或 APK。</p>
-    </template>
+      <section v-else-if="mode==='restore'" class="restore-form">
+        <p class="wait">恢复将替换当前文件与配置。系统会先为当前容器创建一份快照，空间不足、地址冲突或校验失败都会取消覆盖。</p>
+        <div class="actions" v-if="snapshots && snapshots.pages>1">
+          <button type="button" class="quiet" :disabled="saving || snapshots.page<=1" @click="readPage(snapshots.page-1)">上一页</button>
+          <span>第 {{ snapshots.page }} / {{ snapshots.pages }} 页 · {{ snapshots.total }} 份</span>
+          <button type="button" class="quiet" :disabled="saving || snapshots.page>=snapshots.pages" @click="readPage(snapshots.page+1)">下一页</button>
+        </div>
+        <label v-if="snapshots?.items.length">选择要恢复的快照
+          <select name="snapshot" :value="choice" @change="chooseSnapshot($event.target.value)" required :disabled="saving">
+            <option value="" disabled>请选择快照</option>
+            <option v-for="a in snapshots.items" :key="a.name" :value="a.name">{{ a.detail }} · {{ a.name }}</option>
+          </select>
+        </label>
+        <p v-else-if="snapshots">该容器还没有快照。</p>
+        <p v-if="reading" role="status" class="inline-progress"><span class="spinner"></span>{{ reading }}</p>
+        <div v-if="selection" class="caption">即将恢复 {{ selection.snapshot }}<br/>SHA-256 <code>{{ selection.sha256 }}</code></div>
+        <button v-if="failure && !reading" type="button" class="quiet" @click="readPage(1)">重新读取快照</button>
+      </section>
+      <template v-else>
+        <p>选择与来宾包管理器匹配的插件。25 系列通常使用 APK，24 系列使用 IPK。</p>
+        <label v-if="model.packages.length">已缓存的插件
+          <select v-model="artifact" required :disabled="saving">
+            <option v-for="pkg in model.packages" :key="pkg.id" :value="pkg.id">{{ pkg.name }} · {{ pkg.version }} · {{ pkg.format }}</option>
+          </select>
+        </label>
+        <p class="wait" v-else>请先到「依赖」下载 OpenClash 的 IPK 或 APK。</p>
+      </template>
+    </div>
     <p v-if="failure" class="notice error" role="alert">{{ failure }}</p>
     <div class="actions">
       <button v-if="mode==='install' && !model.packages.length" type="button" class="primary" @click="dialog.close(); ops.go('dependencies')">前往依赖</button>
-      <button v-else class="primary" type="submit" :disabled="saving" :aria-busy="saving || null">
+      <button v-else :class="mode==='restore' ? 'quiet danger' : 'primary'" type="submit" :disabled="saving || !!reading || (mode==='restore' && !selection) || !!busy(selected.config.id)" :aria-busy="saving || null">
         <span v-if="saving" class="spinner"></span>
-        {{ mode==='configure' ? (saving?'正在保存…':'保存配置') : (saving?'正在安装，请稍候…':'开始安装') }}
+        {{ saving ? (mode==='install' ? '正在安装，请稍候…' : '正在提交…') : actions[mode] }}
       </button>
     </div>
   </form>

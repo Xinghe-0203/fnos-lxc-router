@@ -4,6 +4,10 @@
 
 [飞牛应用模型](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/package-model.md)列出了包账户、脚本运行账户、生命周期与统一网关约定；[安全审查清单](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/security-review.md)要求控制特权范围。它们不是对任一具体系统版本可用性或安全性的承诺。构建成功也不代表应用中心会接受、保留额外文件并按预期分配权限。
 
+## 核对手动包的页面入口
+
+本项目的 `app/server/router-manager` 是 Go 程序，通过 `app.sock` 向统一网关提供内嵌 Vue 页面。入口在 `ui/config`，无需独立的 `server/server.js` 或 `ui/index.html` 文件。面板没有调用开放平台 JS SDK。[飞牛 manifest 说明](https://github.com/FNOSP/fnos-developer-skill/blob/main/references/package-model.md#2-manifest)将 `micro_app=true` 与该 SDK 关联。若校验工具按 Node.js 微应用模板检查这三项，请同时核对包内实际程序、嵌入资源和网关测试结果。
+
 ## 查看操作日志
 
 在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
@@ -45,7 +49,7 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 
 本机 root 服务与控制器在安装／启动时执行以下固定功能，不接收网页传入的命令、路径或 URL：
 
-- **补齐运行依赖。** 缺少 `lxc-start`/`lxc-stop`/`lxc-info`/`lxc-attach` 时，通过系统 apt 源安装 `lxc`、`lxc-templates`、`uidmap`；缺少 `ovs-vsctl` 时安装 `openvswitch-switch`。安装后关闭依赖包自带的 `lxc-net`/`lxcbr0` 默认网桥与 DHCP，避免改动 NAS 现有网络。需要首次安装时有可用的 Debian apt 源与网络；已有依赖时跳过网络。
+- **补齐运行依赖。** 安装和启动时核对 `lxc-start`、`lxc-stop`、`lxc-info`、`lxc-attach`、`ovs-vsctl` 和 `unsquashfs`。工具齐全时无需联网。缺少依赖时仅从系统 apt 源安装固定软件包。已有 `lxc-net` 服务、配置或 `lxcbr0` 且 LXC 工具缺失时，暂停自动补装，先由管理员补齐工具。只对本次全新安装新增的 `lxc-net` 使用 `systemctl disable --now`，保留宿主配置文件。若服务停用失败或网桥仍在，提示核对，避免直接删除网桥。
 - **读取 OVS 网桥。** 包账户读取 OVSDB 失败时，管理器通过 `/run/fnos-router/control.sock` 请求 root 服务执行固定参数的 `ovs-vsctl ... list-br`；网桥列表和链路状态会显示在面板「地址规划」与「概览」中。
 - **管理 LXC 容器。** 面板可通过 root 服务在 `/var/lib/fnos-router-lxc/instances` 下创建、列出、启动、停止、删除和诊断 LXC 容器；只接受已在「依赖」中缓存并通过固定摘要校验的 rootfs（OpenWrt 25.12.6 x86-64、自备 rootfs）或系统盘镜像（iStoreOS 25.12.6 / 24.10.8、自备镜像）。创建时写入独立 MAC、静态/DHCP 客户端网络配置，启动时由容器 hook 将 veth 接入所选 OVS 网桥，停止时自动移除该端口，不使用 Linux 网桥或宿主机 DHCP 服务。容器存储不在 `/var/lib/<应用名>` 下，飞牛卸载应用不会清除容器。
 - **内核模块与检查。** 启动时尝试加载所需的 `veth`、`nf_tables`、`nft_*` 模块，并创建 `/var/lib/fnos-router-lxc` 私有存储布局；概览的 LXC/OVS/TUN 与防火墙能力检查会结合当前内核配置和模块加载状态显示。模块加载不等于来宾已运行或流量已验证。
@@ -60,6 +64,14 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 - **24.10.8 Ruby 依赖组已从面板移除。** 该组固定的 IPK 摘要与上游当前文件不一致，且本包只支持 OpenWrt 25.12.6 rootfs（APK），继续显示只会产生必然失败的下载任务。
 - **停止与卸载。** 应用中心停止、升级或卸载本应用前，控制器会先停止由本应用创建的全部 LXC 容器，并核对容器已停止；容器停止时其 OVS 端口由 post-stop hook 移除，避免管理面板关闭后旁路由继续转发。
 - **范围。** 该包仍为本地未签名包，不提供 OpenClash 与 iStoreOS 的发布者签名核验、独立审批签名或生产验收结论；容器生命周期、OVS 接入、来宾插件安装与容器备份/恢复已可直接在面板操作，涉及真实家庭网络分流前请自行在隔离网段核对。
+
+## 1.1.5 维护与恢复
+
+特权命令持有生命周期目录的共享锁，控制器维护持有独占锁。正在执行命令时维护可被拒绝，保留管理能力，待命令结束后重试。控制器在停止进程后和提交停机记录前重新枚举全部受管实例。请勿从外部终端并发操作容器。手动管理员包升级和异常中断的处理见[升级说明](../../docs/upgrade.zh-CN.md)。
+
+首次启动失败时检查来宾 `/etc/fnos-boot.log`。保留 `/etc/.fnos-router-network-stage`、当前 network、dhcp 和初始化副本，先核对是否发生部分写入。面板仅自动迁移可识别的旧版受管脚本。旧实例缺少资源指令时，可关机后单独写入配额。
+
+归档任务、摘要确认、恢复前快照与回退流程见[迁移说明](../../docs/migration.md)。恢复依赖同一文件系统上的原子目录交换，失败时保留原件或报告已切换的状态。请在隔离测试机验证目标内核和存储。
 
 ## 1.1.4 停机和配置保护
 
@@ -79,7 +91,7 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 
 ## 1.0.0 归档权限
 
-服务启动时核对归档根目录、exports 和 snapshots，目录收紧为 root 与专属组的 0710，匹配命名规则的常规归档文件收紧为 0640。发现异常所有者、符号链接、多重硬链接或组及其他用户可写时会拒绝启动。先检查控制器日志与文件来源，保留现场，不要递归放宽权限。列表摘要按文件身份、大小和修改及状态变化时间缓存，重启后首次列出大量备份可能较慢。
+服务启动时核对归档根目录、exports 和 snapshots，目录收紧为 root 与专属组的 0710，匹配命名规则的常规归档文件收紧为 0640。发现异常所有者、符号链接、多重硬链接或组及其他用户可写时会拒绝启动。先检查控制器日志与文件来源，保留现场，不要递归放宽权限。1.1.5 可清理旧版发布中断后残留的同目录临时名，要求名称格式、属主、属组、0640 权限均匹配，且与正式归档恰为同一文件的两个链接。其他异常链接仍会阻止启动。列表仅读取分页元数据，按需计算摘要。
 
 ## 本机实测记录（开发机，非生产验收）
 
