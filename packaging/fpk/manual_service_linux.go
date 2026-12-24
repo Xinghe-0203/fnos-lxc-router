@@ -21,6 +21,7 @@ import (
 type operations interface {
 	manager(string) (string, error)
 	containers() error
+	containersStopped() bool
 	installationStopped() bool
 	prepareHost() error
 	quiet() bool
@@ -99,7 +100,7 @@ func transition(c call, s record, h operations) error {
 			idle.Phase = "retired"
 			return h.save(idle)
 		}
-		if (c.action == "stop" || c.action == "seal-upgrade") && h.quiet() {
+		if (c.action == "stop" || c.action == "seal-upgrade") && h.quiet() && h.installationStopped() {
 			return nil
 		}
 		return refused
@@ -121,12 +122,12 @@ func transition(c call, s record, h operations) error {
 		if s.Phase == "active" || s.Phase == "drained" {
 			sealed := s
 			sealed.Phase = "drained"
-			if !h.drained(s) || !h.quiet() || h.save(sealed) != nil ||
+			if !h.drained(s) || !h.quiet() || !h.containersStopped() || h.save(sealed) != nil ||
 				h.release(s) != nil || h.save(idle) != nil {
 				return refused
 			}
 		}
-		if !h.quiet() {
+		if !h.quiet() || !h.containersStopped() {
 			return refused
 		}
 		switch c.action {

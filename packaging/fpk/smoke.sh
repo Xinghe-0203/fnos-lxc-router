@@ -11,7 +11,7 @@ export TRIM_APPNAME=fnos-router TRIM_APPDEST="$temp/fnos-router/target" TRIM_PKG
 export TRIM_TEMP_LOGFILE="$temp/message"
 unset TRIM_APP_STATUS TRIM_OLD_APPVER wizard_control_key wizard_confirm_backup
 unset wizard_confirm_upgrade_1_0_0 wizard_confirm_remove_1_0_0
-unset wizard_confirm_upgrade_1_1_4 wizard_confirm_remove_1_1_4
+unset wizard_confirm_upgrade_1_1_5 wizard_confirm_remove_1_1_5
 mkdir -p "$TRIM_APPDEST" "$TRIM_PKGVAR"
 if [[ -d $pkg ]]; then
     cp -R "$pkg/cmd" .
@@ -96,7 +96,7 @@ expect 1 cmd/main typo
     echo old > "$TRIM_PKGVAR/.manager/manager.log"
     TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
     expect 1 cmd/main stop
-    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/upgrade_init
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/upgrade_init
     [[ ! -e "$TRIM_PKGVAR/.manager/lifecycle" && $(<"$TRIM_PKGVAR/preserve.me") == preserve ]]
 )
 # Even a writable, searchable directory is not necessarily listable. Do
@@ -134,8 +134,8 @@ expect 1 cmd/main typo
         fi
         previous=$launch
         expect 1 cmd/main stop
-        TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/upgrade_init
-        wizard_confirm_remove_1_1_4=REMOVE-1.1.4 expect 1 cmd/uninstall_init
+        TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/upgrade_init
+        wizard_confirm_remove_1_1_5=REMOVE-1.1.5 expect 1 cmd/uninstall_init
     done
 )
 bin="$TRIM_APPDEST/server/router-manager"
@@ -166,8 +166,8 @@ cp /bin/sleep "$bin"
     expect 1 cmd/main stop
     expect 1 cmd/main start
     TRIM_APP_STATUS=INSTALL expect 1 cmd/install_callback
-    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/upgrade_init
-    wizard_confirm_remove_1_1_4=REMOVE-1.1.4 expect 1 cmd/uninstall_init
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/upgrade_init
+    wizard_confirm_remove_1_1_5=REMOVE-1.1.5 expect 1 cmd/uninstall_init
     [[ $(<"$state/lifecycle") == "$request" && ! -e $state/stop.ack ]]
     printf 'failed %s\n' "${request#stop }" > "$state/stop.ack"
     expect 1 cmd/main stop
@@ -190,8 +190,8 @@ unlink "$state/pid"
 # Correct wizard values do not identify the current framework operation.
 # Unknown, stale or missing selectors must not reach the stop path.
 (
-    export wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4
-    export wizard_confirm_remove_1_1_4=REMOVE-1.1.4
+    export wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5
+    export wizard_confirm_remove_1_1_5=REMOVE-1.1.5
     unset TRIM_APP_STATUS
     expect 1 cmd/upgrade_init
     expect 1 cmd/uninstall_init
@@ -207,15 +207,15 @@ unlink "$state/pid"
 TRIM_APP_STATUS=UPGRADE expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=skip expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=backup wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=backup wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/upgrade_init
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_0_0=UPDATE-1.0.0 expect 1 cmd/upgrade_init
-for invalid in '' BACKUP UPDATE-1.0.0 UPDATE-1X1X4 update-1.1.4 REMOVE-1.1.4; do
-    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4="$invalid" expect 1 cmd/upgrade_init
+for invalid in '' BACKUP UPDATE-1.0.0 UPDATE-1X1X5 update-1.1.5 REMOVE-1.1.5; do
+    TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5="$invalid" expect 1 cmd/upgrade_init
 done
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_remove_1_1_4=REMOVE-1.1.4 expect 1 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 cmd/upgrade_init
-TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_remove_1_1_5=REMOVE-1.1.5 expect 1 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 cmd/upgrade_init
+TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 cmd/upgrade_init
 cmd/upgrade_callback
 # A misassigned diagnostic path must not change application or backup data.
 (
@@ -237,12 +237,12 @@ TRIM_TEMP_LOGFILE="$temp/update-notice" TRIM_APP_STATUS=UPGRADE expect 1 cmd/uni
 grep -q '更新向导' "$temp/update-notice"
 TRIM_APP_STATUS=UPGRADE wizard_confirm_backup=BACKUP cmd/uninstall_init
 TRIM_APP_STATUS=UNINSTALL wizard_confirm_backup=BACKUP expect 1 cmd/uninstall_init
-TRIM_APP_STATUS=UNINSTALL wizard_confirm_upgrade_1_1_4=UPDATE-1.1.4 expect 1 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_upgrade_1_1_5=UPDATE-1.1.5 expect 1 cmd/uninstall_init
 TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_1_0_0=REMOVE-1.0.0 expect 1 cmd/uninstall_init
-for invalid in '' BACKUP REMOVE-1.0.0 REMOVE-1X1X4 remove-1.1.4 UPDATE-1.1.4; do
-    TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_1_1_4="$invalid" expect 1 cmd/uninstall_init
+for invalid in '' BACKUP REMOVE-1.0.0 REMOVE-1X1X5 remove-1.1.5 UPDATE-1.1.5; do
+    TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_1_1_5="$invalid" expect 1 cmd/uninstall_init
 done
-TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_1_1_4=REMOVE-1.1.4 cmd/uninstall_init
+TRIM_APP_STATUS=UNINSTALL wizard_confirm_remove_1_1_5=REMOVE-1.1.5 cmd/uninstall_init
 cmd/uninstall_callback
 [[ $(<"$TRIM_PKGVAR/keep.me") == test ]]
 assert_inert

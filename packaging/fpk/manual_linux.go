@@ -1,5 +1,5 @@
 // The manual install profile only. The stock package never builds, installs
-// or invokes this controller. No HTTP handlers or network changes live here.
+// or invokes this controller. Only fixed host dependency actions live here.
 package main
 
 import (
@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"fnos-router/internal/lxcreview"
+	"fnos-router/internal/lxcroot"
 )
 
 //go:embed src/cmd/main
@@ -33,7 +34,7 @@ var managerDigest, serviceDigest, version string
 const (
 	outer    = "/var/apps/fnos-router/cmd"
 	binary   = outer + "/router-root-service"
-	stateDir = "/var/lib/fnos-router/service"
+	stateDir = lxcroot.LifecycleDirectory
 	safePath = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
@@ -258,8 +259,11 @@ func lock(action string) (*os.File, error) {
 	if err != nil {
 		return nil, refused
 	}
-	if lifecycleLock(f, action, time.Second) != nil {
+	if err := lifecycleLock(f, action, time.Second); err != nil {
 		f.Close()
+		if action != "status" && errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.New("容器操作或其他维护正在进行，请等待完成后重试")
+		}
 		return nil, refused
 	}
 	return f, nil
@@ -437,17 +441,18 @@ func loadKernelModules() {
 	}
 }
 
-func pathExists(path string) bool {
+func hostPathInUse(path string) bool {
 	_, err := os.Lstat(path)
-	return err == nil
+	// Ambiguous observations must not authorize changing an existing service.
+	return !errors.Is(err, os.ErrNotExist)
 }
 
-func runQuiet(name string, args ...string) {
+func disableNewLXCNet() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
-	_ = cmd.Run()
+	cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "disable", "--now", "lxc-net.service")
+	cmd.Env = []string{safePath, "LC_ALL=C"}
+	return cmd.Run()
 }
 
 func provisionHost() error {
@@ -455,57 +460,91 @@ func provisionHost() error {
 		return refused
 	}
 	loadKernelModules()
-	needLXC := !(toolPresent("/usr/bin/lxc-start") && toolPresent("/usr/bin/lxc-stop") &&
-		toolPresent("/usr/bin/lxc-info") && toolPresent("/usr/bin/lxc-attach"))
-	needOVS := !toolPresent("/usr/bin/ovs-vsctl")
-	needSquash := !toolPresent("/usr/bin/unsquashfs")
-	hadLxcBridge := pathExists("/sys/class/net/lxcbr0")
-	if !needLXC && !needOVS && !needSquash {
-		return nil
-	}
+	return ensureDependencies(toolPresent, hostPathInUse, runApt, disableNewLXCNet)
+}
+
+func runApt(args ...string) error {
 	apt := "/usr/bin/apt-get"
 	if !toolPresent(apt) {
 		return errors.New("系统缺少 apt-get，无法安装运行依赖")
 	}
-	run := func(args ...string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, apt, args...)
-		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
-		var out aptLog
-		cmd.Stdout, cmd.Stderr = &out, &out
-		if err := cmd.Run(); err != nil {
-			tail := strings.TrimSpace(string(out.b))
-			if len(tail) > 300 {
-				tail = tail[len(tail)-300:]
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, apt, args...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
+	var out aptLog
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		tail := strings.TrimSpace(string(out.b))
+		if len(tail) > 300 {
+			tail = tail[len(tail)-300:]
+		}
+		if tail != "" {
+			return fmt.Errorf("安装系统依赖失败: %v (%s)", err, tail)
+		}
+		return fmt.Errorf("安装系统依赖失败: %v", err)
+	}
+	return nil
+}
+
+// A partial LXC installation can belong to other applications. Let its
+// administrator repair it without running package scripts that might restart
+// their DHCP service. Only manage lxc-net when LXC was installed here.
+func ensureDependencies(present, inUse func(string) bool, run func(...string) error, disable func() error) error {
+	lxcTools := []string{"/usr/bin/lxc-start", "/usr/bin/lxc-stop", "/usr/bin/lxc-info", "/usr/bin/lxc-attach"}
+	needLXC := false
+	for _, path := range lxcTools {
+		if !present(path) {
+			needLXC = true
+		}
+	}
+	needOVS := !present("/usr/bin/ovs-vsctl")
+	needSquash := !present("/usr/bin/unsquashfs")
+	if !needLXC && !needOVS && !needSquash {
+		return nil
+	}
+	units := []string{
+		"/etc/init.d/lxc-net", "/etc/systemd/system/lxc-net.service",
+		"/run/systemd/system/lxc-net.service", "/usr/lib/systemd/system/lxc-net.service",
+		"/lib/systemd/system/lxc-net.service",
+	}
+	hasLXCNetUnit := func() bool {
+		for _, path := range units {
+			if inUse(path) {
+				return true
 			}
-			if tail != "" {
-				return fmt.Errorf("安装系统依赖失败: %v (%s)", err, tail)
-			}
-			return fmt.Errorf("安装系统依赖失败: %v", err)
+		}
+		return false
+	}
+	const bridge = "/sys/class/net/lxcbr0"
+	checkLXC := func() error {
+		if hasLXCNetUnit() || inUse(bridge) || inUse("/etc/default/lxc-net") ||
+			inUse("/etc/systemd/system/lxc-net.service.d") || inUse("/run/lxc/network_up") {
+			return errors.New("LXC 工具不完整，检测到已有或状态不明的 lxc-net 配置或网桥，已保留。请先在宿主补齐 lxc-start、lxc-stop、lxc-info 和 lxc-attach 后重试")
 		}
 		return nil
+	}
+	if needLXC {
+		if err := checkLXC(); err != nil {
+			return err
+		}
 	}
 	if err := run("update"); err != nil {
 		return err
 	}
 	if needLXC {
+		// Updating package indexes can be slow. Check again before install.
+		if err := checkLXC(); err != nil {
+			return err
+		}
 		if err := run("-y", "--no-install-recommends", "install", "lxc", "lxc-templates", "uidmap"); err != nil {
 			return err
 		}
-		// Never let the dependency package create its own default bridge and
-		// DHCP service on the NAS; this application uses only existing OVS.
-		if data, err := os.ReadFile("/etc/default/lxc-net"); err == nil {
-			text := strings.ReplaceAll(string(data), `USE_LXC_BRIDGE="true"`, `USE_LXC_BRIDGE="false"`)
-			if text != string(data) {
-				_ = os.WriteFile("/etc/default/lxc-net", []byte(text), 0644)
-			}
+		if hasLXCNetUnit() && disable() != nil {
+			return errors.New("无法停用本次安装新增的 lxc-net 服务，请核对服务与网桥状态")
 		}
-		if toolPresent("/usr/bin/systemctl") {
-			runQuiet("/usr/bin/systemctl", "disable", "--now", "lxc-net.service")
-		}
-		if !hadLxcBridge && toolPresent("/usr/sbin/ip") && pathExists("/sys/class/net/lxcbr0") {
-			runQuiet("/usr/sbin/ip", "link", "del", "lxcbr0")
+		if inUse(bridge) {
+			return errors.New("安装后仍有 lxcbr0，已保留网桥，请核实其归属与 DHCP 状态")
 		}
 	}
 	if needOVS {
@@ -518,8 +557,10 @@ func provisionHost() error {
 			return err
 		}
 	}
-	if !toolPresent("/usr/bin/lxc-start") || !toolPresent("/usr/bin/ovs-vsctl") {
-		return errors.New("系统依赖安装后仍无法核实 LXC/OVS 程序")
+	for _, path := range append(lxcTools, "/usr/bin/ovs-vsctl", "/usr/bin/unsquashfs") {
+		if !present(path) {
+			return fmt.Errorf("系统依赖安装后仍无法核实 %s，请检查宿主软件包", filepath.Base(path))
+		}
 	}
 	return nil
 }
@@ -695,7 +736,7 @@ func run() error {
 		if c.action == "status" {
 			statusLog("lifecycle-lock", "unavailable")
 		}
-		return refused
+		return err
 	}
 	defer dir.Close()
 	s, err := load(setup)
@@ -703,7 +744,7 @@ func run() error {
 		return refused
 	}
 	m := machine{c, dir}
-	if !setup && c.action != "upgrade_callback" && c.action != "status" {
+	if !setup && c.action != "upgrade_callback" && c.action != "status" && !(c.action == "start" && s.Phase == "active") {
 		if err := m.prepareHost(); err != nil {
 			return err
 		}
@@ -715,7 +756,7 @@ func (m machine) prepareHost() error {
 	if err := m.repairData(); err != nil {
 		return errors.New("无法核实应用数据目录权限或文件类型")
 	}
-	if m.action == "setup" || m.action == "start" || m.action == "seal-upgrade" {
+	if m.action == "setup" || m.action == "start" || m.action == "upgrade_callback" {
 		return provisionHost()
 	}
 	return nil

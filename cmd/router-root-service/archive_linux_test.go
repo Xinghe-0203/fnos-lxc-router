@@ -10,15 +10,15 @@ import (
 
 func TestArchiveIndexTracksReplacementAndRemoval(t *testing.T) {
 	dir := t.TempDir()
-	index := make(archiveIndex)
 	path := filepath.Join(dir, "router-abcdef0123-10000000000.tar.gz")
 	read := func() string {
 		t.Helper()
-		items, err := index.list(dir)
+		page, err := listArchivePage(context.Background(), dir, "", 1)
+		items := page.Items
 		if err != nil || len(items) != 1 || items[0].Container != "router-abcdef0123" {
 			t.Fatalf("list: %v %v", items, err)
 		}
-		return items[0].SHA256
+		return items[0].Version
 	}
 	write := func(data string) {
 		t.Helper()
@@ -33,22 +33,22 @@ func TestArchiveIndexTracksReplacementAndRemoval(t *testing.T) {
 	write("one")
 	sum := read()
 	if sum == "" || read() != sum {
-		t.Fatal("unstable digest")
+		t.Fatal("unstable version")
 	}
 	write("two")
 	if read() == sum {
-		t.Fatal("replacement reused stale digest")
+		t.Fatal("replacement reused stale version")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if items, err := index.list(dir); err != nil || len(items) != 0 || len(index[dir]) != 0 {
+	if page, err := listArchivePage(context.Background(), dir, "", 1); err != nil || len(page.Items) != 0 || page.Total != 0 {
 		t.Fatal("deleted entry retained")
 	}
 	if err := os.Symlink("missing", path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := index.list(dir); err == nil {
+	if _, err := listArchivePage(context.Background(), dir, "", 1); err == nil {
 		t.Fatal("unexpected link reported as successful scan")
 	}
 	if protectArchiveFile(path, 1) == nil {
@@ -68,7 +68,8 @@ func TestInterruptedConfigureBlocksMaintenance(t *testing.T) {
 	if _, err := writeArchiveAt(ctx, store, testArchiveID, out, 1, stopped); err == nil || !strings.Contains(err.Error(), ".configure") {
 		t.Fatalf("export %v", err)
 	}
-	if err := restoreSnapshotAt(ctx, store, out, testArchiveID, testArchiveID+"-1797510000.tar.gz", stopped); err == nil || !strings.Contains(err.Error(), ".configure") {
+	rt := restoreTarget{store: store, snapshots: out, id: testArchiveID, stopped: stopped}
+	if _, err := rt.restore(ctx, testArchiveID+"-1797510000.tar.gz", strings.Repeat("a", 64)); err == nil || !strings.Contains(err.Error(), ".configure") {
 		t.Fatalf("restore %v", err)
 	}
 	if entries, _ := os.ReadDir(out); len(entries) != 0 {
@@ -83,10 +84,8 @@ func TestRestoreSnapshotRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	makeManagedFixture(t, dir, testArchiveID, "")
 	for path, data := range map[string]string{
-		"meta.json":                  `{"id":"` + testArchiveID + `"}`,
-		"rootfs/etc/openwrt_release": "DISTRIB_ID='OpenWrt'\nDISTRIB_TARGET='x86/64'\nDISTRIB_ARCH='x86_64'\n",
-		"rootfs/bin/sh":              "fixture", "rootfs/sbin/init": "fixture",
 		"rootfs/etc/config/network": originalNetwork + "config route\n option target '10.0.0.0/8'\n",
 		"rootfs/etc/config/dhcp":    "custom",
 	} {
@@ -99,7 +98,8 @@ func TestRestoreSnapshotRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := compressArchive(ctx, toolPath("tar"), store, testArchiveID, f); err != nil {
+	sum, _, err := compressArchive(ctx, toolPath("tar"), store, testArchiveID, f)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
@@ -109,13 +109,16 @@ func TestRestoreSnapshotRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	if err := restoreSnapshotAt(ctx, store, out, testArchiveID, name, func() bool { calls++; return calls == 1 }); err == nil {
+	rt := testRestoreTarget(t, store, out)
+	rt.stopped = func() bool { calls++; return calls == 1 }
+	if _, err := rt.restore(ctx, name, sum); err == nil {
 		t.Fatal("ignored restart during extract")
 	}
 	if b, _ := readGuestFile(dir, "rootfs/etc/config/dhcp", 100); string(b) != "changed" {
 		t.Fatal("overwrote active tree")
 	}
-	if err := restoreSnapshotAt(ctx, store, out, testArchiveID, name, func() bool { return true }); err != nil {
+	rt.stopped = func() bool { return true }
+	if _, err := rt.restore(ctx, name, sum); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := readGuestFile(dir, "rootfs/etc/config/dhcp", 100); string(b) != "custom" {
@@ -123,5 +126,54 @@ func TestRestoreSnapshotRoundTrip(t *testing.T) {
 	}
 	if b, _ := readGuestFile(dir, "rootfs/etc/config/network", 1024); !strings.Contains(string(b), "config route") {
 		t.Fatal("lost guest route")
+	}
+}
+
+// A legacy publisher could stop after link(2), before unlinking its temporary
+// name. Only that exact pair is safe to recover at service startup.
+func TestInterruptedArchivePublication(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root-owned archive fixtures")
+	}
+	for _, tc := range []struct {
+		name, tmp string
+		mode      os.FileMode
+		recover   bool
+	}{
+		{"legacy", ".archive-4088192642", 0640, true},
+		{"unrelated", ".archive-unrelated", 0640, false},
+		{"permissions", ".archive-4088192642", 0600, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tmp, final := filepath.Join(dir, tc.tmp), filepath.Join(dir, testArchiveID+"-1797510000.tar.gz")
+			if err := os.WriteFile(tmp, []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(tmp, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(tmp, final); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := recoverLinkedPublication(dir, entries, os.Getegid()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(tmp); os.IsNotExist(err) != tc.recover {
+					t.Fatalf("temporary entry: %v", err)
+				}
+				if err := protectArchiveFile(final, os.Getegid()); (err == nil) != tc.recover {
+					t.Fatalf("published entry: %v", err)
+				}
+				if b, err := os.ReadFile(final); err != nil || string(b) != "original" {
+					t.Fatal("lost archive contents")
+				}
+			}
+		})
 	}
 }

@@ -131,7 +131,7 @@
 - **fnpack 版本**：构建脚本固定校验官方 1.3.4 的摘要；系统自带的 1.3.3 不能用于打包。
 - **卸载接口**：飞牛应用中心 RPC 的 `customParameters` 必须是 `[{key,value}]`；`appcenter-cli uninstall` 不接受 `-e`，卸载需走 RPC 或网页。
 - **确认词**：手动管理员包安装需要 `LOCAL-ROOT-<版本>`；普通包与手动包应用 ID 相同，不能并装，也不能用普通包覆盖提权。
-- **依赖补齐**：首次安装需要可用的 Debian apt 源；本机服务会安装 `lxc`、`lxc-templates`、`uidmap`、`openvswitch-switch`、`squashfs-tools`，并关闭依赖包自带的 `lxc-net`/`lxcbr0`。
+- **依赖补齐**：首次安装需要可用的 Debian apt 源；本机服务会安装 `lxc`、`lxc-templates`、`uidmap`、`openvswitch-switch`、`squashfs-tools`，1.1.5 仅停用新装引入的 `lxc-net` 服务。已有 LXC 网络且工具不全时，保留网络，提示先修复宿主依赖。
 - **容器就绪判定**：启动会等待容器运行、OVS 端口链路为 up、容器使用规划地址、宿主可 ping 通且来宾引导记录出现 `rcS finished`；否则返回具体原因，容器保留运行便于诊断。
 
 ## 6. 容器没网时的排查顺序

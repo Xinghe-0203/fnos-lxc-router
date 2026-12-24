@@ -95,7 +95,7 @@ class LegacyCopy(unittest.TestCase):
         self.check()
         env = {"PATH": os.defpath, "TRIM_APPDEST": str(dest), "TRIM_PKGVAR": str(self.copy),
                "TRIM_APP_STATUS": "UPGRADE", "TRIM_OLD_APPVER": "0.1.8", "wizard_confirm_backup": "BACKUP",
-               "wizard_confirm_upgrade_1_1_4": "UPDATE-1.1.4"}
+               "wizard_confirm_upgrade_1_1_5": "UPDATE-1.1.5"}
         result = subprocess.run([str(ROOT / "packaging/fpk/src/cmd/upgrade_init")],
                                 env=env, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 1)

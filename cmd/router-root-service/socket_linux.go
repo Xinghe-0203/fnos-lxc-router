@@ -138,7 +138,7 @@ func (b *binding) next(ctx context.Context, valid func() bool, req request) bool
 	if !enableCredentials(c) {
 		return ctx.Err() != nil
 	}
-	req.reply(c, valid)
+	req.reply(ctx, c, valid)
 	return true
 }
 
@@ -184,7 +184,7 @@ type request struct {
 	inspect func() lxcroot.Status
 }
 
-func (r request) reply(c channel, valid func() bool) {
+func (r request) reply(ctx context.Context, c channel, valid func() bool) {
 	if n, err := c.Write([]byte(lxcroot.Hello)); err != nil || n != len(lxcroot.Hello) {
 		return
 	}
@@ -212,12 +212,27 @@ func (r request) reply(c channel, valid func() bool) {
 		return
 	}
 	if setter, ok := c.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = setter.SetDeadline(time.Now().Add(900 * time.Second))
+		_ = setter.SetDeadline(time.Now().Add(lxcroot.ArchiveWait))
 	}
-	res := commandResult(cmd, int(r.peer.Gid))
+	// The connection carries exactly one request. EOF (or another frame)
+	// cancels work that has not crossed its commit point.
+	if conn, ok := c.(*net.UnixConn); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			var extra [1]byte
+			_, _ = conn.Read(extra[:])
+			cancel()
+		}()
+	}
+	res := commandResult(ctx, cmd, int(r.peer.Gid))
 	body, err := json.Marshal(res)
-	if err != nil || len(body)+len(lxcroot.CommandPrefix) > lxcroot.MaxResponse || !valid() {
+	if err != nil || !valid() {
 		return
+	}
+	if len(body)+len(lxcroot.CommandPrefix) > lxcroot.MaxResponse {
+		body, _ = json.Marshal(lxcroot.Result{Error: "响应超过本机通道容量，请缩小查询范围"})
 	}
 	_, _ = c.Write(append([]byte(lxcroot.CommandPrefix), body...))
 }

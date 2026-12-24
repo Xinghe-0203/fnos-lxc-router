@@ -93,6 +93,22 @@ func (s *Server) lxcInstanceAction(w http.ResponseWriter, r *http.Request) {
 		failure(w, 409, "LXC 仅支持配置、启动、停止、删除、诊断、安装、导出、快照和恢复")
 		return
 	}
+	if !managedIDRE.MatchString(id) {
+		failure(w, 400, "无效的实例标识")
+		return
+	}
+	switch action {
+	case "export", "snapshot", "restore":
+		s.lxcArchiveJob(w, r, id, action)
+		return
+	case "diagnose":
+	default:
+		if !s.beginInstanceWrite(id) {
+			failure(w, 409, "该容器正在执行操作，请稍后刷新核实")
+			return
+		}
+		defer s.endInstanceWrite(id)
+	}
 	switch action {
 	case "configure":
 		var settings lxcroot.Settings
@@ -108,15 +124,6 @@ func (s *Server) lxcInstanceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case "install":
 		s.lxcInstall(w, r, id)
-		return
-	case "export":
-		s.lxcExport(w, r, id)
-		return
-	case "snapshot":
-		s.lxcSnapshot(w, r, id)
-		return
-	case "restore":
-		s.lxcRestore(w, r, id)
 		return
 	}
 	if action == "diagnose" {
@@ -150,7 +157,7 @@ func (s *Server) lxcInstanceAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	state, err := (lxcroot.Client{}).LXCAction(r.Context(), id, action)
+	state, ready, err := (lxcroot.Client{}).LXCAction(r.Context(), id, action)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			failure(w, 404, "实例不存在")
@@ -159,5 +166,5 @@ func (s *Server) lxcInstanceAction(w http.ResponseWriter, r *http.Request) {
 		failure(w, 409, err.Error())
 		return
 	}
-	jsonOut(w, 200, map[string]any{"ok": true, "state": state})
+	jsonOut(w, 200, map[string]any{"ok": true, "state": state, "networkReady": ready})
 }

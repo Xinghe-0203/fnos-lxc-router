@@ -227,7 +227,11 @@ func TestLegacyHookMigrationAndFirstBoot(t *testing.T) {
 	dir := t.TempDir()
 	const path = "rootfs/etc/fnos-router-boot"
 	const marker = "rootfs/etc/fnos-router-first-boot"
-	legacy := bytes.Replace([]byte(guestBoot), []byte("[ -f /etc/fnos-router-first-boot ] && rm /etc/fnos-router-first-boot"), []byte("[ -f /etc/fnos-router-network ]"), 1)
+	v114, err := os.ReadFile("testdata/boot-1.1.4.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := bytes.Replace(v114, []byte("[ -f /etc/fnos-router-first-boot ] && rm /etc/fnos-router-first-boot"), []byte("[ -f /etc/fnos-router-network ]"), 1)
 	if err := writeGuestScript(dir, path, legacy); err != nil {
 		t.Fatal(err)
 	}

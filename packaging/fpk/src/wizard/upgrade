@@ -17,11 +17,11 @@
       },
       {
         "type": "text",
-        "field": "wizard_confirm_upgrade_1_1_4",
-        "label": "已核对本次备份，请输入 UPDATE-1.1.4",
+        "field": "wizard_confirm_upgrade_1_1_5",
+        "label": "已核对本次备份，请输入 UPDATE-1.1.5",
         "rules": [
           { "required": true, "message": "未确认本次备份，请取消更新。" },
-          { "pattern": "^UPDATE-1\\.1\\.4$", "message": "请输入本版本的准确确认词。" }
+          { "pattern": "^UPDATE-1\\.1\\.5$", "message": "请输入本版本的准确确认词。" }
         ]
       }
     ]

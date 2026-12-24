@@ -52,11 +52,16 @@ func TestArchiveBudgetAndDigest(t *testing.T) {
 	if err := os.WriteFile(path, []byte("copy"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if deleteArchive(dir, name, strings.Repeat("0", 64)) == nil {
+	if deleteArchive(context.Background(), dir, name, strings.Repeat("0", 64)) == nil {
 		t.Fatal("accepted changed backup")
 	}
-	sum, _, err := digestFile(path)
-	if err != nil || deleteArchive(dir, name, sum) != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if deleteArchive(ctx, dir, name, "") == nil {
+		t.Fatal("cancelled delete removed snapshot")
+	}
+	sum, _, err := digestFile(context.Background(), path)
+	if err != nil || deleteArchive(context.Background(), dir, name, sum) != nil {
 		t.Fatal("verified backup not removed")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -73,7 +78,7 @@ func TestRestorePreservesExistingStash(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := replaceStoppedContainer(target, t.TempDir()); err == nil {
+	if err := replaceStoppedContainer(context.Background(), target, t.TempDir()); err == nil {
 		t.Fatal("stale stash overwritten")
 	}
 	for _, dir := range []string{target, stash} {
@@ -84,7 +89,7 @@ func TestRestorePreservesExistingStash(t *testing.T) {
 	if err := os.Remove(stash); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceStoppedContainer(target, filepath.Join(parent, "missing")); err == nil {
+	if err := replaceStoppedContainer(context.Background(), target, filepath.Join(parent, "missing")); err == nil {
 		t.Fatal("missing source accepted")
 	}
 	if _, err := os.Stat(target); err != nil {
@@ -170,7 +175,7 @@ func TestCompressedArchiveRoundTrip(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	got, size, err := digestFile(file.Name())
+	got, size, err := digestFile(context.Background(), file.Name())
 	if err != nil || sum != got || n != size {
 		t.Fatal("compressed bytes differ")
 	}

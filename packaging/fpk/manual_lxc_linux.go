@@ -126,10 +126,8 @@ func stopManagedContainers() error {
 			return err
 		}
 	}
-	for _, id := range ids {
-		if managedState(info, id) != "stopped" {
-			return refused
-		}
+	if !allContainersStopped() {
+		return errors.New("复核时仍有容器运行或状态未知，已中止维护")
 	}
 	return nil
 }
@@ -142,6 +140,13 @@ func (m machine) installationStopped() bool {
 	if (err != nil && err != io.EOF) || len(names) > 1 || (len(names) == 1 && names[0] != "enrollment") {
 		return false
 	}
+	return allContainersStopped()
+}
+
+func (m machine) containersStopped() bool { return allContainersStopped() }
+
+// Always take a new directory snapshot, including any newly published IDs.
+func allContainersStopped() bool {
 	entries, err := os.ReadDir(managedLXCStore)
 	if errors.Is(err, os.ErrNotExist) {
 		return true

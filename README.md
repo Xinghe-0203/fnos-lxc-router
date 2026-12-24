@@ -1,202 +1,148 @@
-# 飞牛旁路由管理器（fnos-lxc-router）
+# 飞牛旁路由管理器
 
-在飞牛 fnOS（x86-64）上用**原生 LXC 容器**运行 iStoreOS 旁路由：自动补齐 LXC/OVS 依赖，读取真实 OVS 网桥与端口，在管理员面板里创建、启动、停止、诊断容器，把官方 iStoreOS 整盘镜像转换为容器 rootfs，由来宾包管理器安装 OpenClash，并支持容器导出、快照、恢复与导入迁移。
+**把飞牛 NAS 上的 iStoreOS 或 OpenWrt 容器用作旁路由。** 你可以保留现有主路由，在飞牛桌面创建一台有独立 IP 的旁路由，先让一台测试设备使用它。面板负责镜像、LXC 容器、网络接入和备份。路由规则、DNS 转发和 OpenClash 订阅在容器的 LuCI 管理页配置。
 
-![1.0.0 实例与网络，两台示例容器分别处于运行和停止状态](docs/images/v1-instances.png)
+**[下载 1.1.5 安装包](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk)** · [SHA-256 校验文件](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk.sha256) · [GitHub 发行说明](https://github.com/Xinghe-0203/fnos-lxc-router/releases/tag/v1.1.5) · [升级已有安装](docs/upgrade.zh-CN.md)
 
-上图是 1.0.0 面板，使用模拟数据演示多实例布局。[查看版本变化与升级步骤](CHANGELOG.md) · [手机迁移页示例](docs/images/v1-migration-mobile.png)
+> **安装前请确认**　适用于 x86-64 飞牛 fnOS，清单最低版本为 1.1.3100。此版本是**未签名的手动管理员包**，安装和容器管理需要 root 权限。请先在隔离环境验证，保留原有网关和 NAS 管理通路。若平台要求签名，请保留签名保护。
 
-> **1.1.4 手动管理员包 · 未签名构建供本地验证**
->
-> 这是一个需要 root 权限、仅供自己在 fnOS 上手动安装的本地包，**不是正式发行包**。它不提供发行签名、iStoreOS/OpenClash 发布者签名的独立核验或生产验收结论；首次使用请在隔离网段验证，不要把家庭设备的网关或 DNS 直接指向计划地址。标准包仍是只读预览，两者应用 ID 相同，不能并装，也不能互相覆盖升级。
+![实例与网络页面，运行中的 iStoreOS 可查看 OpenClash 状态，已关机的 OpenWrt 可修改配置或恢复快照](docs/images/v115-instances.png)
 
-[界面截图](#界面截图) · [主要功能](#主要功能) · [快速开始](#快速开始) · [工作原理](#工作原理) · [备份与迁移](#备份与迁移) · [已知限制与安全边界](#已知限制与安全边界) · [文档](#文档) · [开发与构建](#开发与构建) · [踩坑与经验](docs/lessons-learned.zh-CN.md)
+*本文截图来自 1.1.5 面板，使用模拟数据。上图中 iStoreOS 正在运行，OpenWrt 已关机。[查看手机深色模式](docs/images/v115-mobile-overview.png)*
 
-升级中断后若应用已被移除，请先看[原卷重装说明](docs/upgrade.zh-CN.md)。保留现有容器、归档和停机记录。
+## 它能帮你做什么
 
-## 1.1.0 容器设置与操作反馈
-
-- 在「实例与网络」停止容器，等待显示「已关机」，再选「编辑配置」。可以修改名称、网桥、IPv4、网关、DNS、内存上限及 CPU 配额。保存后仍保持关机。请核对地址，再手动启动。
-- 修改地址方式、IP、网关或 DNS 只更新来宾网络和启动副本中唯一的 `lan` 接口对应字段。无法安全解析时拒绝保存。请先独立备份。CPU 配额为 1–8 核的时间额度，内存为 128–8192 MiB。
-- 正在处理的操作会显示已等待时间。点工具栏「操作记录」可查看当前会话最近 20 条结果。若提示结果未确认，请先刷新，避免重复提交。
-- 插件状态从来宾软件包数据库读取。「OpenClash 已安装」只确认插件存在。实例卡片另列配置开关和 Meta 内核文件状态，实际进程和订阅请在 LuCI 中核实。
-
-## 界面截图
-
-### 1.0.1 存储与迁移
-
-容器和归档通常位于系统盘。请在「迁移」查看目标磁盘可用空间，尤其要留意应用数据盘与系统盘的差异。以下为模拟数据，[查看手机布局](docs/images/v101-storage-mobile.png)。
-
-![存储余量、归档大小和下载清理入口](docs/images/v101-storage.png)
-
-### 历史实机记录
-
-下文保留 0.1.8 手动管理员包实机记录，布局与 1.0.0 有差异。截图来自一台真实 fnOS x86-64 NAS 上的手动管理员包（内核 `6.18.18.c1274-trim`），容器为 iStoreOS 25.12.6，接入已有 OVS 网桥 `enp1s0-ovs`。
-
-![旧版实机运行概览](docs/images/panel-overview.webp)
-
-### 实例与网络
-
-查看容器实时状态、实际 IP/MAC、宿主 veth、OVS 端口与链路，并在同一页创建新容器。
-
-![实例与网络：iStoreOS 容器运行中，展开显示 OVS 网桥与端口列表](docs/images/panel-instances.webp)
-
-### 依赖与离线缓存
-
-按需下载 OpenWrt rootfs、iStoreOS 整盘镜像和 OpenClash 插件包，或导入自备 rootfs 与系统盘；文件经 SHA-256 校验后保存在应用数据目录，不随 FPK 打包。
-
-![依赖：OpenWrt rootfs、iStoreOS 25.12.6、OpenClash IPK/APK 已缓存](docs/images/panel-dependencies.webp)
-
-### 备份、快照与迁移
-
-停止状态下可导出容器备份或创建快照；「迁移」页可下载和删除备份、快照，并把备份导入为新容器（新 ID、新 MAC，可选填写备份 SHA-256 校验上传字节）。
-
-![迁移：容器备份与快照列表、导入备份为新容器表单](docs/images/panel-migration.webp)
-
-### 网络诊断
-
-一次返回容器状态、宿主 veth、OVS 端口与链路、容器实际地址、宿主→容器与容器→网关连通性，以及具体问题列表。
-
-![网络诊断：容器运行中，宿主与容器、容器与网关均可达，未发现问题](docs/images/panel-diagnose.webp)
-
-### 深色与移动端
-
-支持跟随系统或固定浅色/深色，也支持减少透明度；窄屏下自动切换为单列布局。
-
-![深色主题运行概览](docs/images/panel-dark.webp)
-
-![手机窄屏运行概览](docs/images/panel-mobile.webp)
-
-## 主要功能
-
-| 功能 | 现在能做什么 |
+| 你想做的事 | 在面板中操作 |
 | --- | --- |
-| 依赖自动补齐 | 首次安装缺少运行依赖时，通过系统 apt 源安装 `lxc`、`lxc-templates`、`uidmap`、`openvswitch-switch`、`squashfs-tools`，并关闭依赖包自带的 `lxc-net`/`lxcbr0`，避免改动 NAS 现有网络 |
-| 真实 OVS 读取 | 由 root 助手执行固定只读查询，面板显示网桥状态、MAC、地址，以及各端口的 `ofport` 与链路状态；内部端口 `operState=unknown` 时结合 `adminUp` 与载波判断 |
-| LXC 容器生命周期 | 在面板创建、列出、启动、停止、编辑、删除、诊断 LXC 容器；创建时生成独立 MAC 与静态/DHCP 网络配置，启动时由钩子把 veth 接入所选 OVS 网桥，停止时移除端口 |
-| iStoreOS 整盘镜像转 rootfs | 直接使用官方 iStoreOS 25.12.6 x86-64 整盘镜像：校验大小与 SHA-256，定位 squashfs 根分区并解压为容器 rootfs 缓存；后续创建直接复用 |
-| 来宾引导与网络修复 | 自动补齐官方 rootfs 缺失的 `rcS`/ubus 引导，修正 ubus socket 路径与 procd umask，只在符合条件的首次引导中恢复初始化网络配置 |
-| 安装 OpenClash | 把已校验的 IPK/APK 送入容器，由来宾自己的 `opkg`/`apk` 安装并回读确认；核心、订阅与分流规则在来宾 LuCI 内配置 |
-| 存储与资源 | 查看实例和归档所在磁盘容量，按目录提示空间不足。新建及导入容器时配置 cgroup v2 内存上限和 CPU 时间配额 |
-| 备份与迁移 | 导出/快照/恢复/删除容器归档；导入备份为新容器（新 ID、新 MAC，可覆盖名称/网桥/地址），支持可选 SHA-256 校验与地址冲突拦截 |
-| 管理员面板 | 通过飞牛统一网关 `/app/fnos-router` 进入，仅管理员可见，不设置独立管理密钥；自动刷新默认开启（约 30 秒），刷新失败保留上次核实数据 |
-| 安全边界 | root 服务只执行固定动作（网桥读取、容器生命周期、镜像转换、来宾包安装、归档操作），不接受任意命令、任意路径或网络配置 |
+| 在 NAS 上运行旁路由 | 在「依赖」下载 iStoreOS 整盘镜像或 OpenWrt 根文件系统，面板会处理容器所需的文件 |
+| 看旁路由有没有接上网络 | 在「概览」对比配置 IP 与实际 IP，在「实例与网络」检查网桥、端口和链路 |
+| 调整 IP、DNS、内存或 CPU | 等容器显示「已关机」，再点「编辑配置」 |
+| 安装 OpenClash | 先缓存匹配的插件包，启动容器后从实例卡片安装 |
+| 改坏配置后回退或换机 | 关机后创建快照或导出备份，到「迁移」下载和核对归档 |
 
-## 快速开始
+## 第一次使用
 
-### 前置条件
+### 1. 安装到飞牛
 
-- 飞牛 fnOS **x86-64**（清单最低版本 1.1.3100），以管理员账户登录；
-- 目标机有可用的 Debian apt 源（仅首次缺少 LXC/OVS/squashfs 依赖时需要联网安装）；
-- 已有一个可用的 OVS 网桥（例如飞牛网络设置里的 `enp1s0-ovs`），不要把 NAS 管理网口从网桥中移除；
-- 准备一个与 NAS 同网段、未被占用的静态地址给旁路由容器；
-- 安装前检查其他容器是否依赖 `lxc-net` 或 `lxcbr0`，安装流程可能关闭该默认网络；
-- 建议先在隔离网段或测试机验证，保留现有主路由。
+1. 准备飞牛管理员账户、一个已有的 **Open vSwitch（OVS）网桥**，以及该网段中一个未占用、不会被 DHCP 分配的地址。不要将 NAS 管理网口移出原网桥。
+2. 从 [GitHub Releases](https://github.com/Xinghe-0203/fnos-lxc-router/releases/tag/v1.1.5) 下载 `fnos-router-1.1.5-x86-manual-unsigned.fpk` 和同名的 `.sha256` 文件。飞牛安装时请选择 `.fpk`，无需解压，也不用下载源码压缩包。
+3. 核对文件后，进入 **应用中心 → 手动安装 → 从电脑上传**，选择安装包。新装时阅读权限说明，输入 `LOCAL-ROOT-1.1.5`。
+4. 在飞牛管理员桌面打开「飞牛旁路由管理器（手动安装）」。面板使用飞牛登录身份，无需另设管理密钥。进入「概览」确认管理服务、宿主检查和目标网桥状态。
 
-### 安装手动管理员包
+<details>
+<summary>如何核对下载的文件？</summary>
 
-1. 构建或取得 `packaging/fpk/dist/fnos-router-1.1.4-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
-2. 以飞牛管理员身份进入「应用中心 → 手动安装 → 从电脑上传」，选择该 `.fpk`。
-3. 安装向导要求确认词 **`LOCAL-ROOT-1.1.4`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
-4. 从飞牛管理员桌面打开「飞牛旁路由」。应用只通过统一网关校验管理员身份，不需要输入管理密钥。
-5. 停止、升级或卸载前，控制器会先停止本应用创建的全部 LXC 容器并核对已停止；升级或卸载前请先自行导出备份。
+将两个文件放在同一目录。Linux 下执行以下命令，输出 `OK` 后再继续。
 
-### 第一次配置
-
-1. 在「依赖」页下载 **iStoreOS 25.12.6 x86-64** 整盘镜像与 **OpenClash APK**（24 系列用 IPK），等待校验完成。
-2. 在「实例与网络」页选择已有的 OVS 网桥、iStoreOS 镜像、静态地址（CIDR）、上游网关、DNS、内存与 CPU，点击「创建 LXC 容器」。
-3. 启动容器。启动操作会等待容器运行、OVS 端口链路 up、容器使用规划地址、宿主可 ping 通且来宾引导完成；未就绪时返回具体原因，容器仍保留运行便于诊断。
-4. 在实例卡片点「网络诊断」确认链路；确认 LuCI 可访问后，再在来宾 LuCI 内配置 WAN、OpenClash 核心、订阅与分流规则。
-5. 需要迁移或留档时，先停止容器，再点「导出备份」或「创建快照」；备份会出现在「迁移」页。
-
-## 工作原理
-
-```text
-飞牛统一网关 /app/fnos-router
-        │  仅管理员（X-Trim-Isadmin）
-        ▼
-router-manager（非 root，fnos-router 账户）
-        │  /run/fnos-router/control.sock（固定动作）
-        ▼
-router-root-service（root）
-        ├─ OVS 网桥/端口只读查询
-        ├─ LXC 容器：/var/lib/fnos-router-lxc/instances
-        ├─ rootfs 缓存：/var/lib/fnos-router-lxc/rootfs
-        └─ 容器归档：/var/lib/fnos-router-lxc-archives/{exports,snapshots}
+```sh
+sha256sum -c fnos-router-1.1.5-x86-manual-unsigned.fpk.sha256
 ```
 
-- **容器不放在应用数据目录。** 飞牛卸载应用可能清除 `/var/lib/<应用名>`，因此容器存储放在 `/var/lib/fnos-router-lxc/instances`，卸载应用不会清除容器；归档目录由 root 持有，管理器可列出和下载文件，删除通过 root 服务执行固定动作。
-- **root 服务不接收任意命令。** 网页和包账户只能请求固定的动作枚举，root 服务自行决定可执行程序与路径。
-- **iStoreOS 不是容器原生 rootfs。** 官方只发布 Legacy BIOS 整盘镜像；本包在创建容器时把 squashfs 根分区解压为 rootfs 并缓存。转换后的 rootfs 没有 overlay 分区，**不能用 sysupgrade 升级**；升级请重新下载新镜像再创建容器。
-- **来宾网络保护。** 只有新实例首次引导且启动前的网络和 DHCP 配置与初始副本一致时，才会在启动脚本末尾重新应用副本。已有实例通过面板启动时会迁移原版引导脚本，自定义脚本须先人工核对。
+Windows 下在 PowerShell 执行以下命令，将输出的 Hash 与校验文件内容逐位对比。
 
-## 备份与迁移
+```powershell
+Get-FileHash .\fnos-router-1.1.5-x86-manual-unsigned.fpk -Algorithm SHA256
+```
 
-- **存储余量** 先在「迁移」查看各目录的可用容量。大文件写入以保留 1 GiB 为目标，单份压缩归档上限 4 GiB。恢复还需容纳解压后的完整副本。
-- **导出备份**：停止状态下打包 rootfs、容器配置、实例记录与 OVS 钩子为 `tar.gz`，返回大小与 SHA-256；可在「迁移」页下载。
-- **快照**：本机保存同一格式的归档，可列表、恢复、删除；恢复采用安全替换（先把旧目录移走，失败时尝试回滚），恢复前仍须另存备份。
-- **导入备份**：上传 `.tar.gz` 恢复为**新容器**（新 ID、新 MAC，可覆盖名称/网桥/地址）；建议同时填写备份 SHA-256，管理器与 root 服务会分别校验上传字节与文件摘要，不符直接拒绝。
-- **地址冲突拦截**：创建或导入静态地址容器前，会检查本机地址、所选网桥的 ARP 表项和其他受管容器，冲突时拒绝并说明原因。
-- **安全提醒**：归档未加密，可能包含 OpenClash 订阅、密钥和来宾数据；请放在私有加密存储中，不要上传到公开位置。KVM 的 `.fnrb` 与 LXC 归档不能混用；下载缓存也不是实例备份。
+摘要可用于核对下载内容，无法代替发行签名。
 
-详细步骤与换机核对单见[迁移说明](docs/migration.md)。
+</details>
 
-## 已知限制与安全边界
+**已有旧版**请先从容器内部正常关机，保存独立备份，再按[升级说明](docs/upgrade.zh-CN.md)操作。手动管理员包升级确认词依次为 `BACKUP`、`UPDATE-1.1.5`、`LOCAL-ROOT-1.1.5`。普通预览包与手动管理员包共用应用 ID，不能并装或直接跨类型升级。
 
-- **未签名本地包**：没有发行签名，也没有 iStoreOS/OpenClash 发布者签名的独立核验；不能当作正式发行包分发。
-- **需要 root 助手**：安装和生命周期脚本以 root 运行，但网页仍以非 root 包账户经飞牛统一网关访问；root 服务只接受固定动作。
-- **首次依赖需要 apt 源**：缺少 LXC/OVS/squashfs 时通过系统 apt 安装；离线环境需提前准备好这些依赖。
-- **iStoreOS 转换后不能 sysupgrade**：rootfs 直接可写、没有镜像里的 overlay 分区；升级请重新下载镜像并新建容器。
-- **OpenClash 核心与订阅需在来宾内配置**：面板负责把已校验插件安装进容器，核心、订阅和分流规则仍在 LuCI 内完成；安装成功不代表转发或分流已验证。
-- **真实网络使用前请隔离验证**：接入 OVS 网桥会改变端口成员；请在隔离网段验证转发、回退与失联阻断，确认 NAS 管理地址始终可达后，再考虑接入家庭网络。
-- **面板仅管理员可见**：不设置独立管理密钥，依赖飞牛统一网关的管理员身份校验；如果飞牛管理页能从外部访问，网关本身仍可能对外可达。
-- **资源限制** 新建和导入容器时将限额写入配置，现有容器不会自动改写。面板只核对配置，内核实际执行情况需在目标机验证。
-- **归档不加密**：导出包和快照可能包含敏感数据，请妥善保管。
+### 2. 准备系统和插件
 
-## 文档
+打开「依赖」，选择一种系统，点击「下载」并等待校验完成。已有缓存可点「校验缓存」。FPK 不包含系统镜像、OpenClash 插件、Meta 内核或订阅。
 
-| 我想了解 | 去哪里看 |
-| --- | --- |
-| 手动管理员包的完整功能、安装确认与实测记录 | [手动管理员包](packaging/fpk/manual.zh-CN.md) |
-| 项目踩过的坑与排查顺序 | [踩坑与经验](docs/lessons-learned.zh-CN.md) |
-| 使用与维护手册、仪表盘怎么读、常见问题 | [文档总览](docs/README.md) |
-| 架构、数据路径与权限边界 | [架构与数据范围](docs/architecture.zh-CN.md) |
-| 开发、测试与 HTTP API | [开发、测试与 API](docs/development.zh-CN.md) |
-| 容器导出/快照/恢复/导入与换机 | [迁移说明](docs/migration.md) |
-| 升级、停机回执与旧版恢复 | [更新与恢复](docs/upgrade.zh-CN.md) |
-| 选网桥、规划地址与网络验收 | [网络与验收](docs/network-and-acceptance.zh-CN.md) |
-| iStoreOS 离线来源核对 | [iStoreOS 离线准备](docs/istoreos-offline.zh-CN.md) |
-| 隔离 fnOS 实测记录与复测方法 | [实测记录](docs/validation.zh-CN.md) |
-| 手动管理员包的权限与网关验收 | [手动管理员包验收](docs/manual-admin-acceptance.zh-CN.md) |
-| 隔离测试机 Agent 交接与回报模板 | [Agent 隔离验收](docs/agent-handoff.zh-CN.md) |
-| 安全边界与问题报告 | [安全与数据边界](SECURITY.md) |
-| 普通包打包、签名前交接与复核 | [FPK 打包说明](packaging/fpk/README.md) |
+| 系统 | 下载哪个文件 | 需要 OpenClash 时 |
+| --- | --- | --- |
+| iStoreOS 25.12.6 | 选择 25 系列的 `iStoreOS · Legacy BIOS`，创建时自动转换成容器根文件系统 | 选 `OpenClash · apk` |
+| OpenWrt 25.12.6 | 选择 `OpenWrt · 容器根文件系统`，直接使用 `.tar.gz` | 选 `OpenClash · apk` |
+| iStoreOS 24.10.8 | 选择 24 系列的 `iStoreOS · Legacy BIOS` | 选 `OpenClash · opkg`（IPK） |
+
+<details>
+<summary>查看依赖下载和缓存界面</summary>
+
+![依赖列表中的系统版本、文件大小、缓存状态与插件格式](docs/images/v115-dependencies.png)
+
+</details>
+
+### 3. 创建第一台旁路由
+
+进入「实例与网络」，在「创建 LXC 容器」填写配置。假设主路由是 `192.168.10.1`，NAS 是 `192.168.10.10`，网络为 `192.168.10.0/24`，可以这样规划。
+
+| 表单项 | 示例 | 你的网络该填什么 |
+| --- | --- | --- |
+| 已有 OVS 网桥 | `lan-ovs` | 从列表选与测试设备同一局域网的网桥 |
+| 地址方式与地址 | 静态 IPv4，`192.168.10.2/24` | 给容器分配一个独立地址，带上网段前缀。选上游 DHCP 时由主路由分配 |
+| 上游网关 | `192.168.10.1` | 填该网段的主路由地址 |
+| DNS | `192.168.10.1` | 填容器能访问的 DNS 服务器，可填 1–3 个，多项用逗号分隔 |
+| 内存与 CPU | `1024 MiB`、`2` 核 | 根据 NAS 余量调整。CPU 按时间配额限制 |
+| MAC | 留空 | 面板会为容器生成独立地址 |
+
+![创建 LXC 容器，选择网桥、iStoreOS 镜像并填写静态 IPv4、上游网关与资源配额](docs/images/v115-create.png)
+
+点击「创建 LXC 容器」，等待「后台任务」完成。新容器初始为**已关机**。确认地址与网桥后再点「启动」，此时虚拟网卡会接入选定网桥。
+
+### 4. 确认能用，再接入设备
+
+1. 等待面板报告网络就绪。若已运行但没有实际 IP，先点「网络诊断」，查看 OVS 链路、地址和启动结果。使用 DHCP 时，以实际分配的 IP 为准。
+2. 在同一测试网段的浏览器打开容器实际 IP 对应的 LuCI 页面。设置管理密码，检查上游连通性、转发、防火墙和 DNS，确保没有额外的 DHCP 或 IPv6 RA 服务干扰主路由。
+3. 先让**一台测试设备**使用旁路由，检查网页访问、域名解析和 NAS 管理页。测试前记录该设备原来的网关与 DNS，出现问题就恢复原值或改回自动获取。详见[网络与验收](docs/network-and-acceptance.zh-CN.md)。
+
+**要使用 OpenClash**，在运行中的实例卡片点「安装 OpenClash」，选择已缓存的软件包。看到「已安装」表示来宾软件包数据库已确认安装。继续在 LuCI 配置 Meta 内核、订阅和分流规则，并核实服务运行状态。
+
+## 日常管理
+
+### 修改地址和资源
+
+点击「停止」，等状态变为「已关机」后进入「编辑配置」。支持修改名称、网桥、IP、网关、DNS、内存和 CPU。保存后不会自动开机。旧实例若提示配额仅为计划值，可选「写入资源配额」，下次启动后再核实。
+
+![关机后的编辑配置对话框，可调整资源配额、地址方式、网关和 DNS](docs/images/v115-settings.png)
+
+仅修改 DNS 时，面板保留自定义 VLAN、其他接口和路由。无法确定唯一 LAN 配置时会中止保存。自定义网络请先备份。停止应用、升级或卸载前，应安排旁路由停机窗口，应用会尝试正常关闭全部受管容器。
+
+### 备份、恢复与迁移
+
+| 操作 | 适合什么时候用 | 结果 |
+| --- | --- | --- |
+| 导出备份 | 升级前、换机前 | 在「迁移」下载 `.tar.gz`，查看 SHA-256 并另存副本 |
+| 创建快照 | 改配置前 | 在本机保留这个容器的恢复点 |
+| 恢复快照 | 回退同一个容器 | 核对时间、文件名和摘要，系统先备份当前实例，再覆盖。完成后保持关机 |
+| 导入备份为新容器 | 换机或保留原实例 | 使用新 ID、MAC，可调整网桥与地址。同一网络中不要重复使用静态 IP |
+
+![恢复快照前确认将被覆盖的容器、快照文件与 SHA-256](docs/images/v115-restore.png)
+
+导出、快照和恢复需要先关机。点击后到「后台任务」查看进度。刷新可以继续查看当前管理器保留的记录。若提示「结果待核实」，先查任务、实例与归档，避免重复覆盖。
+
+[查看迁移和容量界面](docs/images/v115-migration.png) · [恢复与回退步骤](docs/migration.md)
+
+> 归档未加密，可能含密码、订阅和密钥。请勿公开上传。单份压缩归档上限为 4 GiB。恢复时需同时容纳原实例、解压后的副本和恢复前快照，并留出至少 1 GiB 余量。
+
+## 常见问题
+
+**安装时提示依赖不全。** 首次补齐 LXC、OVS 或 squashfs 工具需要可用的系统 apt 源。若宿主已有 `lxc-net` 配置或 `lxcbr0` 且 LXC 工具缺失，安装器会保留已有网络。请先核对宿主依赖，见[手动安装说明](packaging/fpk/manual.zh-CN.md)。
+
+**按钮点过了，怎么看结果？** 查看右上角「操作记录」和页面下方的「后台任务」。管理员可在宿主查看 `/var/apps/fnos-router/var/.manager/manager.log`。遇到异常退出时先保留日志与停机记录，参阅[排查顺序](docs/lessons-learned.zh-CN.md)。
+
+**怎么更新 iStoreOS？** 转换后的容器根文件系统没有原整盘镜像的 overlay 分区，不能直接使用 `sysupgrade`。请先备份，再用新镜像创建容器并迁移所需配置。
 
 ## 开发与构建
 
-需要 Linux x86-64、Go 1.24+、Node.js、Python 3.9+，以及官方 fnpack 1.3.4。构建请在非 root 账户下进行（`umask 022`）；全量 Go 测试在部分机器上需要 `GOFLAGS=-p=1` 串行执行。
+管理器用 Go 实现，内嵌 Vue 3 面板。它以独立的非 root 账户接入飞牛统一网关，由本机 root 服务执行限定的 LXC 与 OVS 操作。运行时无需 Node.js 或外部 CDN。
+
+在 Linux x86-64 上使用非 root 构建账户，准备 Go 1.24+、Node.js、Python 3.9+ 和 [fnpack 1.3.4](packaging/fpk/README.md)。修改前端后先在 `frontend/` 执行 `npm ci`、`npm run build` 和 `npm run check`。回到仓库根目录执行以下命令。
 
 ```sh
-# 离线检查：文档、前端、Go 竞态、打包目录与生命周期脚本
-bash packaging/fpk/check.sh --offline
-
-# 完整本机检查（跳过需要 fnpack 的部分）
+umask 022
 bash packaging/fpk/check.sh
-
-# 构建管理器并生成未签名手动管理员包
+mkdir -p packaging/fpk/.work
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" \
   -o packaging/fpk/.work/router-manager ./cmd/router-manager
 FNPACK=/path/to/fnpack-1.3.4 \
   bash packaging/fpk/build-manual.sh packaging/fpk/.work/router-manager --build-unsigned
 ```
 
-构建产物为 `packaging/fpk/dist/fnos-router-1.1.4-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
+构建产物在 `packaging/fpk/dist/`。1.1.5 已在隔离 LXC 上验证快照恢复和回退，测试使用空网络与最小测试 init。真实 iStoreOS 转发、跨机迁移及目标机完整安装升级仍需单独验收。
 
-0.1.8 手动管理员包实测环境：fnOS x86-64、内核 `6.18.18.c1274-trim`、iStoreOS 25.12.6、OpenClash v0.48.002。实测仅说明该包在该机可用，不代表生产验收或签名放行。
-
-
-### Vue 面板开发
-
-`frontend/` 包含 Vue 3 模板、组件状态和编译脚本。`internal/panel/static/app.js` 负责连接网关、轮询及部分专用页面交互，`review.js`、`network.js`、`transfers.js` 保留已有核对、网络和文件传输流程。生产包内嵌编译后的 `panel.js`，运行不需要 Node.js 或外部 CDN。
-
-修改模板或 Vue 逻辑后在 `frontend/` 执行 `npm ci`、`npm run build` 和 `npm run check`，连同生成的 `internal/panel/static/panel.js` 一起提交。构建 FPK 前重新编译 Go 管理器。可在已安装 Chromium 与 playwright-core 的开发机上从仓库根目录执行 `node tests/lxc_panel.cjs`，使用拦截的模拟请求验证表单、响应和安装状态。
+[文档索引](docs/README.md) · [版本记录](CHANGELOG.md) · [架构与数据目录](docs/architecture.zh-CN.md) · [开发与 API](docs/development.zh-CN.md) · [权限与安全](SECURITY.md) · [生产验收清单](docs/production-acceptance.zh-CN.md)
