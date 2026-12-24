@@ -9,6 +9,8 @@ import (
 	"testing"
 )
 
+const originalNetwork = "config interface 'lan'\n    option device 'eth0'\n    option proto 'dhcp'\n"
+
 func setupEdit(t *testing.T) (string, string, lxcroot.Settings) {
 	t.Helper()
 	dir := t.TempDir()
@@ -18,7 +20,7 @@ func setupEdit(t *testing.T) (string, string, lxcroot.Settings) {
 		t.Fatal(e)
 	}
 	for _, name := range []string{"rootfs/etc/config/network", "rootfs/etc/fnos-router-network"} {
-		if err := writeGuestFile(dir, name, []byte("original")); err != nil {
+		if err := writeGuestFile(dir, name, []byte(originalNetwork)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -100,7 +102,7 @@ func TestConfigureResourcesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "rootfs/etc/config/network"))
-	if string(b) != "original" {
+	if string(b) != originalNetwork {
 		t.Error("overwrote network")
 	}
 }
@@ -144,5 +146,115 @@ func TestConfigureRollbackOnMidCommitFailure(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestDNSPreservesCustomLANAndImport(t *testing.T) {
+	dir, id, edit := setupEdit(t)
+	raw, _ := os.ReadFile(filepath.Join(dir, "meta.json"))
+	var old lxcroot.InstanceSpec
+	json.Unmarshal(raw, &old)
+	old.AddressMode, old.Address, old.Gateway, old.DNS = edit.AddressMode, edit.Address, edit.Gateway, []string{"9.9.9.9"}
+	raw, _ = json.Marshal(old)
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	edit.Revision = configRevision(raw)
+	edit.Bridge = old.Bridge
+	edit.MemoryMiB, edit.VCPUs = old.MemoryMiB, old.VCPUs
+	if err := writeGuestFile(dir, "config", []byte("custom host config")); err != nil {
+		t.Fatal(err)
+	}
+	const head = "# site-specific\nconfig device\n option type '8021q'\n option vid '40'\nconfig interface \"lan\" # managed\n option device 'br-lan.40'\n option proto static\n option ipaddr '192.168.3.2'\n option netmask '255.255.255.0'\n option gateway '192.168.3.1'\n option metric '7'\n"
+	const tail = "config interface 'wan'\n option proto 'dhcp'\n list dns '8.8.4.4'\nconfig route\n option target '10.0.0.0/8'\n option gateway '192.168.3.8'\n"
+	for _, name := range lanFiles {
+		b := []byte("# " + name + "\n" + head + " option dns '9.9.9.9' # resolver\n" + tail)
+		if err := writeGuestFile(dir, "rootfs/"+name, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeGuestFile(dir, "rootfs/etc/config/dhcp", []byte("custom policy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := configureAt(dir, id, edit, func() bool { return true }, func(lxcroot.InstanceSpec) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range lanFiles {
+		b, _ := readGuestFile(dir, "rootfs/"+name, 16384)
+		want := "# " + name + "\n" + head + "    # resolver\n    list dns '1.1.1.1'\n" + tail
+		if string(b) != want {
+			t.Fatalf("custom data changed in %s: %s", name, b)
+		}
+	}
+	if b, _ := readGuestFile(dir, "config", 1024); string(b) != "custom host config" {
+		t.Fatal("DNS change rewrote host config")
+	}
+	old.DNS = edit.DNS
+	next := old
+	next.Address = "192.168.3.4/24"
+	if err := updateImportedLAN(filepath.Join(dir, "rootfs"), old, next); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := readGuestFile(dir, "rootfs/etc/config/network", 16384)
+	for _, s := range []string{"br-lan.40", "192.168.3.4", "1.1.1.1", tail} {
+		if !bytes.Contains(b, []byte(s)) {
+			t.Fatalf("import lost %q", s)
+		}
+	}
+	if b, _ := readGuestFile(dir, "rootfs/etc/config/dhcp", 16384); string(b) != "custom policy" {
+		t.Fatal("DHCP changed")
+	}
+}
+
+func TestAmbiguousLANFailsBeforeCommit(t *testing.T) {
+	for _, bad := range []string{"", originalNetwork + originalNetwork, originalNetwork + "option proto static\n", originalNetwork + "list ipaddr '10.0.0.1'\n", "config interface 'lan\n", originalNetwork + "option x 'unfinished"} {
+		dir, id, edit := setupEdit(t)
+		if err := writeGuestFile(dir, "rootfs/etc/config/network", []byte(bad)); err != nil {
+			t.Fatal(err)
+		}
+		if err := configureAt(dir, id, edit, func() bool { return true }, func(lxcroot.InstanceSpec) error { return nil }); err == nil {
+			t.Fatalf("unsafe edit: %q", bad)
+		}
+		seed, _ := readGuestFile(dir, "rootfs/etc/fnos-router-network", 16384)
+		raw, _ := readGuestFile(dir, "meta.json", 8192)
+		if string(seed) != originalNetwork || configRevision(raw) != edit.Revision || configurationComplete(dir) != nil {
+			t.Fatal("partial edit")
+		}
+	}
+}
+
+func TestLegacyHookMigrationAndFirstBoot(t *testing.T) {
+	dir := t.TempDir()
+	const path = "rootfs/etc/fnos-router-boot"
+	const marker = "rootfs/etc/fnos-router-first-boot"
+	legacy := bytes.Replace([]byte(guestBoot), []byte("[ -f /etc/fnos-router-first-boot ] && rm /etc/fnos-router-first-boot"), []byte("[ -f /etc/fnos-router-network ]"), 1)
+	if err := writeGuestScript(dir, path, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareGuestBoot(dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := readGuestFile(dir, path, 8192); string(b) != guestBoot {
+		t.Fatal("legacy boot hook still active")
+	}
+	for _, name := range []string{marker, "rootfs/etc/config/network", "rootfs/etc/config/dhcp", "rootfs/etc/fnos-router-network", "rootfs/etc/fnos-router-dhcp"} {
+		if err := writeGuestFile(dir, name, []byte("pending\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := prepareGuestBoot(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, marker)); err != nil {
+		t.Fatal("lost first boot")
+	}
+	if err := writeGuestFile(dir, "rootfs/etc/config/dhcp", []byte("custom")); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareGuestBoot(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, marker)); !os.IsNotExist(err) {
+		t.Fatal("would overwrite custom DHCP")
 	}
 }

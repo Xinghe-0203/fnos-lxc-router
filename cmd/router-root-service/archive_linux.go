@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"fnos-router/internal/guest"
 	"fnos-router/internal/lxcroot"
 )
 
@@ -103,11 +102,37 @@ func digestFile(path string) (string, int64, error) {
 // manager account. The archive keeps the container layout, so it can be
 // restored or imported on another host without extra metadata.
 func writeArchive(ctx context.Context, id, dir string, gid int) (lxcroot.Archive, error) {
+	return writeArchiveAt(ctx, lxcStore, id, dir, gid, func() bool { return lxcState(ctx, id) == "stopped" })
+}
+
+func checkStoppedTree(dir string, stopped func() bool) error {
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return errors.New("无法核实实例目录")
+	}
+	if err := configurationComplete(dir); err != nil {
+		return err
+	}
+	if !stopped() {
+		return errors.New("无法确认容器已关机，已取消维护")
+	}
+	return nil
+}
+
+func writeArchiveAt(ctx context.Context, store, id, dir string, gid int, stopped func() bool) (lxcroot.Archive, error) {
 	if !lxcID.MatchString(id) {
 		return lxcroot.Archive{}, errors.New("实例标识无效")
 	}
-	if state := lxcState(ctx, id); state != "stopped" {
-		return lxcroot.Archive{}, errors.New("请先停止容器再导出或快照")
+	source := filepath.Join(store, id)
+	if err := checkStoppedTree(source, stopped); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	if err := verifyExtractedRootFS(filepath.Join(source, "rootfs")); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	raw, err := readGuestFile(source, "meta.json", 8192)
+	var spec lxcroot.InstanceSpec
+	if err != nil || json.Unmarshal(raw, &spec) != nil || spec.ID != id {
+		return lxcroot.Archive{}, errors.New("备份前无法核实实例配置")
 	}
 	tar := toolPath("tar")
 	if tar == "" {
@@ -124,7 +149,14 @@ func writeArchive(ctx context.Context, id, dir string, gid int) (lxcroot.Archive
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	sum, size, err := compressArchive(ctx, tar, lxcStore, id, f)
+	sum, size, err := compressArchive(ctx, tar, store, id, f)
+	// Read the actual compressed stream through the restore validator before
+	// publishing either kind of backup. Free space is checked on restore.
+	if err == nil {
+		if _, err = f.Seek(0, 0); err == nil {
+			err = validateArchive(ctx, f, 1<<62)
+		}
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return lxcroot.Archive{}, err
@@ -133,6 +165,12 @@ func writeArchive(ctx context.Context, id, dir string, gid int) (lxcroot.Archive
 		return lxcroot.Archive{}, errors.New("无法完成归档写入")
 	}
 	if err := protectArchiveFile(tmp, gid); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	if err := checkStoppedTree(source, stopped); err != nil {
+		return lxcroot.Archive{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return lxcroot.Archive{}, err
 	}
 	// A second export in the same second must never overwrite a prior backup.
@@ -287,6 +325,8 @@ func validateArchive(ctx context.Context, f *os.File, budget int64) error {
 			if h.Typeflag != tar.TypeDir {
 				return errors.New("归档目录类型异常")
 			}
+		case rel == ".configure" || strings.HasPrefix(rel, ".configure/"):
+			return errors.New("归档包含未完成的配置事务 .configure，拒绝恢复")
 		case rel == "meta.json":
 			if hasMeta || h.Typeflag != tar.TypeReg || h.Size > 8192 {
 				return errors.New("归档实例记录无效")
@@ -415,6 +455,7 @@ func importContainer(ctx context.Context, path string, opts lxcroot.ImportOption
 	if err != nil {
 		return lxcroot.InstanceSpec{}, err
 	}
+	old := spec
 	spec.ID = "router-" + randomSuffix()
 	if opts.Name != "" {
 		spec.Name = opts.Name
@@ -458,19 +499,8 @@ func importContainer(ctx context.Context, path string, opts lxcroot.ImportOption
 	if err := verifyExtractedRootFS(root); err != nil {
 		return lxcroot.InstanceSpec{}, err
 	}
-	network, dhcp, err := guest.InitialLAN(net)
-	if err != nil {
+	if err := updateImportedLAN(root, old, spec); err != nil {
 		return lxcroot.InstanceSpec{}, err
-	}
-	for name, body := range map[string]string{
-		"etc/config/network":      network,
-		"etc/config/dhcp":         dhcp,
-		"etc/fnos-router-network": network,
-		"etc/fnos-router-dhcp":    dhcp,
-	} {
-		if err := writeGuestFile(root, name, []byte(body)); err != nil {
-			return lxcroot.InstanceSpec{}, err
-		}
 	}
 	if _, err := os.Lstat(filepath.Join(root, "etc", "init.d", "rcS")); errors.Is(err, os.ErrNotExist) {
 		if err := writeGuestScript(root, "etc/init.d/rcS", []byte(guestRCS)); err != nil {
@@ -494,17 +524,22 @@ func importContainer(ctx context.Context, path string, opts lxcroot.ImportOption
 
 // restoreSnapshot replaces a stopped container with one of its snapshots.
 func restoreSnapshot(ctx context.Context, id, name string) error {
+	return restoreSnapshotAt(ctx, lxcStore, snapshotDir, id, name, func() bool { return lxcState(ctx, id) == "stopped" })
+}
+
+func restoreSnapshotAt(ctx context.Context, store, snapshots, id, name string, stopped func() bool) error {
 	if !lxcID.MatchString(id) || !archiveName.MatchString(name) || !strings.HasPrefix(name, id+"-") {
 		return errors.New("快照名称无效")
 	}
-	if state := lxcState(ctx, id); state != "stopped" {
-		return errors.New("请先停止容器再恢复快照")
+	target := filepath.Join(store, id)
+	if err := checkStoppedTree(target, stopped); err != nil {
+		return err
 	}
-	path := filepath.Join(snapshotDir, name)
+	path := filepath.Join(snapshots, name)
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return errors.New("快照不存在")
 	}
-	tmp, err := os.MkdirTemp(lxcStore, ".restore-")
+	tmp, err := os.MkdirTemp(store, ".restore-")
 	if err != nil {
 		return errors.New("无法创建恢复目录")
 	}
@@ -519,7 +554,13 @@ func restoreSnapshot(ctx context.Context, id, name string) error {
 	if err := verifyExtractedRootFS(filepath.Join(dir, "rootfs")); err != nil {
 		return err
 	}
-	return replaceStoppedContainer(filepath.Join(lxcStore, id), dir)
+	if err := checkStoppedTree(target, stopped); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return replaceStoppedContainer(target, dir)
 }
 
 func replaceStoppedContainer(target, dir string) error {

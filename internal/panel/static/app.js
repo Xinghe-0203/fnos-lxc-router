@@ -783,7 +783,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.1.3 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.4 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1620,7 +1620,7 @@ async function reloadAfterWrite() {
 async function runContainer(row, action) {
   const c = row.config
   if (ui.pending.value.some(op => op.target === c.id)) return
-  const labels = {start:'启动并等待网络就绪',stop:'停止容器',export:'生成备份',snapshot:'创建快照',
+  const labels = {start:'启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
     'confirm-remove':'删除容器',restore:'读取快照',diagnose:'检查网络',remove:'删除容器'}
   const finish = ui.begin(labels[action] + ' · ' + (c.name || c.id), c.id)
   notice('')

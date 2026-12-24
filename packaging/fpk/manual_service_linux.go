@@ -113,7 +113,7 @@ func transition(c call, s record, h operations) error {
 	switch c.action {
 	case "stop", "restart", "seal-upgrade", "retire":
 		if err := h.containers(); err != nil {
-			return refused
+			return err
 		}
 		if _, err := h.manager("stop"); err != nil {
 			return refused

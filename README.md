@@ -6,7 +6,7 @@
 
 上图是 1.0.0 面板，使用模拟数据演示多实例布局。[查看版本变化与升级步骤](CHANGELOG.md) · [手机迁移页示例](docs/images/v1-migration-mobile.png)
 
-> **1.1.3 手动管理员包 · 未签名构建供本地验证**
+> **1.1.4 手动管理员包 · 未签名构建供本地验证**
 >
 > 这是一个需要 root 权限、仅供自己在 fnOS 上手动安装的本地包，**不是正式发行包**。它不提供发行签名、iStoreOS/OpenClash 发布者签名的独立核验或生产验收结论；首次使用请在隔离网段验证，不要把家庭设备的网关或 DNS 直接指向计划地址。标准包仍是只读预览，两者应用 ID 相同，不能并装，也不能互相覆盖升级。
 
@@ -17,7 +17,7 @@
 ## 1.1.0 容器设置与操作反馈
 
 - 在「实例与网络」停止容器，等待显示「已关机」，再选「编辑配置」。可以修改名称、网桥、IPv4、网关、DNS、内存上限及 CPU 配额。保存后仍保持关机。请核对地址，再手动启动。
-- 修改地址方式、IP、网关或 DNS 会重写来宾的 `/etc/config/network` 和 `/etc/fnos-router-network`，请先备份自定义配置。单独调整配额会保留来宾网络文件。CPU 配额为 1–8 核的时间额度，内存为 128–8192 MiB。
+- 修改地址方式、IP、网关或 DNS 只更新来宾网络和启动副本中唯一的 `lan` 接口对应字段。无法安全解析时拒绝保存。请先独立备份。CPU 配额为 1–8 核的时间额度，内存为 128–8192 MiB。
 - 正在处理的操作会显示已等待时间。点工具栏「操作记录」可查看当前会话最近 20 条结果。若提示结果未确认，请先刷新，避免重复提交。
 - 插件状态从来宾软件包数据库读取。「OpenClash 已安装」只确认插件存在。实例卡片另列配置开关和 Meta 内核文件状态，实际进程和订阅请在 LuCI 中核实。
 
@@ -75,7 +75,7 @@
 | 真实 OVS 读取 | 由 root 助手执行固定只读查询，面板显示网桥状态、MAC、地址，以及各端口的 `ofport` 与链路状态；内部端口 `operState=unknown` 时结合 `adminUp` 与载波判断 |
 | LXC 容器生命周期 | 在面板创建、列出、启动、停止、编辑、删除、诊断 LXC 容器；创建时生成独立 MAC 与静态/DHCP 网络配置，启动时由钩子把 veth 接入所选 OVS 网桥，停止时移除端口 |
 | iStoreOS 整盘镜像转 rootfs | 直接使用官方 iStoreOS 25.12.6 x86-64 整盘镜像：校验大小与 SHA-256，定位 squashfs 根分区并解压为容器 rootfs 缓存；后续创建直接复用 |
-| 来宾引导与网络修复 | 自动补齐官方 rootfs 缺失的 `rcS`/ubus 引导，修正 ubus socket 路径与 procd umask，并在 iStoreOS 首启覆盖配置后强制套用规划的网络配置 |
+| 来宾引导与网络修复 | 自动补齐官方 rootfs 缺失的 `rcS`/ubus 引导，修正 ubus socket 路径与 procd umask，只在符合条件的首次引导中恢复初始化网络配置 |
 | 安装 OpenClash | 把已校验的 IPK/APK 送入容器，由来宾自己的 `opkg`/`apk` 安装并回读确认；核心、订阅与分流规则在来宾 LuCI 内配置 |
 | 存储与资源 | 查看实例和归档所在磁盘容量，按目录提示空间不足。新建及导入容器时配置 cgroup v2 内存上限和 CPU 时间配额 |
 | 备份与迁移 | 导出/快照/恢复/删除容器归档；导入备份为新容器（新 ID、新 MAC，可覆盖名称/网桥/地址），支持可选 SHA-256 校验与地址冲突拦截 |
@@ -95,9 +95,9 @@
 
 ### 安装手动管理员包
 
-1. 构建或取得 `packaging/fpk/dist/fnos-router-1.1.3-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
+1. 构建或取得 `packaging/fpk/dist/fnos-router-1.1.4-x86-manual-unsigned.fpk`（未签名本地包，见[开发与构建](#开发与构建)）。
 2. 以飞牛管理员身份进入「应用中心 → 手动安装 → 从电脑上传」，选择该 `.fpk`。
-3. 安装向导要求确认词 **`LOCAL-ROOT-1.1.3`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
+3. 安装向导要求确认词 **`LOCAL-ROOT-1.1.4`**。确认词是操作提示，不是认证密钥；输入后应用才会安装 root 助手。
 4. 从飞牛管理员桌面打开「飞牛旁路由」。应用只通过统一网关校验管理员身份，不需要输入管理密钥。
 5. 停止、升级或卸载前，控制器会先停止本应用创建的全部 LXC 容器并核对已停止；升级或卸载前请先自行导出备份。
 
@@ -128,7 +128,7 @@ router-root-service（root）
 - **容器不放在应用数据目录。** 飞牛卸载应用可能清除 `/var/lib/<应用名>`，因此容器存储放在 `/var/lib/fnos-router-lxc/instances`，卸载应用不会清除容器；归档目录由 root 持有，管理器可列出和下载文件，删除通过 root 服务执行固定动作。
 - **root 服务不接收任意命令。** 网页和包账户只能请求固定的动作枚举，root 服务自行决定可执行程序与路径。
 - **iStoreOS 不是容器原生 rootfs。** 官方只发布 Legacy BIOS 整盘镜像；本包在创建容器时把 squashfs 根分区解压为 rootfs 并缓存。转换后的 rootfs 没有 overlay 分区，**不能用 sysupgrade 升级**；升级请重新下载新镜像再创建容器。
-- **来宾首启会覆盖网络配置。** iStoreOS 首次启动会用 `br-lan` + DHCP 重写 `/etc/config/network`；引导脚本在启动完成后重新套用规划配置，确保容器使用指定静态地址。
+- **来宾网络保护。** 只有新实例首次引导且启动前的网络和 DHCP 配置与初始副本一致时，才会在启动脚本末尾重新应用副本。已有实例通过面板启动时会迁移原版引导脚本，自定义脚本须先人工核对。
 
 ## 备份与迁移
 
@@ -190,7 +190,7 @@ FNPACK=/path/to/fnpack-1.3.4 \
   bash packaging/fpk/build-manual.sh packaging/fpk/.work/router-manager --build-unsigned
 ```
 
-构建产物为 `packaging/fpk/dist/fnos-router-1.1.3-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
+构建产物为 `packaging/fpk/dist/fnos-router-1.1.4-x86-manual-unsigned.fpk`（已被 `.gitignore` 忽略，不进入仓库）及同目录 `.sha256` 摘要文件。正式签名前交接使用 `--prepare-signer` 在临时目录生成 `fnos-router-manual-signer-input.*.tar`，以脚本打印的路径为准，并用 `packaging/fpk/compare_manual.py` 核对；本地调试包只能用 `--local-unsigned` 模式对照。
 
 0.1.8 手动管理员包实测环境：fnOS x86-64、内核 `6.18.18.c1274-trim`、iStoreOS 25.12.6、OpenClash v0.48.002。实测仅说明该包在该机可用，不代表生产验收或签名放行。
 

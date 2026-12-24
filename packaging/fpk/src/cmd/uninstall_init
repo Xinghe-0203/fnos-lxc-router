@@ -6,7 +6,7 @@ if [[ ${TRIM_APP_STATUS:-} == UPGRADE ]]; then
     [[ ${wizard_confirm_backup:-} == BACKUP ]] || action=reject-upgrade
 elif [[ ${TRIM_APP_STATUS:-} != UNINSTALL ]]; then
     action=reject-operation
-elif [[ ${wizard_confirm_remove_1_1_3:-} != REMOVE-1.1.3 ]]; then
+elif [[ ${wizard_confirm_remove_1_1_4:-} != REMOVE-1.1.4 ]]; then
     action=reject-uninstall
 fi
 exec "$(dirname -- "$0")/main" "$action"
