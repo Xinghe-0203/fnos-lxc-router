@@ -191,6 +191,12 @@ PY
 
 ## 4. 接口速查
 
+手动管理员包 1.1.6 的 `POST /api/v1/instances/{id}/diagnose` 沿用原有操作。运行中的 LXC 可额外返回 `guest`。布尔值 `forwarding`、`defaultRoute`、`redirects`、`dnsListening` 对应 IPv4 转发、主表默认路由、ICMP 重定向和 IPv4 UDP 53 监听。`openClash` 取值为 `running`、`stopped`、`disabled`、`absent` 或 `unknown`。`mode` 为 `tun`、`standard` 或 `unknown`。`tunDevice`、`tunInterface`、`tunRoute` 分别对应字符设备、utun 接口及匹配的 IPv4 路由。检查不可用时省略 `guest`，请同时读取 `problems`。这些值不参与权限、启动或恢复决策。
+
+只有来宾实际持有规划的静态 IPv4 时，才返回顶层字段 `lanIPv4`。DNS 监听检查匹配这个地址或通配地址。未指定静态地址时检查 eth0 的主 IPv4，排除只绑定回环地址或其他网桥的套接字。
+
+诊断在单次 `lxc-attach` 内执行固定的只读脚本，结果只接受约定枚举，不会回传原始配置、节点或日志。不会在自动刷新时运行或发起外网站点测试。
+
 以下路径相对 `/api/v1`。飞牛入口再加 `/app/fnos-router` 前缀。飞牛打包应用仅依赖平台注入的管理员身份，不需要 `Authorization` 请求头；本地独立运行时所有 API 需要单个 `Authorization: Bearer <开发密钥>`。网关的管理员身份由平台注入，不由浏览器脚本自行添加。访问边界见[架构说明](architecture.zh-CN.md)。JSON 参数提交一个对象，不加未知字段。二进制上传直接发送文件内容，不是 multipart。
 
 | 方法和路径 | 作用与限制 |

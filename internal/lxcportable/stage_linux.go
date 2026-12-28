@@ -13,11 +13,12 @@ import (
 	"unsafe"
 
 	"fnos-router/internal/lxcattrs"
+	"fnos-router/internal/lxcsync"
 )
 
 // The caller holds one exclusive native-LXC lease and supplies a private,
-// fresh staging root. Keep only ancestor FDs open. No archive path or link
-// target is ever interpreted as a path relative to the host root.
+// fresh staging root. Retain only ancestors and one bounded sync batch.
+// Never resolve an archive path or link relative to the host root.
 type frame struct {
 	dir *os.File
 	h   *tar.Header
@@ -28,6 +29,7 @@ type stageWriter struct {
 	stack   []frame
 	mount   uint64
 	files   map[string]stagePin
+	pending lxcsync.Batch
 }
 
 func populate(ctx context.Context, root string, f *os.File, m Manifest, mapping Mapping) error {
@@ -71,6 +73,7 @@ func populate(ctx context.Context, root string, f *os.File, m Manifest, mapping 
 }
 
 func (w *stageWriter) close() {
+	w.pending.Discard()
 	for _, frame := range w.stack {
 		if frame.dir != w.root {
 			frame.dir.Close()
@@ -126,20 +129,26 @@ func (w *stageWriter) metadata(f, dir *os.File, leaf string, h *tar.Header) erro
 	if mtime(dir, leaf, h) != nil {
 		return ErrStage
 	}
-	if f != nil && f.Sync() != nil {
-		return ErrStage
-	}
 	return nil
 }
 
-func (w *stageWriter) pop() error {
+func (w *stageWriter) pop(ctx context.Context) error {
 	top := w.stack[len(w.stack)-1]
 	w.stack = w.stack[:len(w.stack)-1]
-	err := w.metadata(top.dir, top.dir, ".", top.h)
-	if top.dir != w.root && top.dir.Close() != nil {
-		return ErrStage
+	if err := w.metadata(top.dir, top.dir, ".", top.h); err != nil {
+		if top.dir != w.root {
+			top.dir.Close()
+		}
+		return err
 	}
-	return err
+	if top.dir == w.root {
+		if w.pending.Flush(ctx) != nil || w.root.Sync() != nil {
+			return fail(ctx, ErrStage)
+		}
+	} else if w.pending.Queue(ctx, top.dir) != nil {
+		return fail(ctx, ErrStage)
+	}
+	return nil
 }
 
 func (w *stageWriter) finish(ctx context.Context) error {
@@ -147,7 +156,7 @@ func (w *stageWriter) finish(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := w.pop(); err != nil {
+		if err := w.pop(ctx); err != nil {
 			return err
 		}
 	}
@@ -167,7 +176,7 @@ func (w *stageWriter) put(ctx context.Context, h *tar.Header, src io.Reader, can
 	}
 	parent, leaf := path.Dir(h.Name), path.Base(h.Name)
 	for len(w.stack) > 0 && w.stack[len(w.stack)-1].h.Name != parent {
-		if err := w.pop(); err != nil {
+		if err := w.pop(ctx); err != nil {
 			return err
 		}
 	}
@@ -213,7 +222,11 @@ func (w *stageWriter) put(ctx context.Context, h *tar.Header, src io.Reader, can
 				w.files[strings.Clone(h.Name)] = pinRegular(st)
 			}
 		}
-		if file.Close() != nil || err != nil {
+		if err != nil || h.Size > 0 && startWriteback(file) != nil {
+			file.Close()
+			return fail(ctx, ErrStage)
+		}
+		if w.pending.Queue(ctx, file) != nil {
 			return fail(ctx, ErrStage)
 		}
 	default:

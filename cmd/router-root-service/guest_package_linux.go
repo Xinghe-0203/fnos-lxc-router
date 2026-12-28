@@ -59,7 +59,7 @@ func installGuestPackage(ctx context.Context, id string, pkg *lxcroot.PackageSpe
 	if attach == "" {
 		return lxcroot.InstallResult{}, errors.New("系统缺少 lxc-attach")
 	}
-	manager, err := runFixed(ctx, attach, "-P", lxcStore, "-n", id, "--", "sh", "-c", "command -v apk || command -v opkg")
+	manager, err := runFixed(ctx, attach, "-P", lxcStore, "-n", id, "--clear-env", "--", "/bin/sh", "-c", "command -v apk || command -v opkg")
 	if err != nil {
 		return lxcroot.InstallResult{}, errors.New("无法检测来宾包管理器")
 	}
@@ -73,7 +73,9 @@ func installGuestPackage(ctx context.Context, id string, pkg *lxcroot.PackageSpe
 	default:
 		return lxcroot.InstallResult{}, errors.New("来宾包管理器与所选软件包格式不匹配（来宾使用 " + filepath.Base(manager) + "）")
 	}
-	output, err := runFixed(ctx, attach, "-P", lxcStore, "-n", id, "--", "sh", "-c", command)
+	// OpenClash uses UTF-8 literals in Ruby snippets run by its init scripts.
+	// The host helper uses LC_ALL=C for parsing host output only.
+	output, err := runFixed(ctx, attach, "-P", lxcStore, "-n", id, "--clear-env", "--", "/bin/sh", "-c", "export LC_ALL=C.UTF-8; "+command)
 	if err != nil {
 		return lxcroot.InstallResult{Manager: filepath.Base(manager), Output: tailText(output, 600)},
 			errors.New("来宾安装失败：" + tailText(output, 200))

@@ -16,6 +16,7 @@ import (
 
 	"fnos-router/internal/lxcattrs"
 	"fnos-router/internal/lxclinks"
+	"fnos-router/internal/lxcsync"
 )
 
 const (
@@ -84,6 +85,8 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 	var disk *os.File
 	var aliases lxclinks.Tracker
 	var attrs lxcattrs.Budget
+	var pending lxcsync.Batch
+	defer pending.Discard()
 	var visit func(string, string, int) error
 	visit = func(path, rel string, depth int) error {
 		if ctx.Err() != nil {
@@ -117,7 +120,11 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 			if err != nil {
 				return ErrOwnership
 			}
-			defer d.Close()
+			defer func() {
+				if d != nil {
+					d.Close()
+				}
+			}()
 			if rel == "." {
 				disk = d
 			}
@@ -150,8 +157,21 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 				return ErrChanged
 			}
 			after, err := os.Lstat(path)
-			if err != nil || !unchanged(f, after) || (persist && d.Sync() != nil) {
+			if err != nil || !unchanged(f, after) {
 				return ErrChanged
+			}
+			if persist {
+				if rel == "." {
+					if pending.Flush(ctx) != nil || d.Sync() != nil {
+						return ErrChanged
+					}
+				} else {
+					dir := d
+					d = nil // The batch now owns this completed directory.
+					if pending.Queue(ctx, dir) != nil {
+						return ErrChanged
+					}
+				}
 			}
 			return nil
 		case f.Mode()&os.ModeSymlink != 0:
@@ -196,11 +216,16 @@ func (c *Client) scan(ctx context.Context, root string, m Mapping, original *sea
 				item.UserAttrs = record
 				content := sha256.New()
 				got, err := io.CopyBuffer(content, io.LimitReader(contextInput{ctx, input}, n+1), buf)
-				if err == nil && persist {
-					err = input.Sync()
-				}
-				input.Close()
 				if err != nil || got != n {
+					input.Close()
+					return ErrOwnership
+				}
+				if persist {
+					err = pending.Queue(ctx, input)
+				} else {
+					err = input.Close()
+				}
+				if err != nil {
 					return ErrOwnership
 				}
 				copy(item.Content[:], content.Sum(nil))

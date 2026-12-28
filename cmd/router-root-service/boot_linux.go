@@ -12,6 +12,7 @@ import (
 const (
 	oldBoot   = "351742bbb61785e69c6b4f6bb898eafe1f1ca13d54d72abb33da334a7495d64f"
 	boot114   = "14fcf027291846ea81ee9aa1f72d33d65e6ec83530d1926fec21a35b2f3c5864"
+	boot115   = "ddd9eeeebf6ff7b5532bd07e39683da6e188e3dfa09ada6dc77516cd2993bf6a"
 	oldRCS    = "428bd8100a9246f6ff160b35b6342bb72e41cb549c2fe9bbb23ed314e36d1546"
 	firstBoot = "fnos-router-first-boot"
 )
@@ -25,7 +26,7 @@ func recognizedBoot(dir string) (string, error) {
 		return "", nil
 	}
 	sum := configRevision(raw)
-	if sum != oldBoot && sum != boot114 {
+	if sum != oldBoot && sum != boot114 && sum != boot115 {
 		return "", errors.New("来宾引导脚本已自定义，请核对网络回写逻辑，未覆盖原脚本")
 	}
 	return sum, nil

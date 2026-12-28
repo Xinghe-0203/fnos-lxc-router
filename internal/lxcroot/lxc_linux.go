@@ -105,23 +105,39 @@ type InstanceView struct {
 	PID              int          `json:"pid,omitempty"`
 }
 
+// GuestNetwork reports observations from a single user-requested diagnostic.
+// These observations cannot authorize operations or certify Internet access.
+type GuestNetwork struct {
+	Forwarding   bool   `json:"forwarding"`
+	DefaultRoute bool   `json:"defaultRoute"`
+	Redirects    bool   `json:"redirects"`
+	DNSListening bool   `json:"dnsListening"`
+	OpenClash    string `json:"openClash"`
+	Mode         string `json:"mode"`
+	TunDevice    bool   `json:"tunDevice"`
+	TunInterface bool   `json:"tunInterface"`
+	TunRoute     bool   `json:"tunRoute"`
+}
+
 // Diagnose is a bounded, read-only explanation of why a managed container is
 // not reachable. It never changes host or guest state.
 type Diagnose struct {
-	BootError   string   `json:"bootError,omitempty"`
-	ID          string   `json:"id"`
-	State       string   `json:"state"`
-	PID         int      `json:"pid,omitempty"`
-	Bridge      string   `json:"bridge,omitempty"`
-	Veth        string   `json:"veth,omitempty"`
-	VethState   string   `json:"vethState,omitempty"`
-	OVSPort     int      `json:"ovsPort"`
-	OVSLink     string   `json:"ovsLink,omitempty"`
-	Addresses   []string `json:"addresses,omitempty"`
-	Gateway     string   `json:"gateway,omitempty"`
-	HostToGuest string   `json:"hostToGuest,omitempty"`
-	GuestToGW   string   `json:"guestToGateway,omitempty"`
-	Problems    []string `json:"problems"`
+	Guest       *GuestNetwork `json:"guest,omitempty"`
+	LANIPv4     string        `json:"lanIPv4,omitempty"`
+	BootError   string        `json:"bootError,omitempty"`
+	ID          string        `json:"id"`
+	State       string        `json:"state"`
+	PID         int           `json:"pid,omitempty"`
+	Bridge      string        `json:"bridge,omitempty"`
+	Veth        string        `json:"veth,omitempty"`
+	VethState   string        `json:"vethState,omitempty"`
+	OVSPort     int           `json:"ovsPort"`
+	OVSLink     string        `json:"ovsLink,omitempty"`
+	Addresses   []string      `json:"addresses,omitempty"`
+	Gateway     string        `json:"gateway,omitempty"`
+	HostToGuest string        `json:"hostToGuest,omitempty"`
+	GuestToGW   string        `json:"guestToGateway,omitempty"`
+	Problems    []string      `json:"problems"`
 }
 
 // PortInfo is one OVSDB port of a bridge, read from the local database.

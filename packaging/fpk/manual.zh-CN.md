@@ -12,7 +12,7 @@
 
 在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
 
-启动等待只从宿主侧检查网络和启动记录。手动诊断静态网关或安装插件仍可能调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+启动等待只从宿主侧检查网络和启动记录。点击「网络诊断」或安装插件时仍会调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
 
 ## 应用中心报崩溃时
 
@@ -29,6 +29,20 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 ```
 
 当 `result=recovered` 时，管理器第二次探测已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
+
+### 1.1.6 状态日志
+
+手动管理员包的周期查询使用降权后的独立进程检查运行记录，并从内核读取 Unix 套接字对端身份。只有管理器、网关的访问控制和特权服务都通过核对才返回运行中。启动、关机、升级仍走完整的生命周期流程。
+
+| 日志中的 check | 建议核对 |
+| --- | --- |
+| `manager-probe`、`manager-timeout` | 检查进程能否按应用账户运行，核对 CPU、磁盘等待和超时时间 |
+| `manager-lease`、`manager-lock` | 核实应用数据目录、私有运行记录、停机回执以及是否存在并发维护。保留原始文件 |
+| `manager-identity`、`manager-socket` | 核对程序、启动时间、套接字类型、属主和对端进程 |
+| `gateway-transport`、`gateway-response` | 区分本地连接无响应和访问控制响应不符。无管理员凭据的请求应返回 403 |
+| `service-receipt`、`lifecycle-lock` | 核对特权服务、受管容器和应用中心的维护操作 |
+
+单次探测失败不触发控制器主动停机。出现相同时间的 `APP_CRASH` 时，先对照应用中心事件、管理器与 LXC 进程启动时间、实际网络。旧版的 `manager-probe` 合并了多个失败原因，无法据此精确还原哪一步失败。若管理器仍在且仅客户端断网，请转到[旁路由和 OpenClash 排查](../../docs/openclash-troubleshooting.zh-CN.md)。
 
 ## 安装后谁在做什么
 
@@ -123,7 +137,9 @@ bash packaging/fpk/build-manual.sh "$MANAGER" --prepare-signer
 - `--prepare-signer`：生成权限 0600、规范化的 `fnos-router-manual-signer-input.*.tar`。记录 Git 根树、工具链、交接文件及构建输出中管理器、控制器、观察器的 SHA-256。由审核人在独立可信环境从同一源码重编，对照交接文件及三项程序摘要。只有符合审查记录的交接材料才能交给有权签名的人。私钥不进入仓库或构建目录。
 - 仅在本机构建调试包时使用 `bash packaging/fpk/build-manual.sh "$MANAGER" --build-unsigned`。它固定校验官方 fnpack 1.3.4 Linux amd64，产物为 `packaging/fpk/dist/fnos-router-<版本>-x86-manual-unsigned.fpk` 和独立摘要记录。**不能把 `--nosign` 产物当作正式包分发或发布。**
 
-正式交接按[签名流程](README.md#签名前交接不生成安装包)办理，但必须使用本页的**手动包交接 tar** 和下列专用对照命令。审核时在可信源码树上以普通用户运行，填入此前独立记录的绝对路径和小写十六进制摘要；不能从待检查包自身反推批准值：
+专用对照工具限制 FPK 文件不超过 32 MiB。手动包在外层额外携带控制器与特权服务，解压上限为 32 MiB 加上交接包中已核对摘要的两个程序的实际字节数，最高 80 MiB。标准包的外层上限仍为 32 MiB。
+
+正式交接按[签名流程](README.md#签名前交接不生成安装包)办理，使用本页的**手动包交接 tar** 和下列专用对照命令。审核时在可信源码树上以普通用户运行，填入此前独立记录的绝对路径和小写十六进制摘要。不要从待检查包自身反推批准值。
 
 ```sh
 python3 -IB packaging/fpk/compare_manual.py "$HANDOFF_TAR" "$RETURNED_FPK" \

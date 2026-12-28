@@ -353,7 +353,7 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 			LimitsConfigured: limitsConfigured(filepath.Join(lxcStore, id), spec),
 			Config:           spec, State: state, Connected: state == "running" && link == "up",
 			Veth: vethName(id), OVSPort: port, OVSLink: link,
-			Addresses: lxcAddresses(ctx, id), PID: pid,
+			Addresses: lxcAddresses(ctx, id, spec), PID: pid,
 		})
 	}
 	slices.SortFunc(items, func(a, b lxcroot.InstanceView) int { return strings.Compare(a.Config.ID, b.Config.ID) })
@@ -414,8 +414,15 @@ func parseStatePID(out string) (string, int) {
 	return state, pid
 }
 
-func lxcAddresses(ctx context.Context, id string) []string {
-	out := lxcInfo(ctx, id, "-i")
+func lxcAddresses(ctx context.Context, id string, spec lxcroot.InstanceSpec) []string {
+	planned := ""
+	if spec.AddressMode == "static" {
+		planned = guestIP(spec.Address)
+	}
+	return observedAddresses(lxcInfo(ctx, id, "-i"), planned)
+}
+
+func observedAddresses(out, planned string) []string {
 	if out == "" {
 		return nil
 	}
@@ -429,6 +436,12 @@ func lxcAddresses(ctx context.Context, id string) []string {
 		if net.ParseIP(value) != nil && !slices.Contains(addresses, value) {
 			addresses = append(addresses, value)
 		}
+	}
+	// lxc-info also lists Docker bridges and TUN endpoints. Prioritize
+	// the configured LAN address only when the guest actually owns it.
+	if i := slices.Index(addresses, planned); i > 0 {
+		copy(addresses[1:i+1], addresses[:i])
+		addresses[0] = planned
 	}
 	return addresses
 }
@@ -527,7 +540,7 @@ func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 	d.State, d.PID = lxcStatePID(ctx, id)
 	d.OVSPort, d.OVSLink = ovsPort(ctx, id)
 	d.VethState = vethState(d.Veth)
-	d.Addresses = lxcAddresses(ctx, id)
+	d.Addresses = lxcAddresses(ctx, id, meta)
 	if meta.AddressMode == "static" {
 		d.Gateway = meta.Gateway
 	}
@@ -557,6 +570,7 @@ func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 			return d, nil
 		}
 		ip = planned
+		d.LANIPv4 = planned
 	}
 	if ip == "" {
 		d.Problems = append(d.Problems, "容器内没有 IPv4 地址（来宾网络服务未完成或 DHCP 未应答）")
@@ -564,26 +578,6 @@ func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 		d.HostToGuest = pingSummary(ctx, toolPath("ping"), "-c", "1", "-W", "2", ip)
 		if d.HostToGuest != "ok" {
 			d.Problems = append(d.Problems, "宿主无法 ping 通容器地址 "+ip)
-		}
-	}
-	return d, nil
-}
-
-// An explicit diagnosis also tests the guest's route to its gateway.
-func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
-	d, err := inspectNetwork(ctx, id)
-	if err != nil || d.State != "running" {
-		return d, err
-	}
-	if d.Gateway != "" {
-		attach := toolPath("lxc-attach")
-		if attach == "" {
-			d.GuestToGW = "unavailable"
-		} else {
-			d.GuestToGW = pingSummary(ctx, attach, "-P", lxcStore, "-n", id, "--", "ping", "-c", "1", "-W", "2", d.Gateway)
-			if d.GuestToGW != "ok" {
-				d.Problems = append(d.Problems, "容器内无法 ping 通上游网关 "+d.Gateway)
-			}
 		}
 	}
 	return d, nil

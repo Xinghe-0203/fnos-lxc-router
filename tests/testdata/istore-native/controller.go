@@ -10,9 +10,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	ng "fnos-router/internal/guest"
-	"fnos-router/internal/lxcportable"
 	"fnos-router/internal/lxcseed"
 )
 
@@ -21,15 +21,26 @@ import (
 type labNative struct {
 	c     *Client
 	token [32]byte
+	t     *testing.T
 }
 
 func (n labNative) WithPreparedMapping(ctx context.Context, d string, u, g uint32, pop func(string) error) error {
 	if u != uint32(os.Geteuid()) || g != uint32(os.Getegid()) {
 		return ErrInvalid
 	}
-	return n.c.WithReviewedMapping(ctx, d, shifted.UIDBase, shifted.GIDBase, n.token, pop)
+	start := time.Now()
+	defer func() { n.t.Logf("mapping and seal took %v", time.Since(start)) }()
+	return n.c.WithReviewedMapping(ctx, d, shifted.UIDBase, shifted.GIDBase, n.token, func(root string) error {
+		begin := time.Now()
+		defer func() { n.t.Logf("staging and readback took %v", time.Since(begin)) }()
+		return pop(root)
+	})
 }
-func TestIStoreNativeController(t *testing.T) {
+
+// The external test wires in the portable writer. Importing lxcportable
+// here would pull lxclocal back in through the OpenClash operator.
+func RunIStoreNativeLab(t *testing.T, write func(context.Context, lxcseed.Request, lxcseed.Layout, lxcseed.IStoreReview, io.Reader, string, lxcseed.Native) (lxcseed.Recipe, error)) {
+	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Fatal("root forbidden")
 	}
@@ -57,7 +68,7 @@ func TestIStoreNativeController(t *testing.T) {
 			}
 			req := lxcseed.Request{UIDBase: shifted.UIDBase, GIDBase: shifted.GIDBase, Network: ng.Network{MAC: "02:ab:cd:10:20:30", AddressMode: "dhcp"}}
 			review := lxcseed.IStoreReview{Major: v, SourceKeySHA256: strings.Repeat("a", 64), BuildKeySHA256: strings.Repeat("b", 64), PolicySHA256: strings.Repeat("c", 64)}
-			r, e := lxcportable.LabBridge(ctx, req, p, review, io.NewSectionReader(raw, 0, n), t.TempDir(), labNative{c, token})
+			r, e := write(ctx, req, p, review, io.NewSectionReader(raw, 0, n), t.TempDir(), labNative{c, token, t})
 			must(t, e)
 			want := "9fb81e252fc53a3cf80d7d3e1fc1486dc05054035aea13be57e3c76e776bc59f"
 			if v == 25 {

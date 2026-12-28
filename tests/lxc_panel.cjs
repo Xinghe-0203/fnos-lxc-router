@@ -29,6 +29,8 @@ async function test() {
     }))
     const digest = a => a.version.split('').reverse().join('')
     const filtered = []
+    let tunOnline = false
+    let dnsOnline = true
     let conflict = true, late, latest, loseReply = false
     let releaseDigest
     const oldDigest = new Promise(resolve => { releaseDigest = resolve })
@@ -67,6 +69,13 @@ async function test() {
         return route.fulfill({json:data[path] || {}})
       }
       const body = req.postDataJSON()
+      if (path==='instances/'+id+'/diagnose') {
+        return route.fulfill({json:{state:'running',pid:2108,bridge:'lan0',veth:'fr123456abcd',vethState:'up',hostToGuest:'ok',guestToGateway:'ok',
+          addresses:['172.17.0.1','192.168.1.8'],lanIPv4:'192.168.1.8',gateway:'192.168.1.1',ovsPort:3,ovsLink:'up',
+          problems:tunOnline?[]:['容器缺少 /dev/net/tun，请核对设备。'],
+          guest:{openClash:tunOnline?'running':'disabled',mode:'tun',forwarding:true,defaultRoute:true,
+            redirects:false,dnsListening:dnsOnline,tunInterface:tunOnline,tunRoute:tunOnline,tunDevice:tunOnline}}})
+      }
       const op = req.headers()['x-fnos-operation']
       writes.push({path,body,op})
       if (path==='instances/'+id+'/start') {
@@ -129,6 +138,32 @@ async function test() {
     await page.waitForSelector('.installed:disabled')
     await page.getByText(/已检测到 Meta 内核文件/).waitFor()
     assert.match(await page.locator('.core-status').innerText(), /配置已启用/)
+    await page.setViewportSize({width:390,height:780})
+    await click('网络诊断')
+    await page.waitForSelector('#modal[open]')
+    assert(await page.locator('#modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    const diag=page.locator('#modalBody')
+    assert.match(await diag.innerText(), /缺少 \/dev\/net\/tun/)
+    assert.match(await diag.innerText(), /配置已关闭/)
+    assert(!/记下原设置/.test(await diag.innerText()))
+    await page.locator('#close').click()
+    await page.setViewportSize({width:1320,height:930})
+    tunOnline=true
+    await click('网络诊断')
+    await page.waitForSelector('#modal[open]')
+    const healthy=await diag.innerText()
+    assert.match(healthy, /内核进程运行中/)
+    assert.match(healthy, /局域网 IPv4\s*192\.168\.1\.8/)
+    assert.match(healthy, /其他地址\s*172\.17\.0\.1/)
+    assert.match(healthy, /网关和 DNS 都改为 192\.168\.1\.8/)
+    assert.doesNotMatch(healthy, /改为 172\.17|缺少 \/dev/)
+    await page.locator('#close').click()
+    dnsOnline=false
+    await click('网络诊断')
+    await page.waitForSelector('#modal[open]')
+    assert.match(await diag.innerText(), /未检测到监听/)
+    assert.doesNotMatch(await diag.innerText(), /网关和 DNS 都改为/)
+    await page.locator('#close').click()
     await click('停止')
     await page.waitForSelector('.inline-progress')
     assert(await page.getByRole('button',{name:'停止',exact:true}).isDisabled())
@@ -176,7 +211,7 @@ async function test() {
     await click('操作记录')
     assert.match(await page.locator('#activity').innerText(),/配置已保存/)
     assert.match(await page.locator('#activity').innerText(),/地址已被占用/)
-    console.log('PASS Vue · plugin status, stop feedback, failed edit, static + DHCP, history and layout')
+    console.log('PASS Vue · TUN diagnostics, client gateway, plugin status, stop feedback, failed edit, static + DHCP, history and layout')
 
     row.limitsConfigured=false
     await page.reload()

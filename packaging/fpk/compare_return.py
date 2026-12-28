@@ -20,7 +20,7 @@ HANDOFF = OUTER | {"app/" + name for name in INNER}
 CERT = "META-INF/developer.crt"
 INFO = {"META-INF/checksums.json", "META-INF/signature.json", CERT}
 LIMIT = 32 * 1024 * 1024
-# Only the uncompressed application and signer staging may exceed 32 MiB.
+# The handoff, inner application and manual outer tar have a hard ceiling.
 APP_LIMIT = 80 * 1024 * 1024
 BLOCK = tarfile.BLOCKSIZE
 
@@ -44,9 +44,12 @@ def read_pinned(path, expected, label):
     return data
 
 
-def gunzip(data, *, app=False):
+def gunzip(data, *, app=False, manual_bytes=0):
     # Exactly one bounded gzip stream. No transparent concatenation or other codecs.
-    limit = APP_LIMIT if app else LIMIT
+    # Only the manual profile has two separately pinned executables in
+    # addition to the stock outer payload. Never size from returned headers.
+    require(manual_bytes >= 0 and not (manual_bytes and app), "invalid outer size allowance")
+    limit = APP_LIMIT if app else min(LIMIT + manual_bytes, APP_LIMIT)
     stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
     body = stream.decompress(data, limit + 1)
     require(len(body) <= limit and stream.eof and not stream.unused_data,

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manual_profile as profile
@@ -200,6 +201,23 @@ class ManualReturn(unittest.TestCase):
                     compare_manual.compare(self.handoff, pkg, {**self.pins, label: "0" * 64}, local=local)
         with self.assertRaises(SystemExit):
             gate.compare(self.handoff, self.package(False), self.pins["manager"], self.pins["certificate"])
+
+    def test_outer_bound_counts_only_pinned_manual_binaries(self):
+        extra = sum(len(self.outer[n]) for n in verify.MANUAL_COMMANDS)
+        for local in (True, False):
+            pkg = self.package(local)
+            size = len(gzip.decompress(pkg))
+            with mock.patch.object(gate, "LIMIT", size - extra):
+                # The manual bytes do not change the stock profile's limit.
+                with self.assertRaisesRegex(SystemExit, "gzip size"):
+                    gate.gunzip(pkg)
+                compare_manual.compare(self.handoff, pkg, self.pins, local=local)
+            with mock.patch.object(gate, "LIMIT", size - extra - 1):
+                with self.assertRaisesRegex(SystemExit, "gzip size"):
+                    compare_manual.compare(self.handoff, pkg, self.pins, local=local)
+            with mock.patch.object(gate, "APP_LIMIT", size - 1):
+                with self.assertRaisesRegex(SystemExit, "gzip size"):
+                    gate.gunzip(pkg, manual_bytes=extra)
 
     def test_payload_replacements(self):
         for group, name in ((self.outer, "cmd/main"), (self.outer, "cmd/router-root-service"),

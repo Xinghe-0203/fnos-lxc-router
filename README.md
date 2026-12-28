@@ -2,7 +2,9 @@
 
 **把飞牛 NAS 上的 iStoreOS 或 OpenWrt 容器用作旁路由。** 你可以保留现有主路由，在飞牛桌面创建一台有独立 IP 的旁路由，先让一台测试设备使用它。面板负责镜像、LXC 容器、网络接入和备份。路由规则、DNS 转发和 OpenClash 订阅在容器的 LuCI 管理页配置。
 
-**[下载 1.1.5 安装包](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk)** · [SHA-256 校验文件](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk.sha256) · [GitHub 发行说明](https://github.com/Xinghe-0203/fnos-lxc-router/releases/tag/v1.1.5) · [升级已有安装](docs/upgrade.zh-CN.md)
+**[下载公开版 1.1.5 安装包](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk)** · [SHA-256 校验文件](https://github.com/Xinghe-0203/fnos-lxc-router/releases/download/v1.1.5/fnos-router-1.1.5-x86-manual-unsigned.fpk.sha256) · [GitHub 发行说明](https://github.com/Xinghe-0203/fnos-lxc-router/releases/tag/v1.1.5) · [升级已有安装](docs/upgrade.zh-CN.md)
+
+本分支为 **1.1.6 修复版**，加入[网络诊断与排查指南](docs/openclash-troubleshooting.zh-CN.md)。使用本地构建的 1.1.6 时，请按[对应版本的确认词](docs/upgrade.zh-CN.md)操作。下方公开下载和安装示例使用 1.1.5。
 
 > **安装前请确认**　适用于 x86-64 飞牛 fnOS，清单最低版本为 1.1.3100。此版本是**未签名的手动管理员包**，安装和容器管理需要 root 权限。请先在隔离环境验证，保留原有网关和 NAS 管理通路。若平台要求签名，请保留签名保护。
 
@@ -125,6 +127,8 @@ Get-FileHash .\fnos-router-1.1.5-x86-manual-unsigned.fpk -Algorithm SHA256
 
 **按钮点过了，怎么看结果？** 查看右上角「操作记录」和页面下方的「后台任务」。管理员可在宿主查看 `/var/apps/fnos-router/var/.manager/manager.log`。遇到异常退出时先保留日志与停机记录，参阅[排查顺序](docs/lessons-learned.zh-CN.md)。
 
+**节点能测速，把网关改到容器后却无法上网？** 在 1.1.6 的「实例与网络 → 网络诊断」核对 IPv4 转发、默认路由、DNS 监听和 OpenClash 进程。使用 TUN 模式时，再看设备、接口和路由是否齐全。客户端应使用容器的局域网地址，避开 Docker 网桥和 utun 地址。[查看示例截图与排查步骤](docs/openclash-troubleshooting.zh-CN.md)
+
 **怎么更新 iStoreOS？** 转换后的容器根文件系统没有原整盘镜像的 overlay 分区，不能直接使用 `sysupgrade`。请先备份，再用新镜像创建容器并迁移所需配置。
 
 ## 开发与构建
@@ -143,6 +147,6 @@ FNPACK=/path/to/fnpack-1.3.4 \
   bash packaging/fpk/build-manual.sh packaging/fpk/.work/router-manager --build-unsigned
 ```
 
-构建产物在 `packaging/fpk/dist/`。1.1.5 已在隔离 LXC 上验证快照恢复和回退，测试使用空网络与最小测试 init。真实 iStoreOS 转发、跨机迁移及目标机完整安装升级仍需单独验收。
+构建产物在 `packaging/fpk/dist/`。1.1.6 已在独立 LXC 中验证 TUN 打开、关机、快照恢复和回退，测试使用空网络与最小测试 init。目标机的完整安装升级和跨机迁移仍需单独验收。
 
 [文档索引](docs/README.md) · [版本记录](CHANGELOG.md) · [架构与数据目录](docs/architecture.zh-CN.md) · [开发与 API](docs/development.zh-CN.md) · [权限与安全](SECURITY.md) · [生产验收清单](docs/production-acceptance.zh-CN.md)

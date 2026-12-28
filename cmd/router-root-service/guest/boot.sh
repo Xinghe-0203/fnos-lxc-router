@@ -5,6 +5,18 @@
 # the libubus default path, waits for procd to publish its "service" object and
 # then runs the rc.d boot scripts.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+# LXC autodev provides a fresh tmpfs on each start. Create a guest-only
+# node before procd starts OpenClash. Never bind the NAS device, alter an
+# existing node or write a device into the archived filesystem.
+prepare_tun() {
+	[ ! -L /dev ] && [ ! -L /dev/net ] && [ ! -L /dev/net/tun ] || return 1
+	[ ! -e /dev/net/tun ] || { [ -c /dev/net/tun ]; return; }
+	grep -q ' /dev tmpfs ' /proc/mounts || return 1
+	[ -d /dev/net ] || mkdir -m 0755 /dev/net || return 1
+	(umask 077; mknod /dev/net/tun c 10 200) || [ -c /dev/net/tun ]
+}
+prepare_tun 2>/dev/null || echo "boot driver: TUN device unavailable" >> /etc/fnos-boot.log
+
 setsid /bin/sh -c '
 	umask 022
 	i=0

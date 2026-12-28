@@ -223,33 +223,31 @@ func statusLog(stage, result string) {
 }
 
 func (m machine) running(s record) bool {
-	check := func() string {
+	if m.action != "status" {
 		pid, err := m.manager("manager-pid")
-		if err != nil {
-			return "manager-probe"
-		}
-		if pid != s.Peer {
-			return "manager-identity"
+		return err == nil && pid == s.Peer && m.ready(s)
+	}
+	return checkStatus(func() string {
+		if stage := m.probeStatus(s.Peer); stage != "" {
+			return stage
 		}
 		if !m.ready(s) {
 			return "service-receipt"
 		}
 		return ""
-	}
-	if m.action != "status" {
-		return check() == ""
-	}
-	return checkStatus(check, statusLog)
+	}, statusLog)
 }
 
-// Retry one failed manager probe. Never convert a lock failure, wrong
-// identity or missing privileged receipt into a positive status.
+// Retry transient transport and scheduling failures only. Mismatches, stale
+// records and an unexpected gateway authorization response fail immediately.
 func checkStatus(check func() string, report func(string, string)) bool {
 	stage := check()
-	if stage == "manager-probe" {
+	switch stage {
+	case "manager-probe", "manager-timeout", "gateway-transport":
 		time.Sleep(150 * time.Millisecond)
+		previous := stage
 		if stage = check(); stage == "" {
-			report("manager-probe", "recovered")
+			report(previous, "recovered")
 			return true
 		}
 	}
