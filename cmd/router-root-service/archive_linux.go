@@ -581,8 +581,8 @@ func importContainer(ctx context.Context, path string, opts lxcroot.ImportOption
 		return lxcroot.InstanceSpec{}, errors.New("所选 OVS 网桥当前不可见")
 	}
 	if net.AddressMode == "static" {
-		if ip := guestIP(net.Address); ip != "" && addressInUse(spec.Bridge, ip) {
-			return lxcroot.InstanceSpec{}, fmt.Errorf("地址 %s 已被占用，请改用其他地址导入", ip)
+		if err := checkAddressAt(lxcStore, spec.Bridge, guestIP(net.Address), ""); err != nil {
+			return lxcroot.InstanceSpec{}, err
 		}
 	}
 	root := filepath.Join(dir, "rootfs")

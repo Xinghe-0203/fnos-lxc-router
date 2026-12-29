@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"fnos-router/internal/lxcroot"
@@ -118,8 +120,66 @@ func checkManagedNetwork(ctx context.Context, store string, s lxcroot.InstanceSp
 	if err != nil || !slices.Contains(names, s.Bridge) {
 		return errors.New("所选 OVS 网桥当前不可见")
 	}
-	if s.AddressMode == "static" && addressConflictAt(store, s.Bridge, guestIP(s.Address), s.ID) {
-		return errors.New("静态地址已被宿主、网桥上的设备或其他实例占用，请先改址，或改用新地址导入备份")
+	if s.AddressMode == "static" {
+		if err := checkAddressAt(store, s.Bridge, guestIP(s.Address), s.ID); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
+}
+
+// Only run the active check on an explicit start or stopped diagnosis.
+// An empty neighbour cache doesn't mean the address is unused.
+func checkStartNetwork(ctx context.Context, s lxcroot.InstanceSpec) (string, error) {
+	cached := checkManagedNetwork(ctx, lxcStore, s, rootBridges)
+	if cached != nil && !errors.Is(cached, errCachedARP) {
+		return "blocked", cached
+	}
+	if s.AddressMode != "static" {
+		return "dhcp", nil
+	}
+	ip := guestIP(s.Address)
+	if ip == "" || !lxcBridge.MatchString(s.Bridge) {
+		return "blocked", errors.New("无法核实静态地址和网桥")
+	}
+	bin := toolPath("busybox")
+	if bin == "" {
+		if cached != nil {
+			return "cached", cached
+		}
+		return "passive", nil
+	}
+	child, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := runFixed(child, bin, "arping", "-D", "-I", s.Bridge, "-c", "2", "-w", "3", ip)
+	if child.Err() != nil {
+		return "failed", errors.New("地址冲突检测超时或已取消")
+	}
+	return arpProbeResult(s.Bridge, ip, out, err, cached)
+}
+
+// A live reply helps identify the device. Silence must never override a
+// conflicting cache entry. Do not forward raw command output to the panel.
+func arpProbeResult(bridge, ip, out string, runErr, cached error) (string, error) {
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || (fields[1] != "reply" && fields[1] != "request") || fields[2] != "from" || fields[3] != ip {
+			continue
+		}
+		device := "未知设备"
+		if mac, err := net.ParseMAC(strings.Trim(fields[4], "[]")); err == nil && len(mac) == 6 {
+			device = mac.String()
+		}
+		return "responded", fmt.Errorf("网桥 %s 收到 %s 对 %s 的 ARP 应答。请核对地址占用和代理 ARP，或在关机时改用空闲地址", bridge, device, ip)
+	}
+	if cached != nil {
+		return "cached", cached
+	}
+	if runErr == nil {
+		return "no-reply", nil
+	}
+	if out == "arping: applet not found" {
+		return "passive", nil
+	}
+	return "failed", fmt.Errorf("未能在网桥 %s 上完成地址冲突检测，请核对网桥链路和 BusyBox arping", bridge)
 }

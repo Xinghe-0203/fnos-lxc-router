@@ -823,7 +823,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.1.6 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.7 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1662,8 +1662,8 @@ async function reloadAfterWrite() {
 async function runContainer(row, action) {
   const c = row.config
   if (ui.pending.value.some(op => op.target === c.id)) return
-  const labels = {start:'启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
-    'confirm-remove':'删除容器',diagnose:'检查网络',remove:'删除容器'}
+  const labels = {start:'检查地址和配置，启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
+    'confirm-remove':'删除容器',diagnose:row.state === 'stopped' ? '核对启动条件' : '检查网络',remove:'删除容器'}
   const finish = ui.begin(labels[action] + ' · ' + (c.name || c.id), c.id)
   notice('')
   try {
@@ -1730,6 +1730,24 @@ async function submitArchive(c,action,data = {}) {
 async function diagnose(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
   const d = await post('instances/' + c.id + '/diagnose', {})
+  if (d.state === 'stopped' && d.startChecks) {
+    const check = d.startChecks
+    const probe = {dhcp:'启动后向上游申请地址', passive:'已检查本机、其他实例和 ARP 缓存，未主动探测',
+      'no-reply':'未收到 ARP 应答', responded:'收到 ARP 应答，可能有地址冲突', cached:'ARP 缓存中有其他设备的记录',
+      blocked:'未通过网桥或地址检查', failed:'未能完成探测'}
+    const consoleMode = {migrate:'下次启动时将更新旧版默认配置', headless:'无需宿主控制台', custom:'保留自定义设置', blocked:'需要核对设置'}
+    const facts = node('dl', null, 'facts')
+    for (const [label, value] of [
+      ['容器状态', '已关机'], ['网桥', d.bridge], ['计划地址', check.address || (check.probe === 'dhcp' ? '上游 DHCP' : '')],
+      ['地址检查', probe[check.probe]], ['LXC 控制台', consoleMode[check.console]]
+    ]) facts.append(node('dt', label), node('dd', value || '未确认'))
+    const problems = d.problems || []
+    const content = [facts, node('h3', problems.length ? '启动前需要处理' : '未发现阻止启动的问题')]
+    for (const text of problems) content.push(node('p', text, 'wait'))
+    content.push(node('p', '本次检查没有启动容器或更改配置。启动后再次诊断可查看上游网关、转发和 DNS。', 'muted'))
+    modal('启动前检查 · ' + (c.name || c.id), content)
+    return
+  }
   const addresses = d.addresses || []
   const planned = c.addressMode === 'static' ? (c.address || '').split('/')[0] : ''
   const lan = planned && addresses.includes(planned) ? planned : ''

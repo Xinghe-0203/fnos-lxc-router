@@ -60,10 +60,10 @@ func guestFindings(d *lxcroot.Diagnose, out string) bool {
 	return true
 }
 
-// Startup and refresh only inspect the host. Only the explicit diagnosis
-// attaches to the guest, once, with a fixed script and an optional IPv4.
+// Only explicit diagnosis attaches to a running guest, once, with a fixed
+// script and an optional IPv4. A stopped guest gets host preflight only.
 func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
-	d, err := inspectNetwork(ctx, id)
+	d, err := inspectNetwork(ctx, id, true)
 	if err != nil || d.State != "running" {
 		return d, err
 	}

@@ -119,9 +119,17 @@ type GuestNetwork struct {
 	TunRoute     bool   `json:"tunRoute"`
 }
 
+// StartChecks describes the planned configuration, never a live address.
+type StartChecks struct {
+	Address string `json:"address,omitempty"`
+	Probe   string `json:"probe,omitempty"`
+	Console string `json:"console,omitempty"`
+}
+
 // Diagnose is a bounded, read-only explanation of why a managed container is
 // not reachable. It never changes host or guest state.
 type Diagnose struct {
+	StartChecks *StartChecks  `json:"startChecks,omitempty"`
 	Guest       *GuestNetwork `json:"guest,omitempty"`
 	LANIPv4     string        `json:"lanIPv4,omitempty"`
 	BootError   string        `json:"bootError,omitempty"`
@@ -225,6 +233,7 @@ type Result struct {
 	Storage      *Storage       `json:"storage,omitempty"`
 	OK           bool           `json:"ok"`
 	Error        string         `json:"error,omitempty"`
+	StartFailure string         `json:"startFailure,omitempty"`
 	Bridges      []string       `json:"bridges,omitempty"`
 	Instances    []InstanceView `json:"instances"`
 	State        string         `json:"state,omitempty"`
@@ -409,6 +418,11 @@ func operationResult(ctx context.Context, res Result, err error) string {
 	case errors.Is(err, ErrUnconfirmed):
 		return "unconfirmed"
 	case res.Error != "":
+		// Only log fixed labels, never arbitrary text from the response.
+		switch res.StartFailure {
+		case "network-preflight", "console-config", "lxc-start-failed", "guest-exited":
+			return res.StartFailure
+		}
 		return "service-error"
 	default:
 		return "unconfirmed"

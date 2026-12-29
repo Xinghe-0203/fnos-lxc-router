@@ -12,7 +12,22 @@
 
 在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
 
-启动等待只从宿主侧检查网络和启动记录。点击「网络诊断」或安装插件时仍会调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+启动等待只从宿主侧检查网络和启动记录。对运行中的容器点击「网络诊断」或安装插件时仍会调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+
+### 容器启动后又关机
+
+先比对 `manager.log` 的操作时间和 `/var/lib/fnos-router-lxc/instances/<实例 ID>/lxc.log` 的最后修改时间。启动前检查如果没有通过，LXC 日志可能仍是上一次的记录。1.1.7 起，`operation=start` 的部分失败可按下表定位。
+
+| result | 检查方法 |
+| --- | --- |
+| `network-preflight` | 对关机实例点「网络诊断」，确认 OVS 网桥和计划 IP。若出现应答 MAC，查主路由的租约、固定地址、代理 ARP。仅有缓存记录时等待缓存更新后再复查 |
+| `console-config` | 核对实例 `config`、未完成的 `.configure`、磁盘余量及宿主 `/dev/pts` 挂载状态 |
+| `lxc-start-failed` | 查看同一时刻 `lxc.log` 中的首个失败环节，确认 LXC 和 OVS 钩子是否执行 |
+| `guest-exited` | 来宾在就绪前退出。对照 `lxc.log` 和实例下的 `rootfs/etc/fnos-boot.log`，检查引导是否执行到 `rcS finished` |
+
+旧版仅记录 `service-error` 时，单凭这条记录无法判断失败阶段。如果同一时间出现 `lxc_setup_dev_console`、`Read-only file system` 和 `Failed to change console mode`，可执行 `findmnt -T /dev/pts -o TARGET,VFS-OPTIONS,FS-OPTIONS` 查看宿主挂载和文件系统两层选项。来宾可能尚未执行初始化程序。
+
+1.1.7 的默认配置使用 `lxc.console.path = none` 和 `lxc.tty.max = 0`，限制访问真实控制台设备，保留来宾私有终端。默认不再生成新的 `console.log`。旧文件保留作历史记录。仅在确认停机后更新旧版默认配置，保留自定义设置。无需全局重新挂载 `/dev/pts`，也无需强制停机。配置项含义见 [LXC 配置手册](https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html)。
 
 ## 应用中心报崩溃时
 

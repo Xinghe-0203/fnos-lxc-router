@@ -165,6 +165,10 @@ func commandResult(parent context.Context, cmd lxcroot.Command, gid int) lxcroot
 		state, err := actLXC(ctx, cmd.ID, cmd.Action)
 		if err != nil {
 			res.Error = err.Error()
+			var failure *startFailure
+			if errors.As(err, &failure) {
+				res.StartFailure = failure.stage
+			}
 			return res
 		}
 		res.OK, res.State = true, state
@@ -524,30 +528,55 @@ func removeGuestEtc(dir, name string) error {
 	return err
 }
 
-// Startup polls only host observations. lxc-attach is expensive during
-// boot and the gateway result is not a condition of readiness.
-func inspectNetwork(ctx context.Context, id string) (lxcroot.Diagnose, error) {
+// Startup polls only host observations. A stopped instance gets the full
+// preflight only when the user explicitly requests diagnostics.
+func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.Diagnose, error) {
 	if !lxcID.MatchString(id) {
 		return lxcroot.Diagnose{}, errors.New("实例标识无效")
 	}
 	dir := filepath.Join(lxcStore, id)
 	var meta lxcroot.InstanceSpec
-	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
-	if err != nil || json.Unmarshal(raw, &meta) != nil {
+	raw, err := readGuestFile(dir, "meta.json", 8192)
+	if err != nil || json.Unmarshal(raw, &meta) != nil || meta.ID != id {
 		return lxcroot.Diagnose{}, errors.New("实例记录缺失")
 	}
 	d := lxcroot.Diagnose{ID: id, Bridge: meta.Bridge, Veth: vethName(id), OVSPort: -1, Problems: []string{}}
 	d.State, d.PID = lxcStatePID(ctx, id)
-	d.OVSPort, d.OVSLink = ovsPort(ctx, id)
-	d.VethState = vethState(d.Veth)
-	d.Addresses = lxcAddresses(ctx, id, meta)
 	if meta.AddressMode == "static" {
 		d.Gateway = meta.Gateway
+	}
+	if d.State == "stopped" && checkStopped {
+		checks := &lxcroot.StartChecks{Address: meta.Address}
+		d.StartChecks = checks
+		if err := checkManagedTree(dir, dir, meta); err != nil {
+			d.Problems = append(d.Problems, err.Error())
+			return d, nil
+		}
+		raw, next, err := planConsoleConfig(dir)
+		switch {
+		case err != nil:
+			checks.Console = "blocked"
+			d.Problems = append(d.Problems, err.Error())
+		case next != string(raw):
+			checks.Console = "migrate"
+		case strings.Contains(next, managedConsole):
+			checks.Console = "headless"
+		default:
+			checks.Console = "custom"
+		}
+		checks.Probe, err = checkStartNetwork(ctx, meta)
+		if err != nil {
+			d.Problems = append(d.Problems, err.Error())
+		}
+		return d, nil
 	}
 	if d.State != "running" {
 		d.Problems = append(d.Problems, "容器未运行（当前状态："+d.State+"）")
 		return d, nil
 	}
+	d.OVSPort, d.OVSLink = ovsPort(ctx, id)
+	d.VethState = vethState(d.Veth)
+	d.Addresses = lxcAddresses(ctx, id, meta)
 	if done, reason := bootStatus(dir); reason != "" {
 		d.BootError = reason
 		d.Problems = append(d.Problems, reason)
@@ -893,28 +922,26 @@ func verifyExtractedRootFS(root string) error {
 	return nil
 }
 
-// addressInUse reports a host-side conflict for a planned static guest
-// address: a complete ARP entry on the selected bridge, an address already
-// assigned on this host, or another managed container using the same IP.
-func addressInUse(bridge, ip string) bool { return addressConflict(bridge, ip, "") }
-func addressConflict(bridge, ip, exceptID string) bool {
-	return addressConflictAt(lxcStore, bridge, ip, exceptID)
-}
-func addressConflictAt(store, bridge, ip, exceptID string) bool {
+var errCachedARP = errors.New("ARP 缓存中存在其他设备的记录")
+
+// The cache is evidence of a possible conflict, not a fresh ARP reply.
+func checkAddressAt(store, bridge, ip, exceptID string) error {
 	if net.ParseIP(ip) == nil {
-		return false
+		return errors.New("静态地址格式无效")
 	}
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok && n.IP != nil && n.IP.String() == ip {
-				return true
-			}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return errors.New("无法核实宿主网络地址")
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP != nil && n.IP.String() == ip {
+			return fmt.Errorf("宿主已使用 %s，请改用空闲地址", ip)
 		}
 	}
 	own := map[string]bool{}
 	entries, err := os.ReadDir(store)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return true
+		return errors.New("无法读取受管实例目录，未能核实地址占用")
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || !lxcID.MatchString(entry.Name()) {
@@ -923,27 +950,28 @@ func addressConflictAt(store, bridge, ip, exceptID string) bool {
 		raw, err := readGuestFile(filepath.Join(store, entry.Name()), "meta.json", 8192)
 		var other lxcroot.InstanceSpec
 		if err != nil || json.Unmarshal(raw, &other) != nil || other.ID != entry.Name() {
-			return true
+			return errors.New("受管实例记录不可读或不一致，未能核实地址占用")
 		}
 		if entry.Name() != exceptID && other.AddressMode == "static" && guestIP(other.Address) == ip {
-			return true
+			return fmt.Errorf("静态地址 %s 已被其他受管实例占用，请改用空闲地址", ip)
 		}
 		own[strings.ToLower(other.MAC)] = true
 	}
 	raw, err := os.ReadFile("/proc/net/arp")
-	if err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 6 || fields[0] != ip || fields[5] != bridge {
-				continue
-			}
-			flags, err := strconv.ParseUint(fields[2], 0, 32)
-			if err == nil && flags&0x2 != 0 && !own[strings.ToLower(fields[3])] {
-				return true
-			}
+	if err != nil {
+		return errors.New("无法读取宿主 ARP 缓存，未能核实地址占用")
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 || fields[0] != ip || fields[5] != bridge {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[2], 0, 32)
+		if err == nil && flags&0x2 != 0 && !own[strings.ToLower(fields[3])] {
+			return fmt.Errorf("网桥 %s 上 %s 的 %w。请核对地址占用和代理 ARP，等待缓存更新后重试，或改用空闲地址", bridge, ip, errCachedARP)
 		}
 	}
-	return false
+	return nil
 }
 
 func createLXC(ctx context.Context, spec lxcroot.InstanceSpec) error {
@@ -966,8 +994,8 @@ func createLXC(ctx context.Context, spec lxcroot.InstanceSpec) error {
 		if ip == "" {
 			return errors.New("静态地址格式无效")
 		}
-		if addressInUse(spec.Bridge, ip) {
-			return fmt.Errorf("地址 %s 已被本机、网桥 %s 上的设备或其他容器占用，请更换地址", ip, spec.Bridge)
+		if err := checkAddressAt(lxcStore, spec.Bridge, ip, ""); err != nil {
+			return err
 		}
 	}
 	if err := os.MkdirAll(lxcStore, 0700); err != nil {
@@ -1111,17 +1139,13 @@ lxc.apparmor.profile = unconfined
 lxc.cgroup2.devices.allow = a
 lxc.cap.drop =
 lxc.mount.auto = proc:mixed sys:mixed cgroup:mixed
-lxc.autodev = 1
-lxc.tty.max = 2
-lxc.pty.max = 1
-lxc.console.logfile = %s
-lxc.init.cmd = /etc/fnos-router-init
+`+managedConsole+`lxc.init.cmd = /etc/fnos-router-init
 lxc.net.0.type = veth
 lxc.net.0.name = eth0
 lxc.net.0.hwaddr = %s
 lxc.net.0.flags = up
 lxc.net.0.veth.pair = %s
-`, spec.ID, filepath.Join(final, "rootfs"), filepath.Join(final, "console.log"), spec.MAC, veth)
+`, spec.ID, filepath.Join(final, "rootfs"), spec.MAC, veth)
 	cfg.WriteString(resourceDirectives(spec))
 	if net.AddressMode == "static" {
 		fmt.Fprintf(&cfg, "lxc.net.0.ipv4.address = %s\nlxc.net.0.ipv4.gateway = %s\n", net.Address, net.Gateway)
@@ -1159,6 +1183,11 @@ func runningNetworkResult(d lxcroot.Diagnose, err error) (string, error) {
 	return "running", nil
 }
 
+type startFailure struct {
+	stage string
+	error
+}
+
 func actLXC(ctx context.Context, id, action string) (string, error) {
 	if !lxcID.MatchString(id) {
 		return "", errors.New("实例标识无效")
@@ -1174,8 +1203,8 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		return "", errors.New("LXC 尚未安装")
 	}
 	var meta lxcroot.InstanceSpec
-	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
-	if err != nil || json.Unmarshal(raw, &meta) != nil {
+	raw, err := readGuestFile(dir, "meta.json", 8192)
+	if err != nil || json.Unmarshal(raw, &meta) != nil || meta.ID != id {
 		return "", errors.New("实例配置不可读")
 	}
 	switch action {
@@ -1185,16 +1214,23 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		}
 		state := lxcState(ctx, id)
 		if state == "running" {
-			return runningNetworkResult(inspectNetwork(ctx, id))
+			return runningNetworkResult(inspectNetwork(ctx, id, false))
 		}
 		if err := checkManagedTree(dir, dir, meta); err != nil {
 			return "", err
 		}
-		if err := checkManagedNetwork(ctx, lxcStore, meta, rootBridges); err != nil {
-			return "", err
-		}
-		if state != "stopped" || lxcState(ctx, id) != "stopped" {
+		if state != "stopped" {
 			return "", errors.New("无法确认容器已停止")
+		}
+		if _, err := checkStartNetwork(ctx, meta); err != nil {
+			return "", &startFailure{"network-preflight", fmt.Errorf("未启动容器。%w", err)}
+		}
+		stopped := func() bool { return ctx.Err() == nil && lxcState(ctx, id) == "stopped" }
+		if !stopped() {
+			return "", errors.New("容器状态已变化，已取消启动")
+		}
+		if err := ensureHeadlessConsoleConfig(dir, stopped); err != nil {
+			return "", &startFailure{"console-config", err}
 		}
 		if err := prepareGuestBoot(dir); err != nil {
 			return "", err
@@ -1207,13 +1243,16 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		out, err := runFixed(ctx, toolPath("lxc-start"), "-P", lxcStore, "-n", id,
 			"-o", filepath.Join(dir, "lxc.log"), "-l", "WARN", "-d")
 		if err != nil {
-			return "", fmt.Errorf("启动 LXC 失败：%s", firstLine(out))
+			return "", &startFailure{"lxc-start-failed", fmt.Errorf("启动 LXC 失败，请核对实例目录中的 lxc.log。%s", firstLine(out))}
 		}
 		// The guest needs procd, ubus and netifd before the NIC carries an
 		// address. Report the concrete reason instead of a bare "running".
 		deadline := time.Now().Add(240 * time.Second)
 		for {
-			d, derr := inspectNetwork(ctx, id)
+			d, derr := inspectNetwork(ctx, id, false)
+			if derr == nil && d.State == "stopped" {
+				return "", &startFailure{"guest-exited", errors.New("容器在网络就绪前已退出，请检查实例的 lxc.log 和来宾 /etc/fnos-boot.log")}
+			}
 			if derr == nil && d.BootError != "" {
 				return "", errors.New("容器运行中，" + d.BootError)
 			}

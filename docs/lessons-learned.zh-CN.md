@@ -140,4 +140,4 @@
 2. `lxc-attach -P <存储> -n <id> -- sh -c 'ps; ip -4 addr; cat /etc/config/network'`：服务是否起来、网卡与配置。
 3. 宿主侧 `ip -br link | grep fr`、`ovs-vsctl list-ports <桥>`：veth 与 OVS 端口。
 4. 面板「网络诊断」：一次性给出状态、veth、OVS 端口、地址、连通性与问题列表。
-5. 容器目录日志：`console.log`、`lxc.log`、`rootfs/etc/fnos-boot.log`。
+5. 对照实例目录的 `lxc.log` 和 `rootfs/etc/fnos-boot.log`。从 1.1.7 起默认关闭宿主控制台，旧的 `console.log` 仅供追溯。遇到只读 `/dev/pts` 时先核对[控制台及启动阶段](../packaging/fpk/manual.zh-CN.md)。
