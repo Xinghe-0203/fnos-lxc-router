@@ -193,7 +193,7 @@ PY
 
 手动管理员包 1.1.6 的 `POST /api/v1/instances/{id}/diagnose` 沿用原有操作。运行中的 LXC 可额外返回 `guest`。布尔值 `forwarding`、`defaultRoute`、`redirects`、`dnsListening` 对应 IPv4 转发、主表默认路由、ICMP 重定向和 IPv4 UDP 53 监听。`openClash` 取值为 `running`、`stopped`、`disabled`、`absent` 或 `unknown`。`mode` 为 `tun`、`standard` 或 `unknown`。`tunDevice`、`tunInterface`、`tunRoute` 分别对应字符设备、utun 接口及匹配的 IPv4 路由。检查不可用时省略 `guest`，请同时读取 `problems`。这些值不参与权限、启动或恢复决策。
 
-只有来宾实际持有规划的静态 IPv4 时，才返回顶层字段 `lanIPv4`。DNS 监听检查匹配这个地址或通配地址。未指定静态地址时检查 eth0 的主 IPv4，排除只绑定回环地址或其他网桥的套接字。
+1.1.7 的实例列表和运行中诊断都可返回 `lanIPv4` 和 `gateway`。静态模式仅当来宾实际持有规划地址时返回 `lanIPv4`。DHCP 模式由宿主打开来宾 PID 对应的网络命名空间，在独立子进程中用宿主 `nsenter` 和 `ip` 只读查询 `eth0` 的 IPv4 路由。要求唯一的本地地址也出现在 `lxc-info` 的结果里，另核对主表默认网关。不会进入来宾挂载命名空间。无法核实时不选用列表首项作为 LAN 地址，也不会以 Docker 网桥可达判定启动就绪。DNS 监听检查匹配 LAN 地址或通配地址，排除只绑定回环地址或其他网桥的套接字。
 
 对运行中的实例，诊断在单次 `lxc-attach` 内执行固定的只读脚本，结果只接受约定枚举，不会回传原始配置、节点或日志。不会在自动刷新时运行或发起外网站点测试。
 

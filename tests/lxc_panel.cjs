@@ -158,6 +158,32 @@ async function test() {
     assert.match(healthy, /网关和 DNS 都改为 192\.168\.1\.8/)
     assert.doesNotMatch(healthy, /改为 172\.17|缺少 \/dev/)
     await page.locator('#close').click()
+    const savedRow = {...row}
+    row.config={...row.config,addressMode:'dhcp',address:'',gateway:'',dns:[]}
+    row.addresses=['172.17.0.1','192.168.1.8']
+    row.lanIPv4='192.168.1.8'
+    row.gateway='192.168.1.1'
+    await page.reload()
+    await click('实例与网络')
+    const card=page.locator('#instances .instance-card').first()
+    assert.match(await card.innerText(),/实际 IPv4\s*192\.168\.1\.8/)
+    assert.match(await card.innerText(),/上游网关\s*192\.168\.1\.1/)
+    assert.match(await card.innerText(),/其他 IPv4\s*172\.17\.0\.1/)
+    await click('网络诊断')
+    await page.waitForSelector('#modal[open]')
+    assert.match(await diag.innerText(),/局域网 IPv4\s*192\.168\.1\.8/)
+    assert.doesNotMatch(await diag.innerText(),/改为 172\.17/)
+    await page.locator('#close').click()
+    delete row.lanIPv4
+    row.addresses=['172.17.0.1']
+    await page.reload()
+    await click('实例与网络')
+    assert.match(await card.innerText(),/实际 IPv4\s*未获取/)
+    assert.doesNotMatch(await card.innerText(),/实际 IPv4\s*172\.17/)
+    delete row.gateway
+    Object.assign(row,savedRow)
+    await page.reload()
+    await click('实例与网络')
     dnsOnline=false
     await click('网络诊断')
     await page.waitForSelector('#modal[open]')

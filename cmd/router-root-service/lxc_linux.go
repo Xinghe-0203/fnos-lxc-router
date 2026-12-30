@@ -352,12 +352,13 @@ func listLXC(ctx context.Context) ([]lxcroot.InstanceView, error) {
 		if plugin == "installed" {
 			core, setting = openClashDetails(root)
 		}
+		addresses, lan, gateway := lxcAddresses(ctx, id, spec, pid)
 		items = append(items, lxcroot.InstanceView{
 			Revision: configRevision(meta), OpenClash: plugin, OpenClashCore: core, OpenClashSetting: setting,
 			LimitsConfigured: limitsConfigured(filepath.Join(lxcStore, id), spec),
 			Config:           spec, State: state, Connected: state == "running" && link == "up",
 			Veth: vethName(id), OVSPort: port, OVSLink: link,
-			Addresses: lxcAddresses(ctx, id, spec), PID: pid,
+			Addresses: addresses, LANIPv4: lan, Gateway: gateway, PID: pid,
 		})
 	}
 	slices.SortFunc(items, func(a, b lxcroot.InstanceView) int { return strings.Compare(a.Config.ID, b.Config.ID) })
@@ -418,12 +419,22 @@ func parseStatePID(out string) (string, int) {
 	return state, pid
 }
 
-func lxcAddresses(ctx context.Context, id string, spec lxcroot.InstanceSpec) []string {
-	planned := ""
-	if spec.AddressMode == "static" {
-		planned = guestIP(spec.Address)
+func lxcAddresses(ctx context.Context, id string, spec lxcroot.InstanceSpec, pid int) (addresses []string, lan, gateway string) {
+	if pid <= 1 {
+		return nil, "", ""
 	}
-	return observedAddresses(lxcInfo(ctx, id, "-i"), planned)
+	if spec.AddressMode == "static" {
+		lan, gateway = guestIP(spec.Address), spec.Gateway
+	} else if spec.AddressMode == "dhcp" {
+		lan, gateway = dhcpLAN(ctx, pid)
+	}
+	addresses = observedAddresses(lxcInfo(ctx, id, "-i"), lan)
+	// A lease can change between observations. Never promote an address
+	// which LXC no longer lists, or a secondary Docker/TUN address.
+	if lan == "" || !slices.Contains(addresses, lan) {
+		return addresses, "", ""
+	}
+	return addresses, lan, gateway
 }
 
 func observedAddresses(out, planned string) []string {
@@ -448,15 +459,6 @@ func observedAddresses(out, planned string) []string {
 		addresses[0] = planned
 	}
 	return addresses
-}
-
-func firstIPv4(addresses []string) string {
-	for _, a := range addresses {
-		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
-			return a
-		}
-	}
-	return ""
 }
 
 // ovsPort reports the OpenFlow port number and link state of the container
@@ -576,7 +578,7 @@ func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.
 	}
 	d.OVSPort, d.OVSLink = ovsPort(ctx, id)
 	d.VethState = vethState(d.Veth)
-	d.Addresses = lxcAddresses(ctx, id, meta)
+	d.Addresses, d.LANIPv4, d.Gateway = lxcAddresses(ctx, id, meta, d.PID)
 	if done, reason := bootStatus(dir); reason != "" {
 		d.BootError = reason
 		d.Problems = append(d.Problems, reason)
@@ -591,22 +593,17 @@ func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.
 	} else if d.OVSLink != "up" {
 		d.Problems = append(d.Problems, "OVS 端口链路为 "+d.OVSLink+"，容器内网卡可能未启用")
 	}
-	ip := firstIPv4(d.Addresses)
-	if meta.AddressMode == "static" {
-		planned := guestIP(meta.Address)
-		if planned == "" || !slices.Contains(d.Addresses, planned) {
-			d.Problems = append(d.Problems, "容器未使用规划的静态地址 "+planned+"（当前："+strings.Join(d.Addresses, "、")+"）")
-			return d, nil
+	if d.LANIPv4 == "" {
+		if meta.AddressMode == "static" {
+			d.Gateway = meta.Gateway
+			d.Problems = append(d.Problems, "容器未使用规划的静态地址 "+guestIP(meta.Address)+"（当前："+strings.Join(d.Addresses, "、")+"）")
+		} else {
+			d.Problems = append(d.Problems, "尚未确认 eth0 的 DHCP 地址，请检查租约、网卡和宿主 nsenter、ip 工具。")
 		}
-		ip = planned
-		d.LANIPv4 = planned
-	}
-	if ip == "" {
-		d.Problems = append(d.Problems, "容器内没有 IPv4 地址（来宾网络服务未完成或 DHCP 未应答）")
 	} else {
-		d.HostToGuest = pingSummary(ctx, toolPath("ping"), "-c", "1", "-W", "2", ip)
+		d.HostToGuest = pingSummary(ctx, toolPath("ping"), "-c", "1", "-W", "2", d.LANIPv4)
 		if d.HostToGuest != "ok" {
-			d.Problems = append(d.Problems, "宿主无法 ping 通容器地址 "+ip)
+			d.Problems = append(d.Problems, "宿主无法 ping 通容器地址 "+d.LANIPv4)
 		}
 	}
 	return d, nil

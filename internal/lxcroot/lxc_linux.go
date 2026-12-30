@@ -102,6 +102,8 @@ type InstanceView struct {
 	OVSPort          int          `json:"ovsPort,omitempty"`
 	OVSLink          string       `json:"ovsLink,omitempty"`
 	Addresses        []string     `json:"addresses,omitempty"`
+	LANIPv4          string       `json:"lanIPv4,omitempty"`
+	Gateway          string       `json:"gateway,omitempty"`
 	PID              int          `json:"pid,omitempty"`
 }
 

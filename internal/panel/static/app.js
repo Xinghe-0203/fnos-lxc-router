@@ -392,9 +392,11 @@ function renderAddresses() {
       const name = isLxc() ? c?.name || 'LXC 容器' : instanceName(c)
       const planned = c?.addressMode === 'dhcp' ? '上游 DHCP' : c?.address
       const actual = (row.addresses || []).filter((a) => !a.includes(':'))
+      const dhcp = isLxc() && c?.addressMode === 'dhcp'
+      const lan = dhcp && actual.includes(row.lanIPv4) ? row.lanIPv4 : ''
       return { id:c.id, name, status, hold:holdNote(c), fields:[
         ['配置 IP', planned || '未配置'],
-        ['实际 IP', actual.length ? actual.join('、') : '未获取'],
+        ['实际 IP', (dhcp ? lan : actual.join('、')) || '未获取'],
         ['MAC', c?.mac || '未记录'],
         [c?.hold ? '源网桥（未映射）' : '目标网桥',
           (c?.bridge || '未选择') + (row.ovsPort > 0 ? '（OVS 端口 ' + row.ovsPort + '，链路 ' + (row.ovsLink || '未知') + '）' : '')],
@@ -1749,15 +1751,15 @@ async function diagnose(c) {
     return
   }
   const addresses = d.addresses || []
-  const planned = c.addressMode === 'static' ? (c.address || '').split('/')[0] : ''
-  const lan = planned && addresses.includes(planned) ? planned : ''
+  const candidate = c.addressMode === 'dhcp' ? d.lanIPv4 : (c.address || '').split('/')[0]
+  const lan = candidate && addresses.includes(candidate) ? candidate : ''
   const others = addresses.filter(ip => ip !== lan)
   const lines = [
     ['容器状态', (stateLabel[d.state] || d.state || '未确认') + (d.pid ? '（PID ' + d.pid + '）' : '')],
     ['网桥', d.bridge || '未记录'],
     ['宿主虚拟网卡', (d.veth || '未知') + (d.vethState ? '（' + d.vethState + '）' : '')],
     ['OVS 端口', d.ovsPort > 0 ? d.ovsPort + '（链路 ' + (d.ovsLink || '未知') + '）' : '未接入'],
-    [lan ? '局域网 IPv4' : '容器地址', lan || addresses.join('、') || '未获取'],
+    [lan ? '局域网 IPv4' : '未确认的地址', lan || addresses.join('、') || '未获取'],
     ...(lan && others.length ? [['其他地址', others.join('、')]] : []),
     ['上游网关', d.gateway || '未配置'],
     ['宿主 → 容器', d.hostToGuest === 'ok' ? '可达' : d.hostToGuest === 'failed' ? '不可达' : '未测试'],
@@ -1784,7 +1786,7 @@ async function diagnose(c) {
   const body = node('dl', null, 'facts')
   for (const [label, value] of lines) body.append(node('dt', label), node('dd', value))
   const problems = d.problems || []
-  const canTest = !problems.length && lan && d.lanIPv4 === lan && d.hostToGuest === 'ok' && g?.openClash === 'running' &&
+  const canTest = !problems.length && lan && d.lanIPv4 === lan && d.hostToGuest === 'ok' && d.guestToGateway === 'ok' && g?.openClash === 'running' &&
     g.forwarding && g.defaultRoute && g.dnsListening &&
     (g.mode === 'standard' || (g.mode === 'tun' && g.tunDevice && g.tunInterface && g.tunRoute))
   const content = [body, node('h3', problems.length ? '检查建议' : canTest ? '客户端测试' : '检查范围')]

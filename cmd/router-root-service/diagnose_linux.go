@@ -67,6 +67,9 @@ func diagnoseLXC(ctx context.Context, id string) (lxcroot.Diagnose, error) {
 	if err != nil || d.State != "running" {
 		return d, err
 	}
+	if d.LANIPv4 != "" && d.Gateway == "" {
+		d.Problems = append(d.Problems, "已获取 LAN 地址，未确认 eth0 上的上游网关，请检查 DHCP 下发的默认路由。")
+	}
 	attach := toolPath("lxc-attach")
 	gw, parseErr := netip.ParseAddr(d.Gateway)
 	if attach != "" && (d.Gateway == "" || (parseErr == nil && gw.Is4())) {
