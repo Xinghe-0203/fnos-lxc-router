@@ -191,6 +191,22 @@ PY
 
 ## 4. 接口速查
 
+手动管理员包 1.1.6 的 `POST /api/v1/instances/{id}/diagnose` 沿用原有操作。运行中的 LXC 可额外返回 `guest`。布尔值 `forwarding`、`defaultRoute`、`redirects`、`dnsListening` 对应 IPv4 转发、主表默认路由、ICMP 重定向和 IPv4 UDP 53 监听。`openClash` 取值为 `running`、`stopped`、`disabled`、`absent` 或 `unknown`。`mode` 为 `tun`、`standard` 或 `unknown`。`tunDevice`、`tunInterface`、`tunRoute` 分别对应字符设备、utun 接口及匹配的 IPv4 路由。检查不可用时省略 `guest`，请同时读取 `problems`。这些值不参与权限、启动或恢复决策。
+
+1.1.7 的实例列表和运行中诊断都可返回 `lanIPv4` 和 `gateway`。静态模式仅当来宾实际持有规划地址时返回 `lanIPv4`。DHCP 模式由宿主打开来宾 PID 对应的网络命名空间，在独立子进程中用宿主 `nsenter` 和 `ip` 只读查询 `eth0` 的 IPv4 路由。要求唯一的本地地址也出现在 `lxc-info` 的结果里，另核对主表默认网关。不会进入来宾挂载命名空间。无法核实时不选用列表首项作为 LAN 地址，也不会以 Docker 网桥可达判定启动就绪。DNS 监听检查匹配 LAN 地址或通配地址，排除只绑定回环地址或其他网桥的套接字。
+
+对运行中的实例，诊断在单次 `lxc-attach` 内执行固定的只读脚本，结果只接受约定枚举，不会回传原始配置、节点或日志。不会在自动刷新时运行或发起外网站点测试。
+
+1.1.7 在 `state=stopped` 时可返回 `startChecks`，只检查宿主和停机文件，不启动实例、不改写配置。请同时展示 `problems`。未执行的检查省略对应字段。
+
+| 字段 | 值和含义 |
+| --- | --- |
+| `address` | 计划静态地址和前缀长度，不能当作已获取的 LAN 地址 |
+| `console` | `headless` 使用受管无控制台配置，`migrate` 下次启动迁移旧默认值，`custom` 保留自定义设置，`blocked` 需要人工核对 |
+| `probe` | `dhcp` 启动后申请，`passive` 仅完成本机与缓存检查，`no-reply` 主动探测无应答，`cached` 缓存冲突，`responded` 实时应答，`blocked` 网桥或地址检查被阻止，`failed` 探测异常 |
+
+手动启动前和关机诊断会检查静态地址冲突。若宿主缺少可用的 BusyBox 或 arping 小程序，保留已有的本机、其他实例和 ARP 缓存检查。发现冲突记录不会因一次探测无应答而放行。启动完成前和手动诊断运行中的容器时，还会在所选网桥复核实际 LAN 地址的应答 MAC，包括 DHCP 地址。日常列表刷新不会触发 ARP 探测。发现其他 MAC 时，容器保持运行，面板提示核对地址。管理器只记录固定的[启动失败分类](../packaging/fpk/manual.zh-CN.md)，不记录原始应答。
+
 以下路径相对 `/api/v1`。飞牛入口再加 `/app/fnos-router` 前缀。飞牛打包应用仅依赖平台注入的管理员身份，不需要 `Authorization` 请求头；本地独立运行时所有 API 需要单个 `Authorization: Bearer <开发密钥>`。网关的管理员身份由平台注入，不由浏览器脚本自行添加。访问边界见[架构说明](architecture.zh-CN.md)。JSON 参数提交一个对象，不加未知字段。二进制上传直接发送文件内容，不是 multipart。
 
 | 方法和路径 | 作用与限制 |

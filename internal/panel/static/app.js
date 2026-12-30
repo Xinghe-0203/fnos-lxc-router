@@ -392,9 +392,11 @@ function renderAddresses() {
       const name = isLxc() ? c?.name || 'LXC 容器' : instanceName(c)
       const planned = c?.addressMode === 'dhcp' ? '上游 DHCP' : c?.address
       const actual = (row.addresses || []).filter((a) => !a.includes(':'))
+      const dhcp = isLxc() && c?.addressMode === 'dhcp'
+      const lan = dhcp && actual.includes(row.lanIPv4) ? row.lanIPv4 : ''
       return { id:c.id, name, status, hold:holdNote(c), fields:[
         ['配置 IP', planned || '未配置'],
-        ['实际 IP', actual.length ? actual.join('、') : '未获取'],
+        ['实际 IP', (dhcp ? lan : actual.join('、')) || '未获取'],
         ['MAC', c?.mac || '未记录'],
         [c?.hold ? '源网桥（未映射）' : '目标网桥',
           (c?.bridge || '未选择') + (row.ovsPort > 0 ? '（OVS 端口 ' + row.ovsPort + '，链路 ' + (row.ovsLink || '未知') + '）' : '')],
@@ -823,7 +825,7 @@ function renderMoveCache() {
 function renderStatus() {
   review.render(snapshot.review)
   const label = info.demo ? '模拟演示' : info.live ? '已开放实机控制' : snapshot.lxcControl ? '本机 LXC 控制' : snapshot.review ? '需本机核对' : '实例只读'
-  $('#mode').textContent = 'v1.1.5 · ' + info.runtime.toUpperCase() + ' · ' + label
+  $('#mode').textContent = 'v1.1.7 · ' + info.runtime.toUpperCase() + ' · ' + label
   $('#mode').dataset.context = info.demo ? 'demo' : info.live || snapshot.lxcControl ? 'live' : 'preview'
   $('#create-title').textContent = isLxc() ? '创建 LXC 容器' : '创建独立实例'
   $('#artifact-title').textContent = isLxc() ? '导入本地 rootfs 或系统盘' : '导入已下载的镜像'
@@ -1662,8 +1664,8 @@ async function reloadAfterWrite() {
 async function runContainer(row, action) {
   const c = row.config
   if (ui.pending.value.some(op => op.target === c.id)) return
-  const labels = {start:'启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
-    'confirm-remove':'删除容器',diagnose:'检查网络',remove:'删除容器'}
+  const labels = {start:'检查地址和配置，启动并等待网络就绪',stop:'等待正常关机（最多 30 秒）',export:'生成并校验备份',snapshot:'创建并校验快照',
+    'confirm-remove':'删除容器',diagnose:row.state === 'stopped' ? '核对启动条件' : '检查网络',remove:'删除容器'}
   const finish = ui.begin(labels[action] + ' · ' + (c.name || c.id), c.id)
   notice('')
   try {
@@ -1730,24 +1732,70 @@ async function submitArchive(c,action,data = {}) {
 async function diagnose(c) {
   if (!snapshot || snapshot.stale) throw new Error('状态已过期，请先刷新。')
   const d = await post('instances/' + c.id + '/diagnose', {})
+  if (d.state === 'stopped' && d.startChecks) {
+    const check = d.startChecks
+    const probe = {dhcp:'启动后向上游申请地址', passive:'已检查本机、其他实例和 ARP 缓存，未主动探测',
+      'no-reply':'未收到 ARP 应答', responded:'收到 ARP 应答，可能有地址冲突', cached:'ARP 缓存中有其他设备的记录',
+      blocked:'未通过网桥或地址检查', failed:'未能完成探测'}
+    const consoleMode = {migrate:'下次启动时将更新旧版默认配置', headless:'无需宿主控制台', custom:'保留自定义设置', blocked:'需要核对设置'}
+    const facts = node('dl', null, 'facts')
+    for (const [label, value] of [
+      ['容器状态', '已关机'], ['网桥', d.bridge], ['计划地址', check.address || (check.probe === 'dhcp' ? '上游 DHCP' : '')],
+      ['地址检查', probe[check.probe]], ['LXC 控制台', consoleMode[check.console]]
+    ]) facts.append(node('dt', label), node('dd', value || '未确认'))
+    const problems = d.problems || []
+    const content = [facts, node('h3', problems.length ? '启动前需要处理' : '未发现阻止启动的问题')]
+    for (const text of problems) content.push(node('p', text, 'wait'))
+    content.push(node('p', '本次检查没有启动容器或更改配置。启动后再次诊断可查看上游网关、转发和 DNS。', 'muted'))
+    modal('启动前检查 · ' + (c.name || c.id), content)
+    return
+  }
+  const addresses = d.addresses || []
+  const candidate = c.addressMode === 'dhcp' ? d.lanIPv4 : (c.address || '').split('/')[0]
+  const lan = candidate && addresses.includes(candidate) ? candidate : ''
+  const others = addresses.filter(ip => ip !== lan)
   const lines = [
     ['容器状态', (stateLabel[d.state] || d.state || '未确认') + (d.pid ? '（PID ' + d.pid + '）' : '')],
     ['网桥', d.bridge || '未记录'],
     ['宿主虚拟网卡', (d.veth || '未知') + (d.vethState ? '（' + d.vethState + '）' : '')],
     ['OVS 端口', d.ovsPort > 0 ? d.ovsPort + '（链路 ' + (d.ovsLink || '未知') + '）' : '未接入'],
-    ['容器地址', (d.addresses || []).join('、') || '未获取'],
+    [lan ? '局域网 IPv4' : '未确认的地址', lan || addresses.join('、') || '未获取'],
+    ...(lan && others.length ? [['其他地址', others.join('、')]] : []),
     ['上游网关', d.gateway || '未配置'],
     ['宿主 → 容器', d.hostToGuest === 'ok' ? '可达' : d.hostToGuest === 'failed' ? '不可达' : '未测试'],
     ['容器 → 网关', d.guestToGateway === 'ok' ? '可达' : d.guestToGateway === 'failed' ? '不可达' : '未测试']
   ]
+  const g = d.guest
+  if (g) {
+    const core = { running:'内核进程运行中', disabled:'配置已关闭', stopped:'已启用，未检测到进程', absent:'未检测到插件', unknown:'未确认' }
+    lines.push(
+      ['IPv4 转发', g.forwarding ? '已开启' : '已关闭'],
+      ['默认路由', g.defaultRoute ? '已检测到' : '未检测到'],
+      ['ICMP 重定向', g.redirects ? '已启用，客户端可能绕行' : '已关闭'],
+      ['DNS · UDP 53', g.dnsListening ? '正在监听' : '未检测到监听'],
+      ['OpenClash', core[g.openClash] || '未确认']
+    )
+    if (g.mode === 'tun') {
+      lines.push(
+        ['TUN 设备', g.tunDevice ? '/dev/net/tun 已存在' : '缺少 /dev/net/tun'],
+        ['utun 接口', g.tunInterface ? '已创建' : '未检测到'],
+        ['utun 路由', g.tunRoute ? '已检测到有效路由表' : '未检测到对应路由']
+      )
+    }
+  }
   const body = node('dl', null, 'facts')
   for (const [label, value] of lines) body.append(node('dt', label), node('dd', value))
   const problems = d.problems || []
-  modal('网络诊断 · ' + (c.name || c.id), [
-    body,
-    node('h3', problems.length ? '发现问题' : '未发现问题'),
-    ...(problems.length ? problems.map((text) => node('p', '• ' + text, 'wait')) : [node('p', '已执行的检查未报告异常。未测试的链路和实际转发仍需核实。', 'muted')])
-  ])
+  const canTest = !problems.length && lan && d.lanIPv4 === lan && d.hostToGuest === 'ok' && d.guestToGateway === 'ok' && g?.openClash === 'running' &&
+    g.forwarding && g.defaultRoute && g.dnsListening &&
+    (g.mode === 'standard' || (g.mode === 'tun' && g.tunDevice && g.tunInterface && g.tunRoute))
+  const content = [body, node('h3', problems.length ? '检查建议' : canTest ? '客户端测试' : '检查范围')]
+  for (const text of problems) content.push(node('p', '• ' + text, 'wait'))
+  if (canTest) {
+    content.push(node('p', '先用一台设备测试。记下原设置，将设备的 IPv4 网关和 DNS 都改为 ' + lan + '，再检查域名解析和网页访问。'))
+  }
+  content.push(node('p', '这里只核对当前链路和来宾状态。实际联网还需从客户端测试。', 'muted'))
+  modal('网络诊断 · ' + (c.name || c.id), content)
 }
 async function consolePlan(c) {
   const plan = await post('instances/' + c.id + '/console-plan')

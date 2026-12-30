@@ -136,3 +136,100 @@ func TestBootMigrationPreservesNativeRCS(t *testing.T) {
 		}
 	}
 }
+
+// Test exactly the early hook. It must complete before the distribution's
+// own boot services and must never follow a guest-controlled link.
+func guestTunHook(t *testing.T) string {
+	t.Helper()
+	hook, _, ok := strings.Cut(guestBoot, "\nsetsid /bin/sh -c")
+	if !ok || !strings.Contains(hook, "prepare_tun") {
+		t.Fatal("missing pre-init TUN setup")
+	}
+	return hook + "\n"
+}
+
+func TestGuestTunSetup(t *testing.T) {
+	for _, mode := range []string{"fresh", "volume", "link", "dangling", "existing", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			dev := base + "/dev"
+			if err := os.Mkdir(dev, 0755); err != nil {
+				t.Fatal(err)
+			}
+			raw := "lxc /dev tmpfs rw 0 0\n"
+			if mode == "volume" {
+				raw = "lxc /dev ext4 rw 0 0\n"
+			}
+			if err := os.WriteFile(base+"/mounts", []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "link" {
+				if err := os.Symlink(base, dev+"/net"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "dangling" || mode == "existing" {
+				if err := os.Mkdir(dev+"/net", 0755); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "dangling" {
+					if err := os.Symlink(base+"/target", dev+"/net/tun"); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(dev+"/net/tun", []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Stub mknod even under root. Only the opt-in LXC test creates a device.
+			hook := strings.NewReplacer("/proc/mounts", base+"/mounts", "/dev/net", dev+"/net", "[ ! -L /dev ]", "[ ! -L "+dev+" ]", "/etc/fnos-boot.log", base+"/log").Replace(guestTunHook(t))
+			stub := "mknod() { echo \"$*\" > " + base + "/attempt; umask > " + base + "/mode; [ " + mode + " != denied ]; }\n"
+			if out, err := exec.Command("/bin/sh", "-c", stub+hook).CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			b, e := os.ReadFile(base + "/attempt")
+			if mode == "fresh" || mode == "denied" {
+				if e != nil || strings.TrimSpace(string(b)) != dev+"/net/tun c 10 200" {
+					t.Fatal("unexpected node creation", string(b))
+				}
+				if m, _ := os.ReadFile(base + "/mode"); strings.Trim(string(m), "0\n") != "77" {
+					t.Fatal("node not private")
+				}
+			} else if !os.IsNotExist(e) {
+				t.Fatal("unsafe mknod")
+			}
+			if mode == "existing" {
+				if b, _ := os.ReadFile(dev + "/net/tun"); string(b) != "keep" {
+					t.Fatal("overwrote existing file")
+				}
+			}
+			if _, err := os.Stat(base + "/log"); (mode == "fresh") != os.IsNotExist(err) {
+				t.Error("unexpected TUN warning")
+			}
+		})
+	}
+}
+
+func TestBootMigration115(t *testing.T) {
+	dir := t.TempDir()
+	prev, err := os.ReadFile("testdata/boot-1.1.5.sh")
+	if err != nil || configRevision(prev) != boot115 {
+		t.Fatal("old hook differs")
+	}
+	const file = "rootfs/etc/fnos-router-boot"
+	if writeGuestScript(dir, file, prev) != nil {
+		t.Fatal("old hook")
+	}
+	if err := prepareGuestBoot(dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := readGuestFile(dir, file, 64<<10); string(b) != guestBoot {
+		t.Fatal("migration missed")
+	}
+	custom := append(prev, []byte("# custom\n")...)
+	if writeGuestScript(dir, file, custom) != nil || prepareGuestBoot(dir) == nil {
+		t.Fatal("accepted custom hook")
+	}
+	if b, _ := readGuestFile(dir, file, 64<<10); string(b) != string(custom) {
+		t.Fatal("changed custom hook")
+	}
+}

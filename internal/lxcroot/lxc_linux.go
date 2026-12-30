@@ -102,26 +102,52 @@ type InstanceView struct {
 	OVSPort          int          `json:"ovsPort,omitempty"`
 	OVSLink          string       `json:"ovsLink,omitempty"`
 	Addresses        []string     `json:"addresses,omitempty"`
+	LANIPv4          string       `json:"lanIPv4,omitempty"`
+	Gateway          string       `json:"gateway,omitempty"`
 	PID              int          `json:"pid,omitempty"`
+}
+
+// GuestNetwork reports observations from a single user-requested diagnostic.
+// These observations cannot authorize operations or certify Internet access.
+type GuestNetwork struct {
+	Forwarding   bool   `json:"forwarding"`
+	DefaultRoute bool   `json:"defaultRoute"`
+	Redirects    bool   `json:"redirects"`
+	DNSListening bool   `json:"dnsListening"`
+	OpenClash    string `json:"openClash"`
+	Mode         string `json:"mode"`
+	TunDevice    bool   `json:"tunDevice"`
+	TunInterface bool   `json:"tunInterface"`
+	TunRoute     bool   `json:"tunRoute"`
+}
+
+// StartChecks describes the planned configuration, never a live address.
+type StartChecks struct {
+	Address string `json:"address,omitempty"`
+	Probe   string `json:"probe,omitempty"`
+	Console string `json:"console,omitempty"`
 }
 
 // Diagnose is a bounded, read-only explanation of why a managed container is
 // not reachable. It never changes host or guest state.
 type Diagnose struct {
-	BootError   string   `json:"bootError,omitempty"`
-	ID          string   `json:"id"`
-	State       string   `json:"state"`
-	PID         int      `json:"pid,omitempty"`
-	Bridge      string   `json:"bridge,omitempty"`
-	Veth        string   `json:"veth,omitempty"`
-	VethState   string   `json:"vethState,omitempty"`
-	OVSPort     int      `json:"ovsPort"`
-	OVSLink     string   `json:"ovsLink,omitempty"`
-	Addresses   []string `json:"addresses,omitempty"`
-	Gateway     string   `json:"gateway,omitempty"`
-	HostToGuest string   `json:"hostToGuest,omitempty"`
-	GuestToGW   string   `json:"guestToGateway,omitempty"`
-	Problems    []string `json:"problems"`
+	StartChecks *StartChecks  `json:"startChecks,omitempty"`
+	Guest       *GuestNetwork `json:"guest,omitempty"`
+	LANIPv4     string        `json:"lanIPv4,omitempty"`
+	BootError   string        `json:"bootError,omitempty"`
+	ID          string        `json:"id"`
+	State       string        `json:"state"`
+	PID         int           `json:"pid,omitempty"`
+	Bridge      string        `json:"bridge,omitempty"`
+	Veth        string        `json:"veth,omitempty"`
+	VethState   string        `json:"vethState,omitempty"`
+	OVSPort     int           `json:"ovsPort"`
+	OVSLink     string        `json:"ovsLink,omitempty"`
+	Addresses   []string      `json:"addresses,omitempty"`
+	Gateway     string        `json:"gateway,omitempty"`
+	HostToGuest string        `json:"hostToGuest,omitempty"`
+	GuestToGW   string        `json:"guestToGateway,omitempty"`
+	Problems    []string      `json:"problems"`
 }
 
 // PortInfo is one OVSDB port of a bridge, read from the local database.
@@ -209,6 +235,7 @@ type Result struct {
 	Storage      *Storage       `json:"storage,omitempty"`
 	OK           bool           `json:"ok"`
 	Error        string         `json:"error,omitempty"`
+	StartFailure string         `json:"startFailure,omitempty"`
 	Bridges      []string       `json:"bridges,omitempty"`
 	Instances    []InstanceView `json:"instances"`
 	State        string         `json:"state,omitempty"`
@@ -393,6 +420,11 @@ func operationResult(ctx context.Context, res Result, err error) string {
 	case errors.Is(err, ErrUnconfirmed):
 		return "unconfirmed"
 	case res.Error != "":
+		// Only log fixed labels, never arbitrary text from the response.
+		switch res.StartFailure {
+		case "network-preflight", "console-config", "lxc-start-failed", "guest-exited", "network-readiness":
+			return res.StartFailure
+		}
 		return "service-error"
 	default:
 		return "unconfirmed"

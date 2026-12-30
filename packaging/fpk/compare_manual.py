@@ -44,7 +44,8 @@ def compare(reviewed, returned, pins, *, local):
     expected = manual_profile.derive(source, ctl, svc)
     require(all(files[n] == expected[n] for n in expected), "manual handoff differs from source")
     names = set(expected) | {"app.tgz"}
-    outer = gate.files(gate.gunzip(returned), names if local else names | gate.INFO, manual=True)
+    outer = gate.files(gate.gunzip(returned, manual_bytes=len(ctl) + len(svc)),
+                       names if local else names | gate.INFO, manual=True)
     if not local:
         require(gate.digest(outer.pop(gate.CERT)) == pins["certificate"], "certificate SHA-256 mismatch")
         for name in gate.INFO - {gate.CERT}:

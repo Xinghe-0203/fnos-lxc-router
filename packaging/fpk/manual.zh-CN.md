@@ -12,7 +12,27 @@
 
 在飞牛宿主机查看 `/var/apps/fnos-router/var/.manager/manager.log`。1.1.1 起，LXC 操作完成后记录 `operation`、`result` 和 `elapsed_ms`。日常状态轮询不写操作日志。这些记录省略原始参数、来宾输出和凭据。遇到 `interrupted` 或 `unconfirmed` 时先刷新实例状态，避免重复提交。安装结果为 `install-unconfirmed` 时请核对来宾包清单。
 
-启动等待只从宿主侧检查网络和启动记录。手动诊断静态网关或安装插件仍可能调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+启动等待只从宿主侧检查网络和启动记录。对运行中的容器点击「网络诊断」或安装插件时仍会调用 `lxc-attach`。部分环境会在 LXC 日志里留下 `Unsupported config key "lxc.seccomp"`，可参考 [LXC #4444](https://github.com/lxc/lxc/issues/4444)。请结合实际操作结果排查，保留容器隔离设置。
+
+### 容器启动后又关机
+
+先比对 `manager.log` 的操作时间和 `/var/lib/fnos-router-lxc/instances/<实例 ID>/lxc.log` 的最后修改时间。启动前检查如果没有通过，LXC 日志可能仍是上一次的记录。1.1.7 起，`operation=start` 的部分失败可按下表定位。
+
+| result | 检查方法 |
+| --- | --- |
+| `network-preflight` | 对关机实例点「网络诊断」，确认 OVS 网桥和计划 IP。若出现应答 MAC，查主路由的租约、固定地址、代理 ARP。仅有缓存记录时等待缓存更新后再复查 |
+| `network-readiness` | 容器已启动，实际地址的 ARP 复核未通过。若出现其他 MAC，先恢复客户端原网关并检查租约。需要重新获取 DHCP 地址时从本机管理通路操作，避免依赖冲突地址 |
+| `console-config` | 核对实例 `config`、未完成的 `.configure`、磁盘余量及宿主 `/dev/pts` 挂载状态 |
+| `lxc-start-failed` | 查看同一时刻 `lxc.log` 中的首个失败环节，确认 LXC 和 OVS 钩子是否执行 |
+| `guest-exited` | 来宾在就绪前退出。对照 `lxc.log` 和实例下的 `rootfs/etc/fnos-boot.log`，检查引导是否执行到 `rcS finished` |
+
+旧版仅记录 `service-error` 时，单凭这条记录无法判断失败阶段。如果同一时间出现 `lxc_setup_dev_console`、`Read-only file system` 和 `Failed to change console mode`，可执行 `findmnt -T /dev/pts -o TARGET,VFS-OPTIONS,FS-OPTIONS` 查看宿主挂载和文件系统两层选项。来宾可能尚未执行初始化程序。
+
+1.1.7 的默认配置使用 `lxc.console.path = none` 和 `lxc.tty.max = 0`，限制访问真实控制台设备，保留来宾私有终端。默认不再生成新的 `console.log`。旧文件保留作历史记录。仅在确认停机后更新旧版默认配置，保留自定义设置。无需全局重新挂载 `/dev/pts`，也无需强制停机。配置项含义见 [LXC 配置手册](https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html)。
+
+### DHCP 模式下有地址却未就绪
+
+先核对主路由是否向实例 MAC 发放租约，再对照来宾的 `ip -4 addr show dev eth0` 和 `ip -4 route show default`。宿主需要可用的 `nsenter` 及支持 JSON 输出的 `ip`。1.1.7 仅在确认 `eth0` 有唯一的 LAN IPv4 且 LXC 同时列出该地址时才用它检测连通性。多个地址、工具缺失或租约切换期间，面板会暂时显示未获取。不要将内部网桥或 TUN 地址填为客户端网关。
 
 ## 应用中心报崩溃时
 
@@ -28,7 +48,24 @@ ps -C router-manager,router-root-ser,lxc-start -o pid,lstart,comm
 lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 ```
 
-当 `result=recovered` 时，管理器第二次探测已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
+当 `result=recovered` 时，后续复核已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
+
+### 状态日志
+
+手动管理员包的周期查询使用降权后的独立进程检查运行记录，并从内核读取 Unix 套接字对端身份。只有管理器、网关的访问控制和特权服务都通过核对才返回运行中。启动、关机、升级仍走完整的生命周期流程。
+
+| 日志中的 check | 建议核对 |
+| --- | --- |
+| `manager-probe`、`manager-timeout` | 检查进程能否按应用账户运行，核对 CPU、磁盘等待和超时时间 |
+| `manager-lease`、`manager-lock` | 核实应用数据目录、私有运行记录、停机回执以及是否存在并发维护。保留原始文件 |
+| `manager-identity`、`manager-socket` | 核对程序、启动时间、套接字类型、属主和对端进程 |
+| `gateway-connect`、`gateway-write`、`gateway-timeout` | 1.1.7 起分别记录 Unix 套接字连接失败、写入失败和读取响应超时 |
+| `gateway-transport`、`gateway-response` | 前者表示其他传输或读取错误，1.1.6 也用它表示连接失败和超时。后者表示访问控制响应不符，无管理员凭据的请求应返回 403 |
+| `service-receipt`、`lifecycle-lock` | 核对特权服务、受管容器和应用中心的维护操作 |
+
+单次探测失败不触发控制器主动停机。出现相同时间的 `APP_CRASH` 时，先对照应用中心事件、管理器与 LXC 进程启动时间、实际网络。旧版的 `manager-probe` 合并了多个失败原因，无法据此精确还原哪一步失败。若管理器仍在且仅客户端断网，请转到[旁路由和 OpenClash 排查](../../docs/openclash-troubleshooting.zh-CN.md)。
+
+1.1.7 保留 4.15 秒的探测预算。网关传输异常后先等待 150 毫秒，仍为传输异常且时间允许时再等待 400 毫秒复核。每次都重新核对身份、403 响应和特权服务回执。若应用中心显示停用但原进程和容器仍在，先核对上述记录，再从应用中心点一次「启动」并确认进程启动时间。请勿使用「重启」来验证运行状态，重启会要求来宾先关机。
 
 ## 安装后谁在做什么
 
@@ -123,7 +160,9 @@ bash packaging/fpk/build-manual.sh "$MANAGER" --prepare-signer
 - `--prepare-signer`：生成权限 0600、规范化的 `fnos-router-manual-signer-input.*.tar`。记录 Git 根树、工具链、交接文件及构建输出中管理器、控制器、观察器的 SHA-256。由审核人在独立可信环境从同一源码重编，对照交接文件及三项程序摘要。只有符合审查记录的交接材料才能交给有权签名的人。私钥不进入仓库或构建目录。
 - 仅在本机构建调试包时使用 `bash packaging/fpk/build-manual.sh "$MANAGER" --build-unsigned`。它固定校验官方 fnpack 1.3.4 Linux amd64，产物为 `packaging/fpk/dist/fnos-router-<版本>-x86-manual-unsigned.fpk` 和独立摘要记录。**不能把 `--nosign` 产物当作正式包分发或发布。**
 
-正式交接按[签名流程](README.md#签名前交接不生成安装包)办理，但必须使用本页的**手动包交接 tar** 和下列专用对照命令。审核时在可信源码树上以普通用户运行，填入此前独立记录的绝对路径和小写十六进制摘要；不能从待检查包自身反推批准值：
+专用对照工具限制 FPK 文件不超过 32 MiB。手动包在外层额外携带控制器与特权服务，解压上限为 32 MiB 加上交接包中已核对摘要的两个程序的实际字节数，最高 80 MiB。标准包的外层上限仍为 32 MiB。
+
+正式交接按[签名流程](README.md#签名前交接不生成安装包)办理，使用本页的**手动包交接 tar** 和下列专用对照命令。审核时在可信源码树上以普通用户运行，填入此前独立记录的绝对路径和小写十六进制摘要。不要从待检查包自身反推批准值。
 
 ```sh
 python3 -IB packaging/fpk/compare_manual.py "$HANDOFF_TAR" "$RETURNED_FPK" \

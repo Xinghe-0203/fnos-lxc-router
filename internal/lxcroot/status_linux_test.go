@@ -117,6 +117,8 @@ func TestOperationLogLabels(t *testing.T) {
 	}
 	ctx := context.Background()
 	if operationResult(ctx, Result{Error: "guest output"}, io.EOF) != "service-error" ||
+		operationResult(ctx, Result{Error: "guest output", StartFailure: "network-preflight"}, io.EOF) != "network-preflight" ||
+		operationResult(ctx, Result{Error: "guest output", StartFailure: "private"}, io.EOF) != "service-error" ||
 		operationResult(ctx, Result{}, errUnavailable) != "service-unavailable" ||
 		operationResult(ctx, Result{OK: true, Install: &InstallResult{}}, nil) != "install-unconfirmed" ||
 		operationResult(ctx, Result{OK: true, Diagnose: &Diagnose{Problems: []string{"private"}}}, nil) != "diagnostic-findings" ||

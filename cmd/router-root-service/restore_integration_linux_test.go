@@ -95,14 +95,20 @@ func TestIsolatedLXCRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only the isolated configuration is passed to lxc-start. Do not
-	// execute the archived OVS or guest hooks on a development NAS.
+	// execute archived hooks. Run only the trusted device setup fixture
+	// from this build before the test init, with no external network.
 	isolated := filepath.Join(work, "isolated.conf")
 	cfg := "lxc.rootfs.path = dir:" + root + "\nlxc.net.0.type = empty\nlxc.init.cmd = /proof-init\nlxc.tty.max = 0\nlxc.console.path = none\n"
+	cfg += "lxc.autodev = 1\nlxc.mount.auto = proc:mixed\nlxc.hook.start = /proof-tun\n"
+	if err := writeGuestScript(root, "proof-tun", []byte(guestTunHook(t))); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(isolated, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeGuestScript(root, "proof-init", []byte(`#!/bin/sh
 trap 'echo clean > /shutdown-proof; exit 0' TERM 30
+if [ -c /dev/net/tun ] && (exec 3<>/dev/net/tun); then echo tun > /tun-proof; fi
 cat /test-value > /boot-proof
 for i in $(seq 1 60); do sleep 1; done
 exit 1
@@ -128,7 +134,7 @@ exit 1
 				t.Error("cannot restore fixture configuration")
 			}
 		}()
-		for _, leaf := range []string{"boot-proof", "shutdown-proof"} {
+		for _, leaf := range []string{"boot-proof", "shutdown-proof", "tun-proof"} {
 			if err := os.Remove(filepath.Join(root, leaf)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
@@ -147,6 +153,9 @@ exit 1
 		if b, _ := readGuestFile(root, "boot-proof", 32); string(b) != want || state() != "running" {
 			t.Fatal("guest did not see original data")
 		}
+		if b, _ := readGuestFile(root, "tun-proof", 32); string(b) != "tun\n" {
+			t.Error("temporary guest could not open /dev/net/tun after startup")
+		}
 		if err := lxcroot.GracefulStop(ctx, store, id, state, func(child context.Context, args ...string) error {
 			_, err := runFixed(child, toolPath("lxc-stop"), args...)
 			return err
@@ -156,7 +165,7 @@ exit 1
 		if b, _ := readGuestFile(root, "shutdown-proof", 32); strings.TrimSpace(string(b)) != "clean" {
 			t.Fatal("missing shutdown proof")
 		}
-		t.Log("guest read saved bytes, processed shutdown signal and reached STOPPED")
+		t.Log("guest checked TUN, read saved bytes, processed shutdown signal and reached STOPPED")
 	}
 	write("saved")
 	cycle("saved")

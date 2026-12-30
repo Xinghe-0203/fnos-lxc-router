@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"fnos-router/internal/lxcroot"
 )
@@ -39,6 +43,108 @@ func configEntry(line string) (string, string) {
 		return "", ""
 	}
 	return strings.TrimSpace(key), strings.TrimSpace(value)
+}
+
+// Do not allocate a host PTY for appliance guests. LXC creates a private
+// /dev and devpts for SSH. Deny the real console device even if the image
+// contains a 5:1 node or init tries to recreate one.
+const managedConsole = `lxc.autodev = 1
+lxc.tty.max = 0
+lxc.pty.max = 1
+lxc.console.path = none
+lxc.cgroup2.devices.deny = c 5:1 rwm
+`
+
+// Only replace the complete, unambiguous block generated through 1.1.6.
+// A user-supplied console, include or device policy stays under user control.
+func headlessConsoleConfig(raw, dir string) (string, error) {
+	if raw == "" || len(raw) > configLimit || strings.IndexByte(raw, 0) >= 0 {
+		return "", errors.New("无法安全读取 LXC 配置，已取消启动")
+	}
+	logfile := filepath.Join(dir, "console.log")
+	legacy := "\nlxc.autodev = 1\nlxc.tty.max = 2\nlxc.pty.max = 1\nlxc.console.logfile = " + logfile + "\n"
+	prefix, suffix, found := strings.Cut(raw, legacy)
+	// A later "allow = a" would reset the device restriction.
+	if !found || !matchesDirectives(prefix, []directive{{"lxc.cgroup2.devices.allow", "a"}}) || !matchesDirectives(raw, []directive{
+		{"lxc.autodev", "1"}, {"lxc.tty.max", "2"}, {"lxc.pty.max", "1"},
+		{"lxc.console.logfile", logfile}, {"lxc.cgroup2.devices.allow", "a"},
+	}) {
+		return raw, nil
+	}
+	for line := range strings.SplitSeq(raw, "\n") {
+		key, value := configEntry(line)
+		if key == "lxc.include" || key == "lxc.tty.dir" || key == "lxc.cgroup2.devices.deny" ||
+			(strings.HasPrefix(key, "lxc.console.") && key != "lxc.console.logfile") {
+			return raw, nil
+		}
+		if key == "lxc.mount.entry" {
+			fields := strings.Fields(value)
+			if len(fields) > 1 {
+				target := strings.TrimPrefix(filepath.Clean(fields[1]), "/")
+				if target == "dev" || target == "dev/console" || target == "dev/pts" {
+					return raw, nil
+				}
+			}
+		}
+	}
+	next := prefix + "\n" + managedConsole + suffix
+	if len(next) > configLimit {
+		return "", errors.New("LXC 配置过大，已取消更新")
+	}
+	return next, nil
+}
+
+// Also used by explicit diagnostics while the instance is stopped.
+func planConsoleConfig(dir string) ([]byte, string, error) {
+	raw, err := readGuestFile(dir, "config", configLimit)
+	if err != nil {
+		return nil, "", errors.New("无法安全读取 LXC 配置")
+	}
+	next, err := headlessConsoleConfig(string(raw), dir)
+	if err != nil {
+		return nil, "", err
+	}
+	if readOnlyDevpts() && !matchesDirectives(next, []directive{{"lxc.tty.max", "0"}, {"lxc.console.path", "none"}}) {
+		return nil, "", errors.New("宿主 /dev/pts 只读，实例控制台配置与原版不同。请在关机状态核对 LXC 控制台、设备和挂载设置，已保留原配置")
+	}
+	return raw, next, nil
+}
+
+// Use the same stop check, read-back and rollback as a settings edit.
+func ensureHeadlessConsoleConfig(dir string, stopped func() bool) (err error) {
+	raw, next, err := planConsoleConfig(dir)
+	if err != nil || next == string(raw) {
+		return err
+	}
+	stage := filepath.Join(dir, ".configure")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return errors.New("无法暂存 LXC 控制台配置，请核对 .configure 和磁盘空间")
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			if e := os.RemoveAll(stage); e != nil && err == nil {
+				err = errors.New("控制台配置已写入，但未能清理 .configure，已阻止启动")
+			}
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(stage, "config"), []byte(next), 0600); err != nil {
+		return errors.New("无法暂存 LXC 控制台配置，已取消启动")
+	}
+	keep, err = commitSettings(dir, stage, []string{"config"}, func() bool {
+		current, e := readGuestFile(dir, "config", configLimit)
+		return e == nil && bytes.Equal(current, raw) && stopped()
+	}, func() bool {
+		current, e := readGuestFile(dir, "config", configLimit)
+		return e == nil && string(current) == next
+	})
+	return err
+}
+
+func readOnlyDevpts() bool {
+	const stReadOnly = 1
+	var fs syscall.Statfs_t
+	return syscall.Statfs("/dev/pts", &fs) == nil && fs.Flags&stReadOnly != 0
 }
 
 // Only a unique assignment counts. A missing value in the expected list

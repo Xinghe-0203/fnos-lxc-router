@@ -78,3 +78,55 @@ func TestVerifyAfterCommitRollsBack(t *testing.T) {
 		t.Fatal("failed read-back did not roll back")
 	}
 }
+
+func TestHeadlessConsoleConfigPreservesCustomDirectives(t *testing.T) {
+	const prefix = "# user comment\nlxc.cgroup2.devices.allow = a\n"
+	const old = "lxc.autodev = 1\nlxc.tty.max = 2\nlxc.pty.max = 1\nlxc.console.logfile = /instance/console.log\n"
+	const suffix = "lxc.net.1.type = phys\nlxc.net.1.link = vlan20\nlxc.mount.entry = /srv/share mnt none bind 0 0"
+	got, err := headlessConsoleConfig(prefix+old+suffix, "/instance")
+	if err != nil || got != prefix+managedConsole+suffix {
+		t.Fatalf("unexpected console migration: %q %v", got, err)
+	}
+	for _, raw := range []string{
+		got, old + prefix, prefix + old + "lxc.console.path = /dev/tty1\n",
+		prefix + old + "lxc.tty.max = 1\n", prefix + old + "lxc.include = /custom\n",
+		prefix + old + "lxc.mount.entry = /dev/console dev/console none bind 0 0\n",
+		prefix + strings.Replace(old, "/instance/", "/custom/", 1),
+	} {
+		if next, err := headlessConsoleConfig(raw, "/instance"); err != nil || next != raw {
+			t.Fatalf("unexpected change to %q: %v", raw, err)
+		}
+	}
+}
+
+func TestEnsureHeadlessConsoleConfigUsesTransaction(t *testing.T) {
+	dir, _, _ := setupEdit(t)
+	path := filepath.Join(dir, "config")
+	before, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(before), managedConsole) {
+		t.Fatal("missing headless default")
+	}
+	old := "lxc.autodev = 1\nlxc.tty.max = 2\nlxc.pty.max = 1\nlxc.console.logfile = " + filepath.Join(dir, "console.log") + "\n"
+	legacy := strings.Replace(string(before), managedConsole, old, 1)
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureHeadlessConsoleConfig(dir, func() bool { return false }); err == nil {
+		t.Fatal("did not re-check stopped state")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != legacy {
+		t.Fatal("modified a running instance")
+	}
+	if err := ensureHeadlessConsoleConfig(dir, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+		t.Fatal("legacy console not migrated to current defaults")
+	}
+	if err := configurationComplete(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureHeadlessConsoleConfig(dir, func() bool { return false }); err != nil {
+		t.Fatalf("second start attempted an unnecessary write: %v", err)
+	}
+}

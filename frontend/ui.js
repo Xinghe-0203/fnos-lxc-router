@@ -130,10 +130,15 @@ const LxcPanel = {
     }
     const facts = row => {
       const c = row.config
+      const dhcp = c.addressMode === 'dhcp'
+      const ips = (row.addresses || []).filter(a => !a.includes(':'))
+      const lan = dhcp && ips.includes(row.lanIPv4) ? row.lanIPv4 : ''
+      const others = ips.filter(ip => ip !== lan)
       return [
-        ['实际 IPv4', (row.addresses || []).filter(a => !a.includes(':')).join('、') || (row.state === 'running' ? '未获取' : '')],
-        ['配置 IPv4', c.addressMode === 'dhcp' ? '上游 DHCP' : c.address],
-        ['上游网关', c.gateway], ['DNS', c.dns?.join('、')],
+        ['实际 IPv4', (dhcp ? lan : ips.join('、')) || (row.state === 'running' ? '未获取' : '')],
+        ['配置 IPv4', dhcp ? '上游 DHCP' : c.address],
+        ['上游网关', dhcp ? (lan && row.gateway) : c.gateway], ['DNS', dhcp ? '由 DHCP 分配' : c.dns?.join('、')],
+        ...(dhcp && others.length ? [[lan ? '其他 IPv4' : '未确认的地址', others.join('、')]] : []),
         ['内存上限', c.memoryMiB + ' MiB'], ['CPU 配额', c.vcpus + ' 核'],
         ['目标网桥', c.bridge], ['MAC', c.mac],
         ['OVS 端口 / 链路', row.ovsPort > 0 ? row.ovsPort + ' / ' + (row.ovsLink || '未知') : '未接入'],

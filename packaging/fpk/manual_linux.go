@@ -140,11 +140,8 @@ func (c call) managerCommand(ctx context.Context, action string) (*exec.Cmd, err
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/setpriv", "--reuid="+c.UID, "--regid="+c.GID,
-		"--clear-groups", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs",
-		"/bin/bash", "-p", "-c", script, "fnos-router", action)
-	cmd.Dir = "/"
-	cmd.Env = []string{safePath, "LC_ALL=C", "TRIM_APPNAME=fnos-router", "TRIM_APPDEST=" + c.Dest, "TRIM_PKGVAR=" + c.Data}
+	cmd := c.packageCommand(ctx, "/bin/bash", "-p", "-c", script, "fnos-router", action)
+	cmd.Env = append(cmd.Env, "TRIM_APPNAME=fnos-router", "TRIM_APPDEST="+c.Dest, "TRIM_PKGVAR="+c.Data)
 	if action == "setup" {
 		cmd.Env = append(cmd.Env, "TRIM_APP_STATUS=INSTALL")
 	}
@@ -165,11 +162,7 @@ func (b *bounded) Write(p []byte) (int, error) {
 }
 
 func (c call) manager(action string) (string, error) {
-	limit := 55 * time.Second
-	if c.action == "status" {
-		limit = 2500 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	cmd, err := c.managerCommand(ctx, action)
 	if err != nil {
@@ -672,6 +665,9 @@ func (m machine) save(s record) error {
 
 func main() {
 	syscall.Umask(0077)
+	if len(os.Args) > 1 && os.Args[1] == "probe-manager" {
+		os.Exit(runProbe(os.Args[2:]))
+	}
 	action := ""
 	if len(os.Args) > 1 {
 		action = os.Args[1]
