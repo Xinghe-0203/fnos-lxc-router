@@ -450,14 +450,17 @@ func TestStatusRecheck(t *testing.T) {
 		{[]string{"manager-identity"}, false, "manager-identity unavailable"},
 		{[]string{"service-receipt"}, false, "service-receipt unavailable"},
 		{[]string{"manager-timeout", ""}, true, "manager-timeout recovered"},
-		{[]string{"gateway-transport", "gateway-transport"}, false, "gateway-transport unavailable"},
+		{[]string{"gateway-transport", "gateway-transport", "gateway-transport"}, false, "gateway-transport unavailable"},
+		{[]string{"gateway-connect", "gateway-timeout", ""}, true, "gateway-timeout recovered"},
+		{[]string{"gateway-write", "gateway-response"}, false, "gateway-response unavailable"},
+		{[]string{"gateway-transport", "manager-identity"}, false, "manager-identity unavailable"},
 		{[]string{"manager-lease"}, false, "manager-lease unavailable"},
 		{[]string{"manager-lock"}, false, "manager-lock unavailable"},
 		{[]string{"manager-socket"}, false, "manager-socket unavailable"},
 		{[]string{"gateway-response"}, false, "gateway-response unavailable"},
 	} {
 		i, logged := 0, ""
-		got := checkStatus(func() string { i++; return tc.stages[i-1] }, func(k, v string) { logged += k + " " + v })
+		got := checkStatus(func(context.Context) string { i++; return tc.stages[i-1] }, func(k, v string) { logged += k + " " + v })
 		if got != tc.healthy || logged != tc.log || i != len(tc.stages) {
 			t.Fatalf("unexpected probe result %v %q %d for %v", got, logged, i, tc.stages)
 		}

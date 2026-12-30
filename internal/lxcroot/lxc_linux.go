@@ -422,7 +422,7 @@ func operationResult(ctx context.Context, res Result, err error) string {
 	case res.Error != "":
 		// Only log fixed labels, never arbitrary text from the response.
 		switch res.StartFailure {
-		case "network-preflight", "console-config", "lxc-start-failed", "guest-exited":
+		case "network-preflight", "console-config", "lxc-start-failed", "guest-exited", "network-readiness":
 			return res.StartFailure
 		}
 		return "service-error"

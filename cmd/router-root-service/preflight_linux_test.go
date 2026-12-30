@@ -34,3 +34,19 @@ func TestARPProbeResult(t *testing.T) {
 		}
 	}
 }
+
+func TestRunningARPChecksAllResponders(t *testing.T) {
+	const own = "02:00:00:00:00:aa"
+	const reply = "Unicast reply from 192.0.2.3 [02:00:00:00:00:AA] 0.05ms\n"
+	const other = "Unicast reply from 192.0.2.3 [02:00:00:00:00:BB] 2.5ms\n"
+	for out, want := range map[string]string{
+		reply + reply: "",
+		reply + other: "02:00:00:00:00:bb",
+		other + reply: "02:00:00:00:00:bb",
+		reply + strings.Replace(other, "192.0.2.3", "192.0.2.30", 1): "",
+	} {
+		if got := otherARPResponder(out, "192.0.2.3", own); got != want {
+			t.Fatalf("response=%q, want=%q", got, want)
+		}
+	}
+}

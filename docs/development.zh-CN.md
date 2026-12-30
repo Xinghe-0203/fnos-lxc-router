@@ -205,7 +205,7 @@ PY
 | `console` | `headless` 使用受管无控制台配置，`migrate` 下次启动迁移旧默认值，`custom` 保留自定义设置，`blocked` 需要人工核对 |
 | `probe` | `dhcp` 启动后申请，`passive` 仅完成本机与缓存检查，`no-reply` 主动探测无应答，`cached` 缓存冲突，`responded` 实时应答，`blocked` 网桥或地址检查被阻止，`failed` 探测异常 |
 
-静态地址的主动检测仅由手动启动和关机诊断触发。若宿主缺少可用的 BusyBox 或 arping 小程序，保留已有的本机、其他实例和 ARP 缓存检查。发现冲突记录不会因一次探测无应答而放行。管理器只记录固定的[启动失败分类](../packaging/fpk/manual.zh-CN.md)，不记录原始应答。
+手动启动前和关机诊断会检查静态地址冲突。若宿主缺少可用的 BusyBox 或 arping 小程序，保留已有的本机、其他实例和 ARP 缓存检查。发现冲突记录不会因一次探测无应答而放行。启动完成前和手动诊断运行中的容器时，还会在所选网桥复核实际 LAN 地址的应答 MAC，包括 DHCP 地址。日常列表刷新不会触发 ARP 探测。发现其他 MAC 时，容器保持运行，面板提示核对地址。管理器只记录固定的[启动失败分类](../packaging/fpk/manual.zh-CN.md)，不记录原始应答。
 
 以下路径相对 `/api/v1`。飞牛入口再加 `/app/fnos-router` 前缀。飞牛打包应用仅依赖平台注入的管理员身份，不需要 `Authorization` 请求头；本地独立运行时所有 API 需要单个 `Authorization: Bearer <开发密钥>`。网关的管理员身份由平台注入，不由浏览器脚本自行添加。访问边界见[架构说明](architecture.zh-CN.md)。JSON 参数提交一个对象，不加未知字段。二进制上传直接发送文件内容，不是 multipart。
 

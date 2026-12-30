@@ -30,6 +30,9 @@ const (
 	badEndpoint
 	noResponse
 	wrongResponse
+	gatewayConnect
+	gatewayWrite
+	gatewayTimeout
 )
 
 func (c call) packageCommand(ctx context.Context, args ...string) *exec.Cmd {
@@ -45,8 +48,8 @@ func (c call) probeCommand(ctx context.Context, peer string) *exec.Cmd {
 	return c.packageCommand(ctx, outer+"/router-root-ctl", "probe-manager", c.Dest, c.Data, peer)
 }
 
-func (c call) probeStatus(peer string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (c call) probeStatus(parent context.Context, peer string) string {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	err := c.probeCommand(ctx, peer).Run()
 	if ctx.Err() != nil {
@@ -68,6 +71,12 @@ func (c call) probeStatus(peer string) string {
 			return "manager-socket"
 		case noResponse:
 			return "gateway-transport"
+		case gatewayConnect:
+			return "gateway-connect"
+		case gatewayWrite:
+			return "gateway-write"
+		case gatewayTimeout:
+			return "gateway-timeout"
 		case wrongResponse:
 			return "gateway-response"
 		}
@@ -184,7 +193,7 @@ func probeGateway(path string, before os.FileInfo, peer string, timeout time.Dur
 	deadline := time.Now().Add(timeout)
 	conn, err := net.DialTimeout("unix", path, timeout)
 	if err != nil {
-		return noResponse
+		return gatewayConnect
 	}
 	defer conn.Close()
 	cred, err := lxcreview.Peer(conn.(*net.UnixConn))
@@ -197,10 +206,13 @@ func probeGateway(path string, before os.FileInfo, peer string, timeout time.Dur
 		return noResponse
 	}
 	if _, err = io.WriteString(conn, "GET /app/fnos-router/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
-		return noResponse
+		return gatewayWrite
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, 8192)), nil)
 	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return gatewayTimeout
+		}
 		return noResponse
 	}
 	if resp.StatusCode != http.StatusForbidden {

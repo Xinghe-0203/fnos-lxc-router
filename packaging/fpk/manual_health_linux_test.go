@@ -190,7 +190,7 @@ func TestHealthStalledGatewayAndRecovery(t *testing.T) {
 	})
 	got := probeManager(dir, dir, peer, 45*time.Millisecond)
 	close(release)
-	if got != noResponse {
+	if got != gatewayTimeout {
 		t.Fatal("stalled gateway was accepted", got)
 	}
 	if got = probeManager(dir, dir, peer, time.Second); got != 0 {

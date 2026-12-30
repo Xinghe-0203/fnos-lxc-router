@@ -21,6 +21,7 @@
 | result | 检查方法 |
 | --- | --- |
 | `network-preflight` | 对关机实例点「网络诊断」，确认 OVS 网桥和计划 IP。若出现应答 MAC，查主路由的租约、固定地址、代理 ARP。仅有缓存记录时等待缓存更新后再复查 |
+| `network-readiness` | 容器已启动，实际地址的 ARP 复核未通过。若出现其他 MAC，先恢复客户端原网关并检查租约。需要重新获取 DHCP 地址时从本机管理通路操作，避免依赖冲突地址 |
 | `console-config` | 核对实例 `config`、未完成的 `.configure`、磁盘余量及宿主 `/dev/pts` 挂载状态 |
 | `lxc-start-failed` | 查看同一时刻 `lxc.log` 中的首个失败环节，确认 LXC 和 OVS 钩子是否执行 |
 | `guest-exited` | 来宾在就绪前退出。对照 `lxc.log` 和实例下的 `rootfs/etc/fnos-boot.log`，检查引导是否执行到 `rcS finished` |
@@ -47,9 +48,9 @@ ps -C router-manager,router-root-ser,lxc-start -o pid,lstart,comm
 lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 ```
 
-当 `result=recovered` 时，管理器第二次探测已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
+当 `result=recovered` 时，后续复核已通过。`result=unavailable` 表示未通过，查看 `check` 区分生命周期锁、管理器探测、身份和特权服务回执。正常查询不写日志。请勿删除运行记录或通过强制启停来清除提示。若仅 OpenClash 未运行，请单独查看来宾内的插件日志和配置开关。
 
-### 1.1.6 状态日志
+### 状态日志
 
 手动管理员包的周期查询使用降权后的独立进程检查运行记录，并从内核读取 Unix 套接字对端身份。只有管理器、网关的访问控制和特权服务都通过核对才返回运行中。启动、关机、升级仍走完整的生命周期流程。
 
@@ -58,10 +59,13 @@ lxc-ls -P /var/lib/fnos-router-lxc/instances --active
 | `manager-probe`、`manager-timeout` | 检查进程能否按应用账户运行，核对 CPU、磁盘等待和超时时间 |
 | `manager-lease`、`manager-lock` | 核实应用数据目录、私有运行记录、停机回执以及是否存在并发维护。保留原始文件 |
 | `manager-identity`、`manager-socket` | 核对程序、启动时间、套接字类型、属主和对端进程 |
-| `gateway-transport`、`gateway-response` | 区分本地连接无响应和访问控制响应不符。无管理员凭据的请求应返回 403 |
+| `gateway-connect`、`gateway-write`、`gateway-timeout` | 1.1.7 起分别记录 Unix 套接字连接失败、写入失败和读取响应超时 |
+| `gateway-transport`、`gateway-response` | 前者表示其他传输或读取错误，1.1.6 也用它表示连接失败和超时。后者表示访问控制响应不符，无管理员凭据的请求应返回 403 |
 | `service-receipt`、`lifecycle-lock` | 核对特权服务、受管容器和应用中心的维护操作 |
 
 单次探测失败不触发控制器主动停机。出现相同时间的 `APP_CRASH` 时，先对照应用中心事件、管理器与 LXC 进程启动时间、实际网络。旧版的 `manager-probe` 合并了多个失败原因，无法据此精确还原哪一步失败。若管理器仍在且仅客户端断网，请转到[旁路由和 OpenClash 排查](../../docs/openclash-troubleshooting.zh-CN.md)。
+
+1.1.7 保留 4.15 秒的探测预算。网关传输异常后先等待 150 毫秒，仍为传输异常且时间允许时再等待 400 毫秒复核。每次都重新核对身份、403 响应和特权服务回执。若应用中心显示停用但原进程和容器仍在，先核对上述记录，再从应用中心点一次「启动」并确认进程启动时间。请勿使用「重启」来验证运行状态，重启会要求来宾先关机。
 
 ## 安装后谁在做什么
 

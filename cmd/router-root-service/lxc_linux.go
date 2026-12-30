@@ -532,7 +532,7 @@ func removeGuestEtc(dir, name string) error {
 
 // Startup polls only host observations. A stopped instance gets the full
 // preflight only when the user explicitly requests diagnostics.
-func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.Diagnose, error) {
+func inspectNetwork(ctx context.Context, id string, explicit bool) (lxcroot.Diagnose, error) {
 	if !lxcID.MatchString(id) {
 		return lxcroot.Diagnose{}, errors.New("实例标识无效")
 	}
@@ -547,7 +547,7 @@ func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.
 	if meta.AddressMode == "static" {
 		d.Gateway = meta.Gateway
 	}
-	if d.State == "stopped" && checkStopped {
+	if d.State == "stopped" && explicit {
 		checks := &lxcroot.StartChecks{Address: meta.Address}
 		d.StartChecks = checks
 		if err := checkManagedTree(dir, dir, meta); err != nil {
@@ -604,6 +604,12 @@ func inspectNetwork(ctx context.Context, id string, checkStopped bool) (lxcroot.
 		d.HostToGuest = pingSummary(ctx, toolPath("ping"), "-c", "1", "-W", "2", d.LANIPv4)
 		if d.HostToGuest != "ok" {
 			d.Problems = append(d.Problems, "宿主无法 ping 通容器地址 "+d.LANIPv4)
+		}
+		if explicit {
+			if err := runningAddressConflict(ctx, meta, d.LANIPv4); err != nil {
+				d.HostToGuest = "unavailable"
+				d.Problems = append(d.Problems, err.Error())
+			}
 		}
 	}
 	return d, nil
@@ -1211,7 +1217,7 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 		}
 		state := lxcState(ctx, id)
 		if state == "running" {
-			return runningNetworkResult(inspectNetwork(ctx, id, false))
+			return runningNetworkResult(inspectNetwork(ctx, id, true))
 		}
 		if err := checkManagedTree(dir, dir, meta); err != nil {
 			return "", err
@@ -1254,6 +1260,9 @@ func actLXC(ctx context.Context, id, action string) (string, error) {
 				return "", errors.New("容器运行中，" + d.BootError)
 			}
 			if derr == nil && d.State == "running" && len(d.Problems) == 0 {
+				if err := runningAddressConflict(ctx, meta, d.LANIPv4); err != nil {
+					return "", &startFailure{"network-readiness", fmt.Errorf("容器已运行，网络未就绪。%w", err)}
+				}
 				return runningNetworkResult(d, nil)
 			}
 			if time.Now().After(deadline) {

@@ -227,8 +227,8 @@ func (m machine) running(s record) bool {
 		pid, err := m.manager("manager-pid")
 		return err == nil && pid == s.Peer && m.ready(s)
 	}
-	return checkStatus(func() string {
-		if stage := m.probeStatus(s.Peer); stage != "" {
+	return checkStatus(func(ctx context.Context) string {
+		if stage := m.probeStatus(ctx, s.Peer); stage != "" {
 			return stage
 		}
 		if !m.ready(s) {
@@ -240,13 +240,30 @@ func (m machine) running(s record) bool {
 
 // Retry transient transport and scheduling failures only. Mismatches, stale
 // records and an unexpected gateway authorization response fail immediately.
-func checkStatus(check func() string, report func(string, string)) bool {
-	stage := check()
-	switch stage {
-	case "manager-probe", "manager-timeout", "gateway-transport":
-		time.Sleep(150 * time.Millisecond)
+func checkStatus(check func(context.Context) string, report func(string, string)) bool {
+	// Keep the former two 2s probes + 150ms delay as the overall budget.
+	// A short disconnect can leave enough time for a third full check.
+	ctx, cancel := context.WithTimeout(context.Background(), 4150*time.Millisecond)
+	defer cancel()
+	stage := check(ctx)
+retry:
+	for attempt, pause := range []time.Duration{150 * time.Millisecond, 400 * time.Millisecond} {
+		switch stage {
+		case "gateway-transport", "gateway-connect", "gateway-write", "gateway-timeout":
+		case "manager-probe", "manager-timeout":
+			if attempt != 0 {
+				break retry
+			}
+		default:
+			break retry
+		}
+		select {
+		case <-ctx.Done():
+			break retry
+		case <-time.After(pause):
+		}
 		previous := stage
-		if stage = check(); stage == "" {
+		if stage = check(ctx); stage == "" {
 			report(previous, "recovered")
 			return true
 		}
